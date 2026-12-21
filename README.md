@@ -3,12 +3,15 @@
 <p align="center">A 3D gallery and USB companion for Nintendo Switch and Switch 2</p>
 <p align="center">
   <a href="https://github.com/appleforever11/orbit-switch/releases/latest"><strong>Download for macOS and Linux</strong></a> ·
+  <a href="#twilight-gallery">Screenshots</a> ·
   <a href="#read-an-attached-pair">Orbit Link</a> ·
   <a href="https://github.com/appleforever11/orbit-switch/tree/main/docs/brand">Media kit</a> ·
   <a href="https://github.com/appleforever11/orbit-switch/issues">Report a problem</a>
 </p>
 
-![Orbit on macOS showing Switch 2 with Lagoon lighting](docs/screenshots/lagoon.jpg)
+![Orbit on macOS with a Switch 2 in the Twilight studio and the microSD card mounted in Finder](docs/screenshots/twilight-connected.jpg)
+
+<p align="center"><em>Switch 2 connected over USB · Twilight lighting · macOS</em></p>
 
 I built Orbit to put my Nintendo Switch and Switch 2 in a 3D studio and manage their homebrew files from the same window. The desktop app is written in Rust with egui and wgpu. The optional Orbit Link companion is Rust linked against libnx or libounce.
 
@@ -30,24 +33,30 @@ Use the **arrow keys** for small adjustments or **Turn 90°** for a single quart
 
 I used Rust bindings to AppKit for the floating sidebar and control groups on macOS 26 and later. The glass sits above a native color gradient matched to the selected studio. Text, icons and input stay in egui. On Linux and older Macs, a wgpu shader samples the studio lighting and reflection. Dialogs use a solid dark surface for readability.
 
-| Original Switch in the compact layout | Switch 2 with detached Joy-Con |
+### Twilight gallery
+
+To get this look, open **Studio controls**, select **Twilight** and turn on **Show screen artwork**. The blue and pink lighting extends behind the sidebar and across the reflection beneath the console.
+
+| Original Switch | Switch 2 with detached Joy-Con |
 | --- | --- |
-| ![Switch with neon controllers](docs/screenshots/classic.jpg) | ![Switch 2 with separate controllers](docs/screenshots/detached.jpg) |
+| ![Switch with neon blue and red Joy-Con in Twilight](docs/screenshots/classic.jpg) | ![Switch 2 with the Joy-Con separated from the display in Twilight](docs/screenshots/detached.jpg) |
+| **Switch 2 rear view** | **Studio controls** |
+| ![Back of Switch 2 with the U-shaped kickstand and raised game-card cover](docs/screenshots/rear.jpg) | ![Studio controls with Twilight selected and screen artwork enabled](docs/screenshots/studio.jpg) |
 
 <details>
-<summary>Lighting presets, rear view and Joy-Con colors</summary>
+<summary>Joy-Con colors and other lighting presets</summary>
 
-![Studio control panel with four lighting samples](docs/screenshots/studio.jpg)
-
-| Graphite | Twilight |
+| Twilight in gallery mode | Joy-Con colors |
 | --- | --- |
-| ![Graphite studio](docs/screenshots/gallery.jpg) | ![Twilight studio](docs/screenshots/twilight.jpg) |
+| ![Switch 2 in Twilight without a USB connection](docs/screenshots/twilight.jpg) | ![Independent stick ring colors and photo matching in Twilight](docs/screenshots/colors.jpg) |
 
-![Switch 2 rear with the U-shaped kickstand and trigger housings](docs/screenshots/rear.jpg)
-
-![Independent controller colors and photo sampling](docs/screenshots/colors.jpg)
+| Graphite | Lagoon |
+| --- | --- |
+| ![Switch 2 under neutral Graphite lighting](docs/screenshots/gallery.jpg) | ![Switch 2 in the blue and teal Lagoon studio](docs/screenshots/lagoon.jpg) |
 
 </details>
+
+[Download all nine full-resolution screenshots and Orbit artwork](https://github.com/appleforever11/orbit-switch/releases/download/v0.1.0/Orbit-Media.zip)
 
 ## Connect over USB
 
