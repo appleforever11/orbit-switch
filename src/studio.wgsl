@@ -210,7 +210,10 @@ fn wallpaper(uv:vec2f)->vec3f{
         let wall_glow=exp(-sq((uv.y-.466)*3.3)-sq(centered*2.43));
         bg=vec3f(.087,.093,.101)+vec3f(.12,.126,.14)*wall_glow;
         bg+=vec3f(.172,.192,.23)*stage*ground_h;
-        bg+=.04*(shadeL+shadeR)*spread;
+        let rim = exp(-sq((f+.134)*4.15));
+        let cyan = vec3f(.018,.137,.19)*exp(-sq((centered+.257)*4.7));
+        let coral = vec3f(.19,.062,.041)*exp(-sq((centered-.267)*4.7));
+        bg+=(cyan+coral)*(.50*rim+.28*ground_h);
         bg*=1.-.79*exp(-sq(span/.120)-sq(shadow/.035));
         bg*=1.-.47*exp(-sq(span/.082)-sq(shadow/.014));
         bg=mix(vec3f(.087,.093,.101),bg,smoothstep(.0,.187,uv.x));

@@ -116,6 +116,7 @@ impl App {
                             ui.set_min_height((ctx.content_rect().height() - 190.).min(540.));
                         }
                         match panel {
+                            Panel::About => self.about(ui),
                             Panel::Model => self.models(ui),
                             Panel::Colors => self.joy_colors(ui),
                             Panel::Link => self.connect_help(ui),
@@ -138,6 +139,33 @@ impl App {
                 eprintln!("Preferences: {e}");
             }
         }
+    }
+    fn about(&self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.image((self.logo.id(), Vec2::splat(104.)));
+            ui.label(RichText::new("Orbit").font(bold(30.)));
+            note(
+                ui,
+                format!(
+                    "Version {}   ·   {}",
+                    env!("CARGO_PKG_VERSION"),
+                    if cfg!(target_os = "macos") {
+                        "macOS"
+                    } else {
+                        "Linux"
+                    }
+                ),
+            );
+            ui.label("3D gallery and homebrew tools for Switch and Switch 2");
+            ui.add_space(5.);
+            ui.hyperlink_to("Project and downloads", env!("CARGO_PKG_REPOSITORY"));
+            ui.hyperlink_to(
+                "Report a problem",
+                concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"),
+            );
+            ui.add_space(5.);
+            note(ui, "Independent project. Unaffiliated with Nintendo.");
+        });
     }
     fn models(&mut self, ui: &mut Ui) {
         for model in [Generation::Two, Generation::Switch] {
@@ -412,6 +440,11 @@ impl App {
                     self.open(Panel::Apps);
                 }
             });
+        } else {
+            ui.hyperlink_to(
+                "Download Orbit Link",
+                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"),
+            );
         }
         note(
             ui,

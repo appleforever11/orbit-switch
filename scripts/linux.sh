@@ -10,12 +10,18 @@ trap 'rm -rf "$deb"' EXIT
 mkdir -p "$dir" "$deb/DEBIAN"
 install -m755 target/release/orbit-switch "$dir/orbit-switch"
 cp assets/Orbit.png assets/*LICENSE.txt README.md "$dir/"
+mkdir -p "$dir/docs/screenshots" "$dir/assets" "$dir/companion/licenses"
+cp assets/Orbit-192.png assets/*LICENSE.txt "$dir/assets/"
+cp companion/licenses/*.txt "$dir/companion/licenses/"
+cp docs/screenshots/*.jpg "$dir/docs/screenshots/"
 tar -C dist -czf "dist/Orbit-$version-linux-x86_64.tar.gz" Orbit-linux-x86_64
 install -Dm755 "$dir/orbit-switch" "$deb/usr/bin/orbit-switch"
 install -Dm644 assets/Orbit.png "$deb/usr/share/icons/hicolor/1024x1024/apps/orbit-switch.png"
+install -Dm644 assets/Orbit-192.png "$deb/usr/share/icons/hicolor/192x192/apps/orbit-switch.png"
+install -Dm644 assets/Orbit.png "$deb/usr/share/pixmaps/orbit-switch.png"
 install -Dm644 packaging/orbit-switch.desktop "$deb/usr/share/applications/orbit-switch.desktop"
 install -Dm644 README.md "$deb/usr/share/doc/orbit-switch/README.md"
-cp assets/*LICENSE.txt "$deb/usr/share/doc/orbit-switch/"
+cp -R "$dir/assets" "$dir/docs" "$dir/companion" "$deb/usr/share/doc/orbit-switch/"
 cat > "$deb/DEBIAN/control" <<CONTROL
 Package: orbit-switch
 Version: $version
@@ -23,7 +29,7 @@ Architecture: amd64
 Maintainer: appleforever11 <125943047+appleforever11@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libvulkan1, libwayland-client0 | libx11-6
+Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0 | libx11-6
 Recommends: xdg-desktop-portal, xdg-utils, mesa-vulkan-drivers
 Description: Interactive gallery and USB homebrew companion for Switch and Switch 2
 CONTROL

@@ -7,7 +7,8 @@ pub const INK: Color32 = Color32::from_rgb(244, 245, 247);
 pub const MUTED: Color32 = Color32::from_rgb(169, 172, 179);
 pub const LINE: Color32 = Color32::from_rgb(68, 71, 77);
 pub const OK: Color32 = Color32::from_rgb(102, 222, 169);
-pub const SKY: Color32 = Color32::from_rgb(130, 196, 255);
+pub const SKY: Color32 = Color32::from_rgb(89, 206, 249);
+pub const CORAL: Color32 = Color32::from_rgb(255, 134, 103);
 pub fn set_style(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     for (name, data) in [
@@ -117,16 +118,23 @@ pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool 
             CARD
         },
     );
-    icon(
-        p,
-        pos2(rect.left() + 30., rect.center().y),
-        sym,
-        21.,
-        Color32::from_gray(183),
+    let tint = match sym {
+        "arrow-left-right" => SKY,
+        "images" => Color32::from_rgb(175, 169, 255),
+        "layout-grid" => CORAL,
+        "archive" => OK,
+        _ => Color32::from_rgb(194, 206, 226),
+    };
+    let center = pos2(rect.left() + 34., rect.center().y);
+    p.rect_filled(
+        Rect::from_center_size(center, Vec2::splat(38.)),
+        11,
+        tint.gamma_multiply(if r.hovered() { 0.21 } else { 0.105 }),
     );
+    icon(p, center, sym, 21., tint);
     txt(
         p,
-        pos2(rect.left() + 56., rect.center().y - 11.),
+        pos2(rect.left() + 67., rect.center().y - 11.),
         Align2::LEFT_CENTER,
         title,
         17.,
@@ -135,7 +143,7 @@ pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool 
     );
     txt(
         p,
-        pos2(rect.left() + 56., rect.center().y + 12.),
+        pos2(rect.left() + 67., rect.center().y + 12.),
         Align2::LEFT_CENTER,
         info,
         13.,

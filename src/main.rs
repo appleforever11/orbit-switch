@@ -29,6 +29,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
+    About,
     Model,
     Transfer,
     Album,
@@ -42,6 +43,7 @@ enum Panel {
 impl Panel {
     fn name(self) -> &'static str {
         match self {
+            Self::About => "About Orbit",
             Self::Model => "Choose a console",
             Self::Transfer => "File transfer",
             Self::Album => "Captures",
@@ -142,6 +144,7 @@ struct Browser {
 }
 
 struct App {
+    logo: TextureHandle,
     studio: Studio,
     prefs: Settings,
     ui_ctx: Context,
@@ -171,22 +174,37 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         ui::set_style(&ctx);
         let (tx, rx) = mpsc::channel();
-        let (events, ctx2) = (tx.clone(), ctx.clone());
-        thread::spawn(move || {
-            let mut prev = None;
-            loop {
-                let current = library::discover().map_err(|e| e.to_string());
-                if prev.as_ref() != Some(&current) {
-                    prev = Some(current.clone());
-                    if events.send(Message::Devices(current)).is_err() {
-                        break;
-                    }
-                    ctx2.request_repaint();
-                }
-                thread::sleep(Duration::from_secs(3));
-            }
-        });
         let shot = std::env::var_os("ORBIT_CAPTURE").map(PathBuf::from);
+        // Documentation captures must never enumerate a user's media.
+        let offline = shot.is_some() && std::env::var_os("ORBIT_LIVE_CAPTURE").is_none();
+        if !offline {
+            let (events, ctx2) = (tx.clone(), ctx.clone());
+            thread::spawn(move || {
+                let mut prev = None;
+                loop {
+                    let current = library::discover().map_err(|e| e.to_string());
+                    if prev.as_ref() != Some(&current) {
+                        prev = Some(current.clone());
+                        if events.send(Message::Devices(current)).is_err() {
+                            break;
+                        }
+                        ctx2.request_repaint();
+                    }
+                    thread::sleep(Duration::from_secs(3));
+                }
+            });
+        }
+        let mark = image::load_from_memory(include_bytes!("../assets/Orbit-192.png"))
+            .expect("bundled Orbit mark")
+            .to_rgba8();
+        let logo = ctx.load_texture(
+            "Orbit",
+            ColorImage::from_rgba_unmultiplied(
+                [mark.width() as usize, mark.height() as usize],
+                &mark,
+            ),
+            TextureOptions::LINEAR,
+        );
         let mut prefs = if shot.is_some() {
             Settings::default()
         } else {
@@ -202,9 +220,14 @@ impl App {
         }
         let spin = prefs.auto;
         let mut app = Self {
-            studio: Studio::new(cc.wgpu_render_state.clone().expect("Metal render state")),
+            logo,
+            studio: Studio::new(cc.wgpu_render_state.clone().expect("GPU render state")),
             prefs,
-            incoming: link::monitor(ctx.clone()),
+            incoming: if offline {
+                mpsc::channel().1
+            } else {
+                link::monitor(ctx.clone())
+            },
             live: None,
             ui_ctx: ctx,
             tx,
@@ -234,6 +257,11 @@ impl App {
             frames: 0,
         };
         match view.as_str() {
+            "about" => app.open(Panel::About),
+            "detached" => {
+                app.apart = true;
+                app.gap = 28.;
+            }
             "files" => app.open(Panel::Transfer),
             "studio" => app.open(Panel::Studio),
             "colors" => app.open(Panel::Colors),
@@ -464,7 +492,45 @@ impl App {
         let p = ui.painter();
         let width = side.width();
         let x = side.left() + 15.;
-        let y = side.top() + 10.;
+        let mark_center = pos2(x + 19., side.top() + 24.);
+        let about = hit(
+            ui,
+            Rect::from_min_size(side.min, vec2(140., 52.)),
+            "About Orbit",
+        )
+        .on_hover_text("About Orbit");
+        p.image(
+            self.logo.id(),
+            Rect::from_center_size(mark_center, Vec2::splat(54.)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        txt(
+            p,
+            mark_center + vec2(34., 0.),
+            Align2::LEFT_CENTER,
+            "Orbit",
+            26.,
+            INK,
+            true,
+        );
+        let setup = hit(
+            ui,
+            Rect::from_center_size(pos2(side.right() - 23., mark_center.y), Vec2::splat(39.)),
+            "Studio settings",
+        )
+        .on_hover_text("Studio controls");
+        if setup.hovered() {
+            p.circle_filled(setup.rect.center(), 19., CARD);
+        }
+        icon(
+            p,
+            setup.rect.center(),
+            "settings",
+            20.,
+            if setup.hovered() { INK } else { MUTED },
+        );
+        let y = side.top() + (side.height() * 0.096).clamp(59., 82.);
         let model = self.prefs.model;
         let title = &self.prefs.names[model.index()];
         let t = if title.is_empty() {
@@ -477,21 +543,11 @@ impl App {
             Rect::from_min_size(pos2(x, y), vec2(width - 14., 43.)),
             "Choose console",
         );
-        let bound = txt(
-            p,
-            pos2(x, y + 19.),
-            Align2::LEFT_CENTER,
-            t,
-            if t.chars().count() > 18 {
-                20.
-            } else if width < 272. {
-                21.
-            } else {
-                24.
-            },
-            INK,
-            true,
-        );
+        let mut size = if width < 272. { 21.0 } else { 24.0 };
+        while size > 12. && p.layout_no_wrap(t.to_owned(), bold(size), INK).size().x > width - 47. {
+            size -= 1.;
+        }
+        let bound = txt(p, pos2(x, y + 19.), Align2::LEFT_CENTER, t, size, INK, true);
         icon(
             p,
             pos2((bound.right() + 21.).min(side.right() - 6.), y + 19.),
@@ -515,11 +571,11 @@ impl App {
                 OK,
             )
         } else if online {
-            ("USB connected".into(), OK)
+            ("USB storage connected".into(), OK)
         } else if !self.browser.sources.is_empty() {
             ("SD card mounted".into(), OK)
         } else {
-            ("USB disconnected".into(), MUTED)
+            ("Gallery mode".into(), MUTED)
         };
         let mut label_x = x + 18.;
         if let Some(pct) = live.and_then(|l| l.battery) {
@@ -552,29 +608,15 @@ impl App {
             MUTED,
             true,
         );
-        let sub = if let Some(r) = live {
-            if r.colors.is_some() {
-                "Both Joy-Con attached"
-            } else {
-                "Waiting for Joy-Con"
-            }
-        } else if online {
-            "File transfer available"
-        } else {
-            "Gallery mode"
-        };
-        txt(
-            p,
-            pos2(x, y + 79.),
-            Align2::LEFT_CENTER,
-            sub,
-            14.,
-            MUTED,
-            false,
-        );
-        let top = side.top() + (side.height() * 0.214).clamp(119., 167.);
-        let step = ((side.bottom() - top - 66.) / 5.).clamp(67., 96.);
+        let top = side.top() + (side.height() * 0.236).clamp(146., 198.);
+        let step = ((side.bottom() - top - 68.) / 5.).clamp(67., 105.);
         let mut chosen = heading.clicked().then_some(Panel::Model);
+        if about.clicked() {
+            chosen = Some(Panel::About);
+        }
+        if setup.clicked() {
+            chosen = Some(Panel::Studio);
+        }
         for (i, (tab, ico, title, desc)) in [
             (
                 Panel::Transfer,
@@ -615,6 +657,11 @@ impl App {
         }
         let foot = Rect::from_min_size(pos2(side.left(), side.bottom() - 48.), vec2(width, 45.));
         let status = hit(ui, foot, "Connection settings");
+        p.hline(
+            side.x_range(),
+            foot.top() - 9.,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(23)),
+        );
         icon(
             p,
             foot.left_center() + vec2(25., 0.),
@@ -626,7 +673,7 @@ impl App {
             p,
             foot.left_center() + vec2(48., 0.),
             Align2::LEFT_CENTER,
-            "Connection",
+            "Connection & Orbit Link",
             14.,
             if status.hovered() { INK } else { MUTED },
             true,
@@ -755,7 +802,10 @@ impl App {
                 let r = hit(ui, Rect::from_center_size(at, vec2(155., 60.)), label);
                 let c = if r.hovered() { INK } else { MUTED };
                 let ball = at - vec2(0., 19.);
-                p.circle_filled(ball, 6.5, rgb(colors[i]));
+                let swatch = rgb(colors[i]);
+                p.circle_filled(ball, 15., swatch.gamma_multiply(0.055));
+                p.circle_filled(ball, 11., swatch.gamma_multiply(0.13));
+                p.circle_filled(ball, 7., swatch);
                 p.circle_stroke(
                     ball,
                     7.,
@@ -787,6 +837,12 @@ impl App {
                 "Toggle console display",
             )
             .on_hover_text("Toggle the model’s screen");
+            p.circle(
+                toggle.rect.center(),
+                23.,
+                Color32::from_white_alpha(if toggle.hovered() { 24 } else { 7 }),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
+            );
             icon(
                 p,
                 toggle.rect.center(),
@@ -1006,10 +1062,11 @@ impl eframe::App for App {
 }
 fn main() -> eframe::Result {
     let small = std::env::var_os("ORBIT_COMPACT").is_some();
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Orbit.png"))
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Orbit-192.png"))
         .expect("bundled app icon");
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_app_id("orbit-switch")
             .with_icon(icon)
             .with_inner_size(if small { [920., 650.] } else { [1200., 814.] })
             .with_min_inner_size([916., 650.])

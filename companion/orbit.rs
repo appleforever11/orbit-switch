@@ -157,11 +157,12 @@ pub extern "C" fn main() -> i32 {
                 }
             }
             if count.is_multiple_of(10) {
-                puts(c"\x1b[2J\x1b[2;3HOrbit Link 0.2  /  Joy-Con colors\n".as_ptr());
+                puts(c"\x1b[2J\x1b[2;3HOrbit Link 0.2.1  /  Joy-Con colors\n".as_ptr());
                 puts(
-                    c"  Attach both controllers and connect a USB data cable to your Mac.".as_ptr(),
+                    c"  Attach both controllers and connect a USB data cable to your computer."
+                        .as_ptr(),
                 );
-                puts(c"  Open Orbit on the Mac. Press + to exit.\n".as_ptr());
+                puts(c"  Open Orbit on your computer. Press + to exit.\n".as_ptr());
                 if valid {
                     printf(c"  Left  %08X    Right  %08X\n".as_ptr(), l.body, r.body);
                 } else {

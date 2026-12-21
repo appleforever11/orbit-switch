@@ -117,7 +117,15 @@ impl Mesh {
                 let z = side * (t - b) + b * a.sin();
                 let start = self.vertices.len() as u32;
                 for (corner, &r) in radii.iter().enumerate() {
-                    let r = r.clamp(b, w.min(h));
+                    // A large outer shoulder can extend past the centre. Scale
+                    // only adjacent corners whose combined radii exceed an edge.
+                    let horizontal = radii[corner ^ 1].max(b);
+                    let vertical = radii[corner ^ 3].max(b);
+                    let r = r.max(b);
+                    let fit = (2. * w / (r + horizontal))
+                        .min(2. * h / (r + vertical))
+                        .min(1.);
+                    let r = (r * fit).max(b);
                     let base = vec2(
                         if matches!(corner, 0 | 3) {
                             w - r

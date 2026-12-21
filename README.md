@@ -1,11 +1,25 @@
-# Orbit
+<p align="center"><img src="assets/Orbit-192.png" width="112" height="112" alt="Orbit app icon"></p>
+<h1 align="center">Orbit</h1>
+<p align="center">A 3D gallery and USB companion for Nintendo Switch and Switch 2</p>
+<p align="center">
+  <a href="https://github.com/appleforever11/orbit-switch/releases/latest"><strong>Download for macOS and Linux</strong></a> ·
+  <a href="#read-an-attached-pair">Orbit Link</a> ·
+  <a href="https://github.com/appleforever11/orbit-switch/issues">Report a problem</a>
+</p>
 
-[![Linux build](https://github.com/appleforever11/orbit-switch/actions/workflows/linux.yml/badge.svg)](https://github.com/appleforever11/orbit-switch/actions/workflows/linux.yml)
-[Download Orbit](https://github.com/appleforever11/orbit-switch/releases) · [Report a problem](https://github.com/appleforever11/orbit-switch/issues)
+![Orbit on macOS showing Switch 2 in the Graphite studio](docs/screenshots/gallery.jpg)
 
 I built Orbit to put my Nintendo Switch and Switch 2 in a 3D studio and manage their homebrew files from the same window. The desktop app is written in Rust with egui and wgpu. The optional Orbit Link companion is Rust linked against libnx or libounce.
 
-![Orbit on macOS showing Switch 2 in the Graphite studio](docs/screenshots/gallery.jpg)
+## Install
+
+| Platform | Download | How to run |
+| --- | --- | --- |
+| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. I signed this build locally. It has no Apple notarization. |
+| Ubuntu 24.04 on x86-64 | amd64 DEB | Install the local package with your software center. Open Orbit from the app launcher. |
+| Linux x86-64 with glibc 2.39 or later | Linux tar.gz | Extract the folder and run `./orbit-switch` from inside it. Install a Vulkan driver, libxkbcommon and libxkbcommon-x11. |
+
+I publish SHA-256 checksums alongside the downloads. Orbit Link is optional. The macOS app includes both companions under **Connection & Orbit Link**. On Linux download the companion for your console separately.
 
 ## Explore the gallery
 
@@ -13,7 +27,18 @@ Choose a console from the menu at the top left. Drag to turn or tilt it, scroll 
 
 Press **Space** to pause, **R** to reset or **F** for a larger view. The power icon toggles the artwork on the virtual display. It never sends a power command to your console.
 
+| Original Switch in the compact layout | Switch 2 with detached Joy-Con |
+| --- | --- |
+| ![Switch with neon controllers](docs/screenshots/classic.jpg) | ![Switch 2 with separate controllers](docs/screenshots/detached.jpg) |
+
+<details>
+<summary>Rear view and Joy-Con color controls</summary>
+
 ![Switch 2 rear with the U-shaped kickstand and trigger housings](docs/screenshots/rear.jpg)
+
+![Independent controller colors and photo sampling](docs/screenshots/colors.jpg)
+
+</details>
 
 ## Connect over USB
 
@@ -30,9 +55,13 @@ Orbit Link reports battery level and the system’s controller color fields. I t
 
 ## Build
 
+[![Linux build](https://github.com/appleforever11/orbit-switch/actions/workflows/linux.yml/badge.svg)](https://github.com/appleforever11/orbit-switch/actions/workflows/linux.yml)
+
 Install a current stable Rust toolchain. Run `cargo run --locked --release` from the repository. Run `cargo test --locked` for the offline tests. The Linux workflow builds on Ubuntu 24.04 x86-64 with Vulkan, X11 and Wayland support. Linux uses the desktop portal for file selection. Your account needs permission to open the USB interface.
 
 To build the optional companion, install devkitA64, libnx, libounce, elf2nro and nacptool. Run `rustup target add aarch64-unknown-none` for the stable toolchain and then `scripts/build-link.sh`. The outputs are in `target/companions`. You can set `DEVKITPRO` or `LIBNX` to point at existing kits.
+
+Run `scripts/macos.sh` on Apple silicon after building the companions, or `scripts/linux.sh` on Ubuntu x86-64. Both scripts write to `dist`. The Linux workflow starts the packaged app on a virtual X11 display using Mesa and captures a frame.
 
 ## Scope and references
 
