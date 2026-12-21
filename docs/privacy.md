@@ -2,7 +2,7 @@
 
 ## Optional usage counts
 
-The first time you open Orbit 0.2 or later, choose **Don’t share** or **Share anonymous counts**. Closing the question leaves sharing off and Orbit asks again next time. You can change your choice under **Help & feedback → Privacy**. All tools work either way. The update preference is independent.
+The first time you open Orbit 0.2 or later, choose **Don’t Share** or **Share**. Closing the question leaves sharing off and Orbit asks again next time. You can change your choice under **Help & feedback → Privacy**. All tools work either way. The update preference is independent.
 
 If you opt in, Orbit sends an activity count when you open the app or first interact with it on a new UTC day. It also counts which of eight tools you open. Each installation records at most one count of each kind per UTC day. A count contains only the platform (macOS or Linux) and a category. The categories are active, files, captures, homebrew, backups, studio, colors, link and releases.
 

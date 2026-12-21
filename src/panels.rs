@@ -97,7 +97,11 @@ impl App {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(106))
             .show(ctx, |ui| {
-                let w: f32 = if panel.uses_files() { 680. } else { 511. };
+                let w: f32 = match panel {
+                    Panel::Welcome | Panel::Link => 570.,
+                    _ if panel.uses_files() => 680.,
+                    _ => 511.,
+                };
                 ui.set_width(w.min(ctx.content_rect().width() - 86.));
                 ui.horizontal(|ui| {
                     ui.heading(panel.name());
@@ -113,6 +117,8 @@ impl App {
                     .max_height(ctx.content_rect().height() - 175.)
                     .min_scrolled_height(if panel.uses_files() {
                         (ctx.content_rect().height() - 180.).min(555.)
+                    } else if matches!(panel, Panel::Welcome | Panel::Link) {
+                        (ctx.content_rect().height() - 175.).min(530.)
                     } else {
                         355.
                     })
@@ -122,6 +128,7 @@ impl App {
                             ui.set_min_height((ctx.content_rect().height() - 190.).min(540.));
                         }
                         match panel {
+                            Panel::Welcome => self.welcome(ui),
                             Panel::Privacy => self.privacy(ui),
                             Panel::Support => self.help(ui),
                             Panel::About => self.about(ui),
@@ -137,7 +144,11 @@ impl App {
                         }
                     });
             });
-        if dismiss || modal.should_close() {
+        if (dismiss || modal.should_close()) && self.panel == Some(panel) {
+            if panel == Panel::Privacy {
+                self.finish_privacy();
+                return;
+            }
             self.panel = None;
             self.browser.waiting = None;
             self.sample = None;
@@ -254,6 +265,9 @@ impl App {
     }
     fn joy_colors(&mut self, ui: &mut Ui) {
         let live = self.active_live();
+        if let Some(pct) = live.and_then(|r| r.battery) {
+            ui.label(format!("Console battery  ·  {pct}%"));
+        }
         let detected = live.and_then(|v| v.colors);
         let two = self.prefs.model == Generation::Two;
         if let Some(pair) = detected {
@@ -508,11 +522,74 @@ impl App {
             note(ui, self.browser.mount_error.clone());
         }
     }
+    fn welcome(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.image((self.logo.id(), Vec2::splat(60.)));
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Welcome to Orbit").font(bold(21.)));
+                note(
+                    ui,
+                    "Orbit Link is optional. Start with what you want to do.",
+                );
+            });
+        });
+        ui.add_space(6.);
+        for (heading, body, button, target) in [
+            (
+                "Explore the gallery",
+                "Choose a console in the sidebar and drag to rotate. No hardware needed.",
+                "Open gallery",
+                None,
+            ),
+            (
+                "Browse your microSD",
+                "Use MTP and a USB data cable, or use a card reader. Leave Orbit Link closed.",
+                "File transfer",
+                Some(Panel::Transfer),
+            ),
+            (
+                "Live battery and Joy-Con colors",
+                "Install Orbit Link, attach both Joy-Con and launch it in handheld mode. USB works offline.",
+                "Set up Orbit Link",
+                Some(Panel::Link),
+            ),
+        ] {
+            ui.separator();
+            let start = ui
+                .horizontal(|ui| {
+                    let width = (ui.available_width() - 148.).max(140.);
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            ui.label(RichText::new(heading).font(bold(16.)));
+                            note(ui, body);
+                        },
+                    );
+                    ui.add_sized([133., 36.], Button::new(button).corner_radius(18))
+                        .clicked()
+                })
+                .inner;
+            if start {
+                if let Some(panel) = target {
+                    self.open(panel);
+                } else {
+                    self.panel = None;
+                }
+            }
+        }
+        ui.add_space(5.);
+        note(
+            ui,
+            "Reopen this guide from Help & feedback → Getting started.",
+        );
+    }
     fn connect_help(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("USB file transfer").font(bold(16.)));
         note(
             ui,
-            "Use a USB data cable. Open your homebrew menu’s MTP service to browse the SD card. For the stock album, go to System Settings → Data Management → Manage Screenshots and Videos → Copy to a Computer via USB.",
+            "Use a data cable and start MTP in the homebrew menu. For the stock album, choose System Settings → Data Management → Manage Screenshots and Videos → Copy to a Computer via USB.",
         );
         if self.browser.sources.is_empty() {
             note(
@@ -535,10 +612,27 @@ impl App {
             self.open(Panel::Transfer);
         }
         ui.separator();
-        ui.label(RichText::new("Orbit Link").font(bold(16.)));
+        ui.label(RichText::new("Orbit Link  ·  Optional").font(bold(16.)));
+        if let Some(reading) = self.active_live() {
+            ui.colored_label(
+                OK,
+                reading.battery.map_or_else(
+                    || "Orbit Link connected".into(),
+                    |level| format!("Orbit Link connected  ·  {level}% battery"),
+                ),
+            );
+        }
         note(
             ui,
-            "Launch Orbit Link in handheld mode for battery and Joy-Con readings. Press + to exit and resume file transfers. These USB modes run separately.",
+            "1. Select the right model. Choose Homebrew → Add Orbit Link or copy its NRO to /switch/OrbitLink/OrbitLink.nro. Back up any previous copy.",
+        );
+        note(
+            ui,
+            "2. Finish copying, eject the volume and stop MTP. Attach both Joy-Con and launch Orbit Link from the homebrew menu.",
+        );
+        note(
+            ui,
+            "3. Open Colors for live readings over USB. To browse files again, press + on the console and restart MTP.",
         );
         let m = self.prefs.model;
         if let Some(path) = companion(m) {

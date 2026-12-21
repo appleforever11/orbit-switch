@@ -36,6 +36,7 @@ use support::Event as Diagnostic;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
+    Welcome,
     Privacy,
     Support,
     About,
@@ -54,6 +55,7 @@ impl Panel {
         match self {
             Self::About => "About Orbit",
             Self::Privacy => "Usage privacy",
+            Self::Welcome => "Getting started",
             Self::Support => "Help & feedback",
             Self::Model => "Choose a console",
             Self::Transfer => "File transfer",
@@ -171,6 +173,7 @@ struct App {
     live: Option<link::Reading>,
     browser: Browser,
     panel: Option<Panel>,
+    welcome_pending: bool,
     tick: Instant,
     angle: f32,
     tilt: f32,
@@ -266,6 +269,7 @@ impl App {
             rx,
             browser: Browser::default(),
             panel: None,
+            welcome_pending: false,
             tick: Instant::now(),
             angle: match view.as_str() {
                 "rear" => 3.04,
@@ -293,6 +297,8 @@ impl App {
         };
         match view.as_str() {
             "about" => app.open(Panel::About),
+            "welcome" => app.open(Panel::Welcome),
+            "connection" => app.open(Panel::Link),
             "privacy" => app.open(Panel::Privacy),
             "support" => app.open(Panel::Support),
             "detached" => {
@@ -306,6 +312,7 @@ impl App {
             _ => {}
         }
         if app.shot.is_none() && app.support.consent.is_none() {
+            app.welcome_pending = true;
             app.open(Panel::Privacy);
         }
         app
@@ -388,6 +395,13 @@ impl App {
             _ => vec![],
         };
         self.run(Task::List(path));
+    }
+    fn finish_privacy(&mut self) {
+        if std::mem::take(&mut self.welcome_pending) {
+            self.open(Panel::Welcome);
+        } else {
+            self.panel = None;
+        }
     }
     fn open(&mut self, p: Panel) {
         self.support.opening(p);

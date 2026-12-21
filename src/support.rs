@@ -159,6 +159,57 @@ fn preview(ui: &mut Ui, id: &str, body: &str, height: f32) {
         });
 }
 
+// Keep an actual egui button for keyboard navigation and accessibility.
+// Paint the two-color background underneath it, clipped by the pill profile.
+fn decline(ui: &mut Ui, width: f32) -> Response {
+    let background = ui.painter().add(Shape::Noop);
+    let response = ui.add_sized(
+        [width, 48.],
+        Button::new(
+            RichText::new("Don’t Share")
+                .font(bold(17.))
+                .color(Color32::WHITE),
+        )
+        .frame(false),
+    );
+    let r = response.rect;
+    let radius = (r.height() * 0.5).min(r.width() * 0.5);
+    let mut mesh = Mesh::default();
+    let lift = if response.is_pointer_button_down_on() {
+        0
+    } else if response.hovered() {
+        16
+    } else {
+        6
+    };
+    for i in 0..=64u32 {
+        let t = i as f32 / 64.;
+        let x = r.left() + r.width() * t;
+        let dx = (radius - (x - r.left()).min(r.right() - x)).max(0.);
+        let inset = radius - (radius * radius - dx * dx).max(0.).sqrt();
+        let color = Color32::from_rgb(
+            (13. + 171. * t) as u8 + lift,
+            (89. - 53. * t) as u8 + lift,
+            (203. - 137. * t) as u8 + lift,
+        );
+        mesh.colored_vertex(pos2(x, r.top() + inset), color);
+        mesh.colored_vertex(pos2(x, r.bottom() - inset), color);
+        if i > 0 {
+            let k = 2 * i;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k, k - 1, k + 1);
+        }
+    }
+    ui.painter().set(background, Shape::mesh(mesh));
+    let stroke = if response.has_focus() {
+        Stroke::new(2.0_f32, Color32::WHITE)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_white_alpha(63))
+    };
+    ui.painter().rect_stroke(r, 24, stroke, StrokeKind::Inside);
+    response
+}
+
 impl App {
     pub(super) fn privacy(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -187,17 +238,18 @@ impl App {
             });
         }
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-            for (label, value) in [("Don’t share", false), ("Share anonymous counts", true)] {
-                if ui.add_sized([width, 37.], Button::new(label)).clicked() && self.shot.is_none() {
-                    if service::set_consent(value).is_ok() {
-                        self.support.consent = Some(value);
-                        self.support.record(Metric::Active);
-                        self.panel = None;
-                    } else {
-                        self.support.consent = Some(false);
-                        self.notice = "Couldn’t save the change. Sharing is paused for this session. Check your settings folder permissions and try again.".into();
-                    }
+            let available = ui.available_width() - ui.spacing().item_spacing.x;
+            let no = decline(ui, available * 0.63).clicked();
+            let yes = ui.add_sized([available*0.37, 37.], Button::new("Share").corner_radius(19)).clicked();
+            if (no || yes) && self.shot.is_none() {
+                let value = yes && !no;
+                if service::set_consent(value).is_ok() {
+                    self.support.consent = Some(value);
+                    self.support.record(Metric::Active);
+                    self.finish_privacy();
+                } else {
+                    self.support.consent = Some(false);
+                    self.notice = "Couldn’t save the change. Sharing is paused for this session. Check your settings folder permissions and try again.".into();
                 }
             }
         });
@@ -346,6 +398,9 @@ impl App {
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
+                if ui.button("Getting started").clicked() {
+                    self.open(Panel::Welcome);
+                }
                 if ui.button("Privacy").clicked() {
                     self.open(Panel::Privacy);
                 }
