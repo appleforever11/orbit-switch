@@ -8,7 +8,7 @@
   <a href="https://github.com/appleforever11/orbit-switch/issues">Report a problem</a>
 </p>
 
-![Orbit on macOS showing Switch 2 in the Graphite studio](docs/screenshots/gallery.jpg)
+![Orbit on macOS showing Switch 2 with Lagoon lighting](docs/screenshots/lagoon.jpg)
 
 I built Orbit to put my Nintendo Switch and Switch 2 in a 3D studio and manage their homebrew files from the same window. The desktop app is written in Rust with egui and wgpu. The optional Orbit Link companion is Rust linked against libnx or libounce.
 
@@ -28,12 +28,20 @@ Choose a console from the menu at the top left. The gallery opens still. Drag to
 
 Use the **arrow keys** for small adjustments or **Turn 90°** for a single quarter turn. Press **R** to reset or **F** for a larger view. The power icon toggles the artwork on the virtual display. It never sends a power command to your console.
 
+I used Rust bindings to AppKit for the floating sidebar and control groups on macOS 26 and later. The glass sits above a native color gradient matched to the selected studio. Text, icons and input stay in egui. On Linux and older Macs, a wgpu shader samples the studio lighting and reflection. Dialogs use a solid dark surface for readability.
+
 | Original Switch in the compact layout | Switch 2 with detached Joy-Con |
 | --- | --- |
 | ![Switch with neon controllers](docs/screenshots/classic.jpg) | ![Switch 2 with separate controllers](docs/screenshots/detached.jpg) |
 
 <details>
-<summary>Rear view and Joy-Con color controls</summary>
+<summary>Lighting presets, rear view and Joy-Con colors</summary>
+
+![Studio control panel with four lighting samples](docs/screenshots/studio.jpg)
+
+| Graphite | Twilight |
+| --- | --- |
+| ![Graphite studio](docs/screenshots/gallery.jpg) | ![Twilight studio](docs/screenshots/twilight.jpg) |
 
 ![Switch 2 rear with the U-shaped kickstand and trigger housings](docs/screenshots/rear.jpg)
 
@@ -70,7 +78,7 @@ Run `scripts/macos.sh` on Apple silicon after building the companions, or `scrip
 
 ## Scope and references
 
-I verified the USB connection, new-file upload, byte-for-byte readback and Orbit Link battery and controller reports on an actual Switch 2 from an Apple Silicon Mac. Hardware support for the original Switch and the stock capture album remains unverified. Orbit assumes you already have compatible homebrew support where required. It does not modify firmware.
+I verified USB file transfer, byte-for-byte readback and Orbit Link battery and controller reports on a Switch 2 from an Apple silicon Mac. I read the same file through the Finder volume and through Orbit. I tested desktop writes using temporary data on macOS and in a Linux GVfs session. Physical Linux USB access, the original Switch and the stock capture album remain unverified. Orbit assumes you already have compatible homebrew support where required. It does not modify firmware.
 
 I used Nintendo’s [Switch specifications](https://www.nintendo.com/au/nintendo-switch-family/switch/), [Switch 2 product views](https://www.nintendo.com/sg/hardware/switch2/specs/index.html) and [Joy-Con 2 diagrams](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68499) together with my own front and rear photos. The meshes are visual reconstructions. The dimensions of small details are estimates. The outline sampling example takes Nintendo’s 2220 by 1272 front view as local input.
 

@@ -8,6 +8,8 @@ struct Scene {
     studio: vec4f,  // environment, display power, display mode, half width
     keys_l: vec4f,
     keys_r: vec4f,
+    canvas: vec4f, // logical width and height, stage inset fraction, native material
+    panes: array<vec4f,6>,
 };
 @group(0) @binding(0) var<uniform> s: Scene;
 @group(0) @binding(1) var photo: texture_2d<f32>;
@@ -38,7 +40,7 @@ struct Surface {
     v=rx(v,camera);
     normal=rx(normal,camera);
     let w=1.-v.z/distance;
-    let ndc=vec4f(v.xy*s.view.xy+vec2f(0.,s.view.z*w),.4-v.z/520.,w);
+    let ndc=vec4f(v.xy*s.view.xy+vec2f(s.canvas.z,s.view.z)*w,.4-v.z/520.,w);
     return Surface(ndc,v,normal,uv,vec3f(m,side,f32(inst)),p);
 }
 fn sat(v:f32)->f32{return clamp(v,0.,1.);}
@@ -178,11 +180,34 @@ fn wallpaper(uv:vec2f)->vec3f{
 }
 @fragment fn studio(@builtin(position) px:vec4f)->@location(0) vec4f{
     let dim=vec2f(textureDimensions(photo));
-    let uv=px.xy/dim;
+    let screen=px.xy/dim;
+    let point=screen*s.canvas.xy;
+    var edge=5000.;
+    var normal=vec2f(0.,-1.);
+    if s.canvas.z>0. {
+        for(var i=0;i<6;i++){
+            let pane=s.panes[i];
+            let radius=select(min(pane.z,pane.w),29.,i==0);
+            let coord=point-pane.xy;
+            let q=abs(coord)-pane.zw+radius;
+            let d=length(max(q,vec2f(0.)))+min(0.,max(q.x,q.y))-radius;
+            if d<edge{
+                edge=d;
+                let outward=sign(coord)*max(q,vec2f(0.));
+                normal=outward/max(.001,length(outward));
+            }
+        }
+    }
+    let inside=1.-smoothstep(-.62,.62,edge);
+    // On systems without AppKit, refract the actual underlying studio,
+    // including the reflected hardware, along the rounded glass bevel.
+    let bend=inside*exp(-abs(edge)*.14)*14.;
+    let uv=screen-normal*bend/s.canvas.xy;
+    let stage_width=1.-s.canvas.z;
     let floor_y=.5-.5*s.view.z+.5*s.view.y*s.view.w*cos(camera);
     let f=(uv.y-floor_y);
-    let centered=uv.x-.5;
-    let p=vec2f(centered*dim.x/dim.y,uv.y-.54);
+    let centered=(uv.x-.5-s.canvas.z*.5)/stage_width;
+    let p=vec2f(centered*dim.x*stage_width/dim.y,uv.y-.54);
     let cool=blue();
     let warm=pink();
     let radial=exp(-dot(p*vec2f(1.36,2.0),p*vec2f(1.36,2.0))*1.5);
@@ -196,7 +221,7 @@ fn wallpaper(uv:vec2f)->vec3f{
     let floor_light=(.21+.35*exp(-sq(centered*2.7)))*exp(-max(f,0.)*9.6);
     let ground=vec3f(.054,.058,.087)+(pool+.18)*floor_light+.088*radial;
     bg=mix(bg,ground,fade);
-    let width=s.view.x*s.studio.w*.49;
+    let width=s.view.x*s.studio.w*.49/stage_width;
     let len=width*(abs(cos(s.pose.x))+.08);
     let shadow=f+centered*sin(s.pose.x)*.105;
     let span=max(0.,abs(centered)-len*.70);
@@ -204,7 +229,20 @@ fn wallpaper(uv:vec2f)->vec3f{
     bg*=1.-.38*exp(-sq(span/.081)-sq(shadow/.017));
     bg=mix(vec3f(.041,.044,.074),bg,smoothstep(-.02,.38,uv.y));
     bg=mix(bg,vec3f(.042,.046,.076),smoothstep(.8,1.10,uv.y)*.74);
-    if s.studio.x==3. {
+    if s.studio.x==1. {
+        // Low-frequency, window-space light across the full width. Only
+        // the contact shadow and the reflected console use stage coordinates.
+        let sea=exp(-sq((uv.y-.39+.13*uv.x)*2.9)-sq((uv.x-.20)*1.85));
+        let deep=exp(-sq((uv.y-.50)*2.55)-sq((uv.x-.90)*2.17));
+        let sky=exp(-sq((uv.y-.15)*3.7)-sq((uv.x-.61)*2.8));
+        let sheen=exp(-sq((f+.047)*7.2));
+        bg=vec3f(.017,.051,.111)+vec3f(.014,.32,.32)*sea
+           +vec3f(.035,.19,.436)*deep+vec3f(.031,.114,.23)*sky;
+        bg+=(vec3f(.04,.16,.184)+mix(vec3f(.05,.14,.09),vec3f(.12,.12,.23),uv.x))*sheen*(.38+.62*exp(-sq(centered*2.1)));
+        bg+=vec3f(.03,.10,.13)*exp(-sq((uv.y-.86)*4.6)-sq((uv.x-.15)*2.75));
+        bg*=1.-.81*exp(-sq(span/.117)-sq(shadow/.039));
+        bg*=1.-.45*exp(-sq(span/.082)-sq(shadow/.013));
+    }else if s.studio.x==3. {
         let ground_h=exp(-sq((f+.035)*9.4));
         let stage=exp(-sq(centered*2.46));
         let wall_glow=exp(-sq((uv.y-.466)*3.3)-sq(centered*2.43));
@@ -216,7 +254,10 @@ fn wallpaper(uv:vec2f)->vec3f{
         bg+=(cyan+coral)*(.50*rim+.28*ground_h);
         bg*=1.-.79*exp(-sq(span/.120)-sq(shadow/.035));
         bg*=1.-.47*exp(-sq(span/.082)-sq(shadow/.014));
-        bg=mix(vec3f(.087,.093,.101),bg,smoothstep(.0,.187,uv.x));
+        bg+=vec3f(.00,.042,.079)*exp(-sq((uv.x-.12)*3.4)-sq((uv.y-.39)*2.9));
+    }else{
+        bg+=cool*.205*exp(-sq((uv.x-.15)*2.7)-sq((uv.y-.44)*2.7));
+        bg+=warm*.082*exp(-sq((uv.x-.06)*3.9)-sq((uv.y-.85)*3.3));
     }
     bg+=noise(px.xy)*.012;
     let sample=textureSampleLevel(photo,linear_sampler,uv,0.);
@@ -232,5 +273,20 @@ fn wallpaper(uv:vec2f)->vec3f{
         bg+=lit*(select(.58,.39,s.studio.x==3.)/13.)*exp(-max(0.,f)*10.)*(1.-smoothstep(.14,.29,f));
     }
     let a=smoothstep(.42,1.,sample.a);
-    return vec4f(mix(bg,sample.rgb,a),1.);
+    let shade=1.-.21*exp(-max(edge,0.)*.078);
+    let surface=mix(bg,sample.rgb,a)*shade;
+    if s.canvas.z>0. && edge<1. {
+        let spec=pow(abs(dot(normal,vec2f(-.55,-.835))),4.);
+        let rim=(.16+.45*spec)*exp(-sq((edge+.56)*1.5));
+        if s.canvas.w>.5 {
+            // Premultiplied alpha reveals the system material behind the
+            // Metal layer. Keep foreground glyphs on the top surface.
+            let alpha=1.-inside;
+            return vec4f(surface*alpha+vec3f(rim*.34),alpha);
+        }
+        let tint=vec3f(.042,.066,.10)+surface*.55;
+        let light=vec3f(.84,.94,1.)*(.024+.046*(1.-uv.y)+rim+(.06+.15*spec)*exp(-abs(edge)*.20));
+        return vec4f(mix(surface,tint+light,inside),1.);
+    }
+    return vec4f(surface,1.);
 }

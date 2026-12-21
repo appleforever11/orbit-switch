@@ -24,6 +24,9 @@ pub struct View {
     pub display: bool,
     pub lid: bool,
     pub expanded: bool,
+    pub inset: f32,
+    pub native: bool,
+    pub panes: [[f32; 4]; 6],
 }
 struct Geometry {
     vertices: gpu::Buffer,
@@ -50,7 +53,7 @@ pub struct Studio {
     atlas: gpu::TextureView,
     targets: Option<Targets>,
     custom: bool,
-    last: Option<[[f32; 4]; 7]>,
+    last: Option<[[f32; 4]; 14]>,
 }
 fn pipeline(d: &gpu::Device, module: &gpu::ShaderModule, geometry: bool) -> gpu::RenderPipeline {
     let (v, f) = if geometry {
@@ -158,7 +161,7 @@ impl Studio {
         let compose = pipeline(d, &shader, false);
         let uniform = d.create_buffer(&gpu::BufferDescriptor {
             label: Some("Studio"),
-            size: 112,
+            size: 224,
             usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -286,10 +289,11 @@ impl Studio {
             .as_ref()
             .expect("render targets allocated for this frame");
         let (width, height) = view.model.dimensions();
+        let stage_w = w - view.inset;
         let shown = if view.expanded {
-            (w * 0.84).min(h * 1.64)
+            (stage_w * 0.84).min(h * 1.64)
         } else {
-            (w * 0.80).min((h - 243.).max(255.) * 1.44)
+            (stage_w * 0.80).min((h - 243.).max(255.) * 1.44)
         };
         let px = shown * view.zoom / (width + view.gap * 1.7);
         let rgb = |[r, g, b]: Rgb| [r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.];
@@ -316,6 +320,13 @@ impl Studio {
             ],
             keys[0],
             keys[1],
+            [w, h, view.inset / w, view.native as u8 as f32],
+            view.panes[0],
+            view.panes[1],
+            view.panes[2],
+            view.panes[3],
+            view.panes[4],
+            view.panes[5],
         ];
         if self.last.as_ref() == Some(&data) {
             return t.id;

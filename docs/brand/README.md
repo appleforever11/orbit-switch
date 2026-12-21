@@ -14,6 +14,6 @@ The Orbit icon pairs a cyan and coral controller in the shape of an O, crossed b
 
 The interface uses Inter for text and Lucide for symbols. The Graphite studio has a charcoal background (`#16181A`) and nearly white type (`#F4F5F7`). Cyan (`#59CEF9`) and coral (`#FF8667`) pick up the two controller colors. Green indicates a connection or a successful operation.
 
-I rendered the cover using the desktop app’s meshes, lighting and reflection pass. Run `cargo run --locked --example cover -- Orbit-cover.png` to generate it. Run `ORBIT_CAPTURE=gallery.png cargo run --locked` for a clean gallery screenshot. This mode skips device discovery and uses the default preferences. Set `ORBIT_VIEW` to `classic`, `rear`, `detached` or `colors` to reproduce the other views.
+I rendered the cover using the desktop app’s meshes, lighting and reflection pass. Run `cargo run --locked --example cover -- Orbit-cover.png` to generate it. The screenshots in the media kit show the macOS window with native glass. Run `ORBIT_CAPTURE=gallery.png cargo run --locked` to capture the cross-platform shader version. This mode skips device discovery and uses the default preferences. Set `ORBIT_VIEW` to `lagoon`, `twilight`, `classic`, `rear`, `detached`, `studio` or `colors` for the other views.
 
 Orbit is an independent project. Nintendo product names and marks belong to their respective owners.

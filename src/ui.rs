@@ -4,7 +4,7 @@ pub const BG: Color32 = Color32::from_rgb(22, 24, 26);
 pub const CARD: Color32 = Color32::from_rgb(41, 43, 46);
 pub const SOFT: Color32 = Color32::from_rgb(34, 36, 39);
 pub const INK: Color32 = Color32::from_rgb(244, 245, 247);
-pub const MUTED: Color32 = Color32::from_rgb(169, 172, 179);
+pub const MUTED: Color32 = Color32::from_rgb(194, 206, 218);
 pub const LINE: Color32 = Color32::from_rgb(68, 71, 77);
 pub const OK: Color32 = Color32::from_rgb(102, 222, 169);
 pub const SKY: Color32 = Color32::from_rgb(89, 206, 249);
@@ -51,8 +51,9 @@ pub fn set_style(ctx: &Context) {
         s.visuals.override_text_color = Some(INK);
         s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(54, 57, 61);
         s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        s.visuals.widgets.inactive.corner_radius = 8.into();
-        s.visuals.widgets.hovered.corner_radius = 8.into();
+        s.visuals.widgets.inactive.corner_radius = 15.into();
+        s.visuals.widgets.hovered.corner_radius = 15.into();
+        s.visuals.widgets.active.corner_radius = 15.into();
         s.visuals.selection.bg_fill = Color32::from_rgb(54, 92, 119);
         s.visuals.window_corner_radius = 18.into();
         s.visuals.hyperlink_color = SKY;
@@ -113,15 +114,17 @@ pub fn hit(ui: &Ui, rect: Rect, name: &str) -> Response {
 pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool {
     let p = ui.painter();
     let r = hit(ui, rect, title);
-    p.rect_filled(
-        rect,
-        13,
-        if r.hovered() {
-            Color32::from_rgb(55, 57, 61)
-        } else {
-            CARD
-        },
-    );
+    if r.hovered() || r.is_pointer_button_down_on() {
+        p.rect_filled(
+            rect,
+            18,
+            Color32::from_white_alpha(if r.is_pointer_button_down_on() {
+                40
+            } else {
+                23
+            }),
+        );
+    }
     let tint = match sym {
         "arrow-left-right" => SKY,
         "images" => Color32::from_rgb(175, 169, 255),
@@ -130,10 +133,10 @@ pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool 
         _ => Color32::from_rgb(194, 206, 226),
     };
     let center = pos2(rect.left() + 34., rect.center().y);
-    p.rect_filled(
-        Rect::from_center_size(center, Vec2::splat(38.)),
-        11,
-        tint.gamma_multiply(if r.hovered() { 0.21 } else { 0.105 }),
+    p.circle_filled(
+        center,
+        19.,
+        tint.gamma_multiply(if r.hovered() { 0.25 } else { 0.14 }),
     );
     icon(p, center, sym, 21., tint);
     txt(
@@ -159,16 +162,20 @@ pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool 
         pos2(rect.right() - 22., rect.center().y),
         "chevron-right",
         17.,
-        Color32::from_gray(122),
+        Color32::from_white_alpha(148),
     );
     r.clicked()
 }
 pub fn plain(ui: &Ui, at: Pos2, label: &str, sym: &str) -> bool {
     let r = hit(ui, Rect::from_center_size(at, vec2(98., 64.)), label);
+    if r.hovered() {
+        ui.painter()
+            .rect_filled(r.rect, 27, Color32::from_white_alpha(22));
+    }
     let col = if r.hovered() {
         INK
     } else {
-        Color32::from_gray(193)
+        Color32::from_gray(236)
     };
     icon(ui.painter(), at - vec2(0., 11.), sym, 24., col);
     txt(
@@ -186,14 +193,11 @@ pub fn outline(ui: &Ui, rect: Rect, title: &str, sym: &str) -> bool {
     let r = hit(ui, rect, title);
     let p = ui.painter();
     if r.hovered() {
-        p.rect_filled(rect, 9, SOFT);
+        p.rect_filled(rect, 19, Color32::from_white_alpha(27));
     }
-    p.rect_stroke(
-        rect,
-        9,
-        Stroke::new(1.0_f32, if r.hovered() { MUTED } else { LINE }),
-        StrokeKind::Inside,
-    );
+    if title == "Exit gallery" {
+        p.rect_filled(rect, 19, SOFT);
+    }
     let c = rect.center();
     icon(p, pos2(rect.left() + 20., c.y), sym, 16., MUTED);
     txt(
@@ -209,6 +213,36 @@ pub fn outline(ui: &Ui, rect: Rect, title: &str, sym: &str) -> bool {
 }
 pub fn note(ui: &mut Ui, t: impl Into<String>) {
     ui.label(RichText::new(t).color(MUTED).size(14.));
+}
+pub fn switch_row(ui: &mut Ui, label: &str, value: &mut bool) {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 32.));
+    let mut response = hit(ui, rect, label);
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *value, label));
+    let p = ui.painter();
+    txt(
+        p,
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        15.,
+        INK,
+        false,
+    );
+    let center = rect.right_center() - vec2(23., 0.);
+    let track = Rect::from_center_size(center, vec2(44., 25.));
+    let fraction = ui.ctx().animate_bool(response.id, *value);
+    let fill = Color32::from_gray(if response.hovered() { 106 } else { 81 })
+        .lerp_to_gamma(Color32::from_rgb(43, 176, 109), fraction);
+    p.rect_filled(track, 13, fill);
+    p.circle_filled(
+        center + vec2(19. * (fraction - 0.5), 0.),
+        10.,
+        Color32::WHITE,
+    );
 }
 pub fn image_button(ui: &mut Ui, sym: &str, title: &str) -> bool {
     let r = ui

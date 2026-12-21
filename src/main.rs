@@ -1,5 +1,6 @@
 mod colors;
 mod decals;
+mod glass;
 mod icons;
 mod library;
 mod link;
@@ -146,6 +147,7 @@ struct Browser {
 }
 
 struct App {
+    material: glass::Material,
     logo: TextureHandle,
     studio: Studio,
     prefs: Settings,
@@ -219,7 +221,17 @@ impl App {
             prefs.display = false;
             prefs.lid = true;
         }
+        if view == "twilight" {
+            prefs.lighting = 0;
+        }
+        if view == "silver" {
+            prefs.lighting = 2;
+        }
+        if view == "lagoon" {
+            prefs.lighting = 1;
+        }
         let mut app = Self {
+            material: glass::Material::new(cc, shot.is_none()),
             logo,
             studio: Studio::new(cc.wgpu_render_state.clone().expect("GPU render state")),
             prefs,
@@ -677,7 +689,7 @@ impl App {
             true,
         );
         let top = side.top() + (side.height() * 0.236).clamp(146., 198.);
-        let step = ((side.bottom() - top - 68.) / 5.).clamp(67., 105.);
+        let step = ((side.bottom() - top - 68.) / 5.).clamp(65., 110.);
         let mut chosen = heading.clicked().then_some(Panel::Model);
         if about.clicked() {
             chosen = Some(Panel::About);
@@ -689,7 +701,7 @@ impl App {
             (
                 Panel::Transfer,
                 "arrow-left-right",
-                "File Transfer",
+                "File transfer",
                 "USB & SD card",
             ),
             (Panel::Album, "images", "Captures", "Screenshots & videos"),
@@ -702,13 +714,13 @@ impl App {
             (
                 Panel::Backups,
                 "archive",
-                "Save Backups",
+                "Save backups",
                 "JKSV & Checkpoint",
             ),
             (
                 Panel::Scene,
                 "file-text",
-                "Release Notes",
+                "Release notes",
                 "Community projects",
             ),
         ]
@@ -719,6 +731,13 @@ impl App {
                 pos2(side.left(), top + step * i as f32),
                 vec2(width, step - 9.),
             );
+            if i != 0 {
+                p.hline(
+                    r.left() + 66.0..=r.right() - 16.,
+                    r.top() - 4.,
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
+                );
+            }
             if command(ui, r, ico, title, desc) {
                 chosen = Some(tab);
             }
@@ -760,7 +779,9 @@ impl App {
             self.open(tab);
         }
     }
-    fn studio_ui(&mut self, ui: &mut Ui, area: Rect, dt: f32) {
+    fn studio_ui(&mut self, ui: &mut Ui, layout: glass::Layout, dt: f32) {
+        let area = layout.stage;
+        let native = self.material.sync(layout, self.prefs.lighting);
         let center = area.center();
         let region = Rect::from_min_max(
             pos2(area.left() + 16., area.top() + area.height() * 0.19),
@@ -818,14 +839,17 @@ impl App {
             lid: self.prefs.lid,
             display: self.prefs.display,
             expanded: self.full,
+            inset: area.left(),
+            native,
+            panes: layout.data(),
         };
         let id = self
             .studio
-            .draw(area.size(), ui.ctx().pixels_per_point(), &v);
+            .draw(layout.window.size(), ui.ctx().pixels_per_point(), &v);
         let p = ui.painter();
         p.image(
             id,
-            area,
+            layout.window,
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             Color32::WHITE,
         );
@@ -850,43 +874,41 @@ impl App {
                 self.turn_quarter();
             }
         } else {
-            let top = area.top() + (area.height() * 0.143).clamp(79., 125.);
-            let width = area.width();
+            let [_, header, bar, dock, options, flip] = layout.panes;
             let mut pick = None;
             for (i, side) in [-1., 1.].into_iter().enumerate() {
-                let at = pos2(center.x + side * width * 0.286, top);
+                let at = header.center() + vec2(side * 113., 0.);
                 let label = if i == 0 {
                     "Left Joy-Con"
                 } else {
                     "Right Joy-Con"
                 };
-                let r = hit(ui, Rect::from_center_size(at, vec2(155., 60.)), label);
-                let c = if r.hovered() { INK } else { MUTED };
-                let ball = at - vec2(0., 19.);
+                let r = hit(ui, Rect::from_center_size(at, vec2(157., 42.)), label);
+                if r.hovered() {
+                    p.rect_filled(r.rect, 21, Color32::from_white_alpha(20));
+                }
                 let swatch = rgb(colors[i]);
-                p.circle_filled(ball, 15., swatch.gamma_multiply(0.055));
-                p.circle_filled(ball, 11., swatch.gamma_multiply(0.13));
-                p.circle_filled(ball, 7., swatch);
-                p.circle_stroke(
+                let ball = at - vec2(if i == 0 { 53. } else { 58. }, 0.);
+                p.circle_filled(ball, 11., swatch.gamma_multiply(0.16));
+                p.circle(
                     ball,
-                    7.,
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(88)),
+                    6.5,
+                    swatch,
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(86)),
                 );
                 txt(
                     p,
-                    at + vec2(0., 6.),
+                    at + vec2(12., 0.),
                     Align2::CENTER_CENTER,
                     label,
                     14.,
-                    c,
+                    INK,
                     true,
                 );
-                p.line_segment(
-                    [
-                        at + vec2(0., 23.),
-                        at + vec2(0., (area.height() * 0.082).min(60.)),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(49)),
+                p.vline(
+                    header.center().x + side * 32.,
+                    at.y - 11.0..=at.y + 11.0,
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
                 );
                 if r.clicked() {
                     pick = Some(Panel::Colors);
@@ -894,39 +916,23 @@ impl App {
             }
             let toggle = hit(
                 ui,
-                Rect::from_center_size(pos2(center.x, top - 4.), vec2(54., 55.)),
+                Rect::from_center_size(header.center(), Vec2::splat(43.)),
                 "Toggle console display",
             )
             .on_hover_text("Toggle the model’s screen");
-            p.circle(
-                toggle.rect.center(),
-                23.,
-                Color32::from_white_alpha(if toggle.hovered() { 24 } else { 7 }),
-                Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
-            );
+            if toggle.hovered() {
+                p.circle_filled(header.center(), 20., Color32::from_white_alpha(22));
+            }
             icon(
                 p,
-                toggle.rect.center(),
+                header.center(),
                 "power",
-                26.,
-                if toggle.hovered() || self.prefs.display {
-                    INK
-                } else {
-                    MUTED
-                },
+                22.,
+                if self.prefs.display { INK } else { MUTED },
             );
             if toggle.clicked() {
                 self.prefs.display = !self.prefs.display;
             }
-            let dock =
-                Rect::from_center_size(pos2(area.right() - 33., center.y - 16.), vec2(41., 130.));
-            p.rect(
-                dock,
-                21,
-                Color32::from_rgba_unmultiplied(32, 33, 36, 220),
-                Stroke::new(1.0_f32, Color32::from_white_alpha(37)),
-                StrokeKind::Inside,
-            );
             for (i, (s, t)) in [
                 ("plus", "Zoom in"),
                 ("minus", "Zoom out"),
@@ -946,8 +952,8 @@ impl App {
                     }
                 }
             }
-            let spacing = (width * 0.172).clamp(98., 163.);
-            let y = area.bottom() - (area.height() * 0.172).clamp(96., 144.);
+            let spacing = (bar.width() - 25.) * 0.25;
+            let y = bar.center().y;
             for (i, (name, sym)) in [
                 ("Turn 90°", "rotate-cw"),
                 if self.apart {
@@ -975,21 +981,10 @@ impl App {
                     }
                 }
             }
-            let by = area.bottom() - (area.height() * 0.068).clamp(40., 58.);
-            if outline(
-                ui,
-                Rect::from_center_size(pos2(center.x - 79., by), vec2(152., 38.)),
-                "Studio controls",
-                "sliders-horizontal",
-            ) {
+            if outline(ui, options, "Studio controls", "sliders-horizontal") {
                 pick = Some(Panel::Studio);
             }
-            if outline(
-                ui,
-                Rect::from_center_size(pos2(center.x + 81., by), vec2(144., 38.)),
-                "Change view",
-                "flip-horizontal-2",
-            ) {
+            if outline(ui, flip, "Change view", "flip-horizontal-2") {
                 self.tilt = 0.04;
                 self.angle = if self.angle.cos() > 0. {
                     std::f32::consts::PI
@@ -1036,6 +1031,9 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let dt = self.tick.elapsed().as_secs_f32().min(0.065);
         self.tick = Instant::now();
@@ -1043,26 +1041,13 @@ impl eframe::App for App {
         self.process();
         self.shortcuts(ctx);
         CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let width = if self.full {
-                    0.
-                } else {
-                    (rect.width() * 0.265).clamp(252., 348.)
-                };
-                let left = if self.full { 0. } else { width + 25. };
-                let full = self.full;
-                self.studio_ui(
-                    ui,
-                    Rect::from_min_max(rect.min + vec2(left, 0.), rect.max),
-                    dt,
-                );
-                if !full {
-                    self.sidebar(
-                        ui,
-                        Rect::from_min_max(pos2(22., 33.), pos2(width + 22., rect.bottom() - 18.)),
-                    );
+                let layout = glass::Layout::new(rect, self.full);
+                self.studio_ui(ui, layout, dt);
+                if !layout.expanded {
+                    self.sidebar(ui, layout.panes[0].shrink2(vec2(10., 13.)));
                 }
                 let drag = ui.interact(
                     Rect::from_min_max(pos2(80., 0.), pos2(rect.right(), 27.)),
@@ -1116,6 +1101,7 @@ fn main() -> eframe::Result {
         .expect("bundled app icon");
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_transparent(cfg!(target_os = "macos"))
             .with_app_id("orbit-switch")
             .with_icon(icon)
             .with_inner_size(if small { [920., 650.] } else { [1200., 814.] })

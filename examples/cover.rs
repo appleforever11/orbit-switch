@@ -45,6 +45,9 @@ impl eframe::App for Cover {
             display: true,
             lid: false,
             expanded: true,
+            inset: 0.,
+            native: false,
+            panes: [[0.; 4]; 6],
         };
         let id = self
             .renderer

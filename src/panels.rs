@@ -83,13 +83,19 @@ impl App {
     pub(super) fn overlay(&mut self, ctx: &Context, panel: Panel) {
         let mut dismiss = false;
         let frame = egui::Frame::new()
-            .fill(SOFT)
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .corner_radius(19)
-            .inner_margin(23);
+            .fill(Color32::from_rgb(32, 35, 43))
+            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(59)))
+            .corner_radius(27)
+            .shadow(Shadow {
+                offset: [0, 14],
+                blur: 38,
+                spread: 2,
+                color: Color32::from_black_alpha(112),
+            })
+            .inner_margin(24);
         let modal = Modal::new(Id::new(("panel", panel.name())))
             .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(155))
+            .backdrop_color(Color32::from_black_alpha(106))
             .show(ctx, |ui| {
                 let w: f32 = if panel.uses_files() { 680. } else { 511. };
                 ui.set_width(w.min(ctx.content_rect().width() - 86.));
@@ -353,21 +359,70 @@ impl App {
         }
     }
     fn options(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Lighting").font(bold(16.)));
         ui.horizontal(|ui| {
-            for (id, name) in [
-                (3, "Graphite"),
-                (0, "Twilight"),
-                (1, "Lagoon"),
-                (2, "Silver"),
+            let width = (ui.available_width() - 3. * ui.spacing().item_spacing.x) / 4.;
+            for (id, name, start, end) in [
+                (3, "Graphite", [100, 113, 130], [29, 31, 39]),
+                (0, "Twilight", [130, 125, 244], [139, 53, 103]),
+                (1, "Lagoon", [40, 223, 204], [25, 73, 178]),
+                (2, "Silver", [225, 231, 244], [112, 125, 146]),
             ] {
-                ui.selectable_value(&mut self.prefs.lighting, id, name);
+                let (_, rect) = ui.allocate_space(vec2(width, 86.));
+                let response = hit(ui, rect, name);
+                if response.clicked() {
+                    self.prefs.lighting = id;
+                }
+                let selected = self.prefs.lighting == id;
+                let p = ui.painter();
+                p.rect(
+                    rect,
+                    18,
+                    Color32::from_white_alpha(if selected {
+                        24
+                    } else if response.hovered() {
+                        16
+                    } else {
+                        7
+                    }),
+                    Stroke::new(
+                        1.4_f32,
+                        if selected {
+                            SKY
+                        } else {
+                            Color32::from_white_alpha(18)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                let center = rect.center() - vec2(0., 10.);
+                for j in 0..22 {
+                    let t = j as f32 / 22.;
+                    p.circle_filled(
+                        center - vec2(6., 9.) * t,
+                        19. - j as f32 * 0.83,
+                        rgb(end).lerp_to_gamma(rgb(start), t),
+                    );
+                }
+                p.circle_stroke(
+                    center,
+                    19.,
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(74)),
+                );
+                txt(
+                    p,
+                    rect.center() + vec2(0., 24.),
+                    Align2::CENTER_CENTER,
+                    name,
+                    13.,
+                    if selected { INK } else { MUTED },
+                    true,
+                );
             }
         });
-        ui.separator();
-        ui.checkbox(&mut self.prefs.display, "Show screen artwork");
+        ui.add_space(4.);
+        switch_row(ui, "Show screen artwork", &mut self.prefs.display);
         if self.prefs.model == Generation::Two {
-            ui.checkbox(&mut self.prefs.lid, "Show raised game-card cover");
+            switch_row(ui, "Raise game-card cover", &mut self.prefs.lid);
         }
         ui.horizontal(|ui| {
             if self.browser.loading {
@@ -383,11 +438,11 @@ impl App {
         ui.separator();
         note(
             ui,
-            "Drag to rotate or tilt. Scroll to zoom. Double-click for a straight-on view.",
+            "Drag to rotate or tilt. Scroll to zoom. Double-click for a front view.",
         );
         note(
             ui,
-            "The console stays where you leave it. Use the arrow keys for small adjustments or Turn 90° for a quarter turn. F expands the gallery. R resets the view.",
+            "Use the arrow keys to adjust the angle, F for the gallery and R to reset.",
         );
     }
     fn volume_controls(&mut self, ui: &mut Ui) {
@@ -401,7 +456,9 @@ impl App {
         if let Some(mount) = self.browser.mount.as_mut() {
             let mut eject = false;
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(OK, "microSD mounted");
+                ui.colored_label(OK, "microSD  ·  USB").on_hover_text(
+                    "The Switch shares files over MTP. Orbit mounts them locally using WebDAV.",
+                );
                 if ui.button(format!("Open in {}", mount::MANAGER)).clicked() {
                     self.browser.mount_error = mount
                         .show()
@@ -454,6 +511,12 @@ impl App {
             }
         }
         self.volume_controls(ui);
+        if self.browser.mount.is_some() {
+            note(
+                ui,
+                "The console shares the microSD over USB using MTP. Orbit uses local WebDAV so the file manager can browse it. Keep Orbit open while copying.",
+            );
+        }
         if ui.button("Open File Transfer").clicked() {
             self.open(Panel::Transfer);
         }

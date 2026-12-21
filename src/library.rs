@@ -765,7 +765,13 @@ mod tests {
         )?;
         ensure!(
             fs::read(target.path().join("OrbitLink.nro"))?
-                == fs::read("target/companions/OrbitLink-Switch2.nro")?,
+                == fs::read(
+                    std::env::var_os("ORBIT_LINK_EXPECTED")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(
+                            "target/companions/OrbitLink-Switch2.nro"
+                        ))
+                )?,
             "Unexpected file contents"
         );
         Ok(())
