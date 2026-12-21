@@ -159,19 +159,7 @@ fn preview(ui: &mut Ui, id: &str, body: &str, height: f32) {
         });
 }
 
-// Keep an actual egui button for keyboard navigation and accessibility.
-// Paint the two-color background underneath it, clipped by the pill profile.
-fn decline(ui: &mut Ui, width: f32) -> Response {
-    let background = ui.painter().add(Shape::Noop);
-    let response = ui.add_sized(
-        [width, 48.],
-        Button::new(
-            RichText::new("Don’t Share")
-                .font(bold(17.))
-                .color(Color32::WHITE),
-        )
-        .frame(false),
-    );
+fn decline_gradient(response: &Response) -> Shape {
     let r = response.rect;
     let radius = (r.height() * 0.5).min(r.width() * 0.5);
     let mut mesh = Mesh::default();
@@ -200,14 +188,39 @@ fn decline(ui: &mut Ui, width: f32) -> Response {
             mesh.add_triangle(k, k - 1, k + 1);
         }
     }
-    ui.painter().set(background, Shape::mesh(mesh));
-    let stroke = if response.has_focus() {
-        Stroke::new(2.0_f32, Color32::WHITE)
-    } else {
-        Stroke::new(1.0_f32, Color32::from_white_alpha(63))
-    };
-    ui.painter().rect_stroke(r, 24, stroke, StrokeKind::Inside);
-    response
+    Shape::mesh(mesh)
+}
+
+fn consent_buttons(ui: &mut Ui) -> [Response; 2] {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+        let size = vec2(width, 48.);
+        let radius = size.y * 0.5;
+        // Keep egui's keyboard and accessibility handling. Paint both backgrounds
+        // inside their hit areas so hovering never changes the visible size.
+        let mut choice = |label: &str, gradient: bool| {
+            let background = ui.painter().add(Shape::Noop);
+            let text = RichText::new(label).font(bold(17.)).color(Color32::WHITE);
+            let response = ui.add_sized(size, Button::new(text).frame(false));
+            let fill = if gradient {
+                decline_gradient(&response)
+            } else {
+                let color = ui.style().interact(&response).weak_bg_fill;
+                Shape::rect_filled(response.rect, radius, color)
+            };
+            ui.painter().set(background, fill);
+            let stroke = if response.has_focus() {
+                Stroke::new(2.0_f32, Color32::WHITE)
+            } else {
+                Stroke::new(1.0_f32, Color32::from_white_alpha(63))
+            };
+            ui.painter()
+                .rect_stroke(response.rect, radius, stroke, StrokeKind::Inside);
+            response
+        };
+        [choice("Don’t Share", true), choice("Share", false)]
+    })
+    .inner
 }
 
 impl App {
@@ -237,22 +250,18 @@ impl App {
                 "Sharing is off"
             });
         }
-        ui.horizontal(|ui| {
-            let available = ui.available_width() - ui.spacing().item_spacing.x;
-            let no = decline(ui, available * 0.63).clicked();
-            let yes = ui.add_sized([available*0.37, 37.], Button::new("Share").corner_radius(19)).clicked();
-            if (no || yes) && self.shot.is_none() {
-                let value = yes && !no;
-                if service::set_consent(value).is_ok() {
-                    self.support.consent = Some(value);
-                    self.support.record(Metric::Active);
-                    self.finish_privacy();
-                } else {
-                    self.support.consent = Some(false);
-                    self.notice = "Couldn’t save the change. Sharing is paused for this session. Check your settings folder permissions and try again.".into();
-                }
+        let [declined, shared] = consent_buttons(ui).map(|button| button.clicked());
+        if (declined || shared) && self.shot.is_none() {
+            let value = shared && !declined;
+            if service::set_consent(value).is_ok() {
+                self.support.consent = Some(value);
+                self.support.record(Metric::Active);
+                self.finish_privacy();
+            } else {
+                self.support.consent = Some(false);
+                self.notice = "Couldn’t save the change. Sharing is paused for this session. Check your settings folder permissions and try again.".into();
             }
-        });
+        }
     }
 
     pub(super) fn help(&mut self, ui: &mut Ui) {
@@ -422,6 +431,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_choices_split_the_row_with_equal_hit_areas() {
+        let ctx = Context::default();
+        ui::set_style(&ctx);
+        for width in [360., 510., 511.] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 100.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let [decline, share] = consent_buttons(ui);
+                    assert_eq!(decline.rect.size(), vec2((width - gap) * 0.5, 48.));
+                    assert_eq!(decline.rect.size(), share.rect.size());
+                    assert_eq!(decline.interact_rect.size(), share.interact_rect.size());
+                    assert_eq!(decline.rect.top(), share.rect.top());
+                    assert_eq!(share.rect.left() - decline.rect.right(), gap);
+                });
+            });
+        }
+    }
+
     #[test]
     fn logs_are_bounded_and_attachments_are_explicit() {
         let mut s = Support::new(true);
