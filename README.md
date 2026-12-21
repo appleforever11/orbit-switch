@@ -4,6 +4,7 @@
 <p align="center">
   <a href="https://github.com/appleforever11/orbit-switch/releases/latest"><strong>Download for macOS and Linux</strong></a> ·
   <a href="#read-an-attached-pair">Orbit Link</a> ·
+  <a href="https://github.com/appleforever11/orbit-switch/tree/main/docs/brand">Media kit</a> ·
   <a href="https://github.com/appleforever11/orbit-switch/issues">Report a problem</a>
 </p>
 
