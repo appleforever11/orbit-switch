@@ -1,0 +1,632 @@
+use super::*;
+use crate::library::units;
+use rfd::FileDialog;
+use std::sync::atomic::Ordering;
+pub const PROJECTS: [(&str, &str, &str); 6] = [
+    (
+        "Sphaira",
+        "Homebrew menu and file manager",
+        "NaGaa95/sphaira",
+    ),
+    ("JKSV", "Save manager for Switch", "J-D-K/JKSV"),
+    (
+        "Homebrew Menu",
+        "Switch application launcher",
+        "switchbrew/nx-hbmenu",
+    ),
+    ("ftpd", "Local network file server", "mtheall/ftpd"),
+    (
+        "Ounce Devkit",
+        "Switch 2 homebrew development tools",
+        "ouncebrew/ounce-devkit",
+    ),
+    (
+        "libnx",
+        "Switch homebrew development library",
+        "switchbrew/libnx",
+    ),
+];
+
+fn primary(ui: &mut Ui, label: &str) -> bool {
+    ui.add(
+        Button::new(RichText::new(label).color(BG).font(bold(14.)))
+            .fill(INK)
+            .corner_radius(8),
+    )
+    .clicked()
+}
+fn brief(s: &str, limit: usize) -> String {
+    if s.chars().count() <= limit {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(limit - 1).collect::<String>())
+    }
+}
+fn companion(model: Generation) -> Option<PathBuf> {
+    let name = format!("OrbitLink-Switch{}.nro", model.index() + 1);
+    let exe = std::env::current_exe().ok()?;
+    let base = exe.parent()?.parent()?;
+    [
+        base.join("Resources/Orbit Link").join(&name),
+        base.join("companions").join(&name),
+        exe.parent()?.join("Orbit Link").join(&name),
+        base.join("share/orbit-switch/Orbit Link").join(name),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+fn version(repo: &str) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+    }
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(9)))
+            .build(),
+    );
+    let mut response = agent
+        .get(format!(
+            "https://api.github.com/repos/{repo}/releases/latest"
+        ))
+        .header("User-Agent", "Orbit-Switch")
+        .call()?;
+    let v: Release = response
+        .body_mut()
+        .with_config()
+        .limit(2_000_000)
+        .read_json()?;
+    Ok(brief(&v.tag_name, 18))
+}
+
+impl App {
+    pub(super) fn overlay(&mut self, ctx: &Context, panel: Panel) {
+        let mut dismiss = false;
+        let frame = egui::Frame::new()
+            .fill(SOFT)
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .corner_radius(19)
+            .inner_margin(23);
+        let modal = Modal::new(Id::new(("panel", panel.name())))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(155))
+            .show(ctx, |ui| {
+                let w: f32 = if panel.uses_files() { 680. } else { 511. };
+                ui.set_width(w.min(ctx.content_rect().width() - 86.));
+                ui.horizontal(|ui| {
+                    ui.heading(panel.name());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if image_button(ui, "x", "Close") {
+                            dismiss = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt(("sheet", panel.name()))
+                    .max_height(ctx.content_rect().height() - 175.)
+                    .min_scrolled_height(if panel.uses_files() {
+                        (ctx.content_rect().height() - 180.).min(555.)
+                    } else {
+                        355.
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if panel.uses_files() {
+                            ui.set_min_height((ctx.content_rect().height() - 190.).min(540.));
+                        }
+                        match panel {
+                            Panel::Model => self.models(ui),
+                            Panel::Colors => self.joy_colors(ui),
+                            Panel::Link => self.connect_help(ui),
+                            Panel::Studio => self.options(ui),
+                            Panel::Scene => self.scene(ui),
+                            _ => self.files(ui, panel),
+                        }
+                        if !self.notice.is_empty() {
+                            note(ui, self.notice.clone());
+                        }
+                    });
+            });
+        if dismiss || modal.should_close() {
+            self.panel = None;
+            self.browser.waiting = None;
+            self.sample = None;
+            if self.shot.is_none()
+                && let Err(e) = self.prefs.save()
+            {
+                eprintln!("Preferences: {e}");
+            }
+        }
+    }
+    fn models(&mut self, ui: &mut Ui) {
+        for model in [Generation::Two, Generation::Switch] {
+            let selected = model == self.prefs.model;
+            let desc = if model == Generation::Two {
+                "7.9-inch LCD   ·   Joy-Con 2"
+            } else {
+                "6.2-inch LCD   ·   Joy-Con"
+            };
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 70.));
+            if command(
+                ui,
+                rect,
+                if selected {
+                    "circle-check"
+                } else {
+                    "gamepad-2"
+                },
+                model.title(),
+                desc,
+            ) {
+                self.prefs.model = model;
+                self.angle = -0.31;
+                self.tilt = 0.;
+                self.zoom = 1.;
+                self.apart = false;
+                self.panel = None;
+            }
+        }
+        ui.add_space(3.);
+        ui.label(RichText::new("Console name").font(bold(15.)));
+        let index = self.prefs.model.index();
+        ui.add(
+            TextEdit::singleline(&mut self.prefs.names[index])
+                .char_limit(16)
+                .desired_width(340.)
+                .hint_text(self.prefs.model.title()),
+        );
+        note(
+            ui,
+            "Use the console menu to preview either generation. A new USB connection selects the detected model.",
+        );
+    }
+    fn import_photo(&mut self, sample: bool) {
+        let Some(path) = FileDialog::new()
+            .add_filter("Image", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.browser.loading = true;
+        self.background(move || {
+            let img = colors::load(&path);
+            if sample {
+                Message::Sample(
+                    img.and_then(|im| colors::rings(&im))
+                        .map_err(|e| e.to_string()),
+                )
+            } else {
+                Message::Wallpaper(
+                    img.map(|im| colors::wallpaper(&im))
+                        .map_err(|e| e.to_string()),
+                )
+            }
+        });
+    }
+    fn joy_colors(&mut self, ui: &mut Ui) {
+        let live = self.active_live();
+        let detected = live.and_then(|v| v.colors);
+        let two = self.prefs.model == Generation::Two;
+        if let Some(pair) = detected {
+            ui.label(
+                RichText::new("Attached pair  ·  Orbit Link")
+                    .color(OK)
+                    .font(bold(15.)),
+            );
+            ui.label(format!(
+                "Shells     L  {}    R  {}",
+                hex(pair[0]),
+                hex(pair[1])
+            ));
+            if let Some(k) = live.and_then(|v| v.keys) {
+                ui.label(format!("Buttons  L  {}    R  {}", hex(k[0]), hex(k[1])));
+            }
+            if two {
+                note(
+                    ui,
+                    "Switch 2 reports shell and button colors. The stick rings use the preview colors below.",
+                );
+            } else {
+                note(
+                    ui,
+                    "Live shell colors take priority until the controllers disconnect.",
+                );
+            }
+        } else if live.is_some() {
+            note(
+                ui,
+                "Orbit Link is connected. Attach both controllers for a live reading.",
+            );
+        } else {
+            note(
+                ui,
+                "Preview colors only. Run Orbit Link on the console to read the attached pair.",
+            );
+        }
+        ui.separator();
+        ui.label(
+            RichText::new(if two {
+                "Stick ring preview"
+            } else {
+                "Shell preview"
+            })
+            .font(bold(16.)),
+        );
+        let idx = self.prefs.model.index();
+        let colors = &mut self.prefs.colors[idx];
+        for (i, label) in ["Left", "Right"].into_iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_sized([63., 32.], Label::new(label));
+                ui.spacing_mut().interact_size = vec2(50., 27.);
+                ui.color_edit_button_srgb(&mut colors[i]);
+                ui.monospace(hex(colors[i]));
+                ui.add_space(7.);
+                for c in [
+                    [72, 211, 244],
+                    [255, 98, 63],
+                    [163, 148, 246],
+                    [173, 222, 131],
+                    [241, 119, 171],
+                    [78, 81, 88],
+                    [236, 237, 237],
+                ] {
+                    let (r, button) = ui.allocate_exact_size(vec2(22., 26.), Sense::click());
+                    let name = format!("{label} {}", hex(c));
+                    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
+                    ui.painter().circle_filled(r.center(), 9., rgb(c));
+                    if button.hovered() || button.has_focus() {
+                        ui.painter()
+                            .circle_stroke(r.center(), 10., Stroke::new(1.0_f32, INK));
+                    }
+                    if button
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        colors[i] = c;
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Swap sides").clicked() {
+                colors.swap(0, 1);
+            }
+            if ui.button("Default colors").clicked() {
+                *colors = DEFAULT_COLORS[idx];
+            }
+        });
+        ui.separator();
+        note(
+            ui,
+            "For a photo match, use a front view with the screen off and both controllers near the edges. Processing stays on this computer.",
+        );
+        if let Some(sample) = self.sample {
+            ui.horizontal(|ui| {
+                for (i, c) in sample.into_iter().enumerate() {
+                    ui.colored_label(
+                        rgb(c),
+                        format!("●  {}  {}", if i == 0 { "L" } else { "R" }, hex(c)),
+                    );
+                }
+                if primary(ui, "Use these colors") {
+                    self.prefs.colors[idx] = sample;
+                    self.sample = None;
+                }
+                if ui.button("Discard").clicked() {
+                    self.sample = None;
+                }
+            });
+        } else if self.browser.loading {
+            ui.spinner();
+        } else if ui.button("Match from photo…").clicked() {
+            self.import_photo(true);
+        }
+    }
+    fn options(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Lighting").font(bold(16.)));
+        ui.horizontal(|ui| {
+            for (id, name) in [
+                (3, "Graphite"),
+                (0, "Twilight"),
+                (1, "Lagoon"),
+                (2, "Silver"),
+            ] {
+                ui.selectable_value(&mut self.prefs.lighting, id, name);
+            }
+        });
+        ui.separator();
+        ui.checkbox(&mut self.prefs.auto, "Rotate when Orbit opens");
+        ui.add(
+            Slider::new(&mut self.prefs.speed, 0.35..=2.5)
+                .text("Rotation speed")
+                .suffix("×")
+                .fixed_decimals(2),
+        );
+        ui.checkbox(&mut self.prefs.display, "Show screen artwork");
+        if self.prefs.model == Generation::Two {
+            ui.checkbox(&mut self.prefs.lid, "Show raised game-card cover");
+        }
+        ui.horizontal(|ui| {
+            if self.browser.loading {
+                ui.spinner();
+            } else if ui.button("Choose wallpaper…").clicked() {
+                self.import_photo(false);
+            }
+            if ui.button("Reset wallpaper").clicked() {
+                self.studio.wallpaper(None);
+                self.notice.clear();
+            }
+        });
+        ui.separator();
+        note(
+            ui,
+            "Drag to rotate or tilt. Scroll to zoom. Double-click for a straight-on view.",
+        );
+        note(
+            ui,
+            "Space pauses rotation. Arrow keys turn the console. F expands the gallery. R resets the view.",
+        );
+    }
+    fn connect_help(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("USB file transfer").font(bold(16.)));
+        note(
+            ui,
+            "Use a USB data cable. Open your homebrew menu’s MTP service to browse the SD card. For the stock album, go to System Settings → Data Management → Manage Screenshots and Videos → Copy to a Computer via USB.",
+        );
+        if self.browser.sources.is_empty() {
+            note(
+                ui,
+                "No storage detected. A mounted card or a folder on this computer also works.",
+            );
+        } else {
+            for source in &self.browser.sources {
+                ui.colored_label(OK, source.label());
+            }
+        }
+        if ui.button("Open File Transfer").clicked() {
+            self.open(Panel::Transfer);
+        }
+        ui.separator();
+        ui.label(RichText::new("Orbit Link").font(bold(16.)));
+        note(
+            ui,
+            "Launch Orbit Link in handheld mode for battery and Joy-Con readings. Press + to exit and resume file transfers. These USB modes run separately.",
+        );
+        let m = self.prefs.model;
+        if let Some(path) = companion(m) {
+            ui.horizontal(|ui| {
+                if ui.button("Show companion folder").clicked() {
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(&path)
+                        .spawn();
+                    #[cfg(target_os = "linux")]
+                    if let Some(parent) = path.parent() {
+                        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                    }
+                }
+                if ui.button("Add to console…").clicked() {
+                    self.open(Panel::Apps);
+                }
+            });
+        }
+        note(
+            ui,
+            format!(
+                "Choose the companion for {}. Copy its NRO into a new folder in /switch on the card.",
+                m.title()
+            ),
+        );
+    }
+    fn scene(&mut self, ui: &mut Ui) {
+        note(
+            ui,
+            "Check public GitHub releases for community tools. Open a project to read its notes and device requirements.",
+        );
+        for (i, (name, info, repo)) in PROJECTS.iter().enumerate() {
+            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 59.));
+            let row = hit(ui, r, name);
+            let p = ui.painter();
+            p.rect_filled(r, 9, if row.hovered() { LINE } else { CARD });
+            txt(
+                p,
+                r.left_center() + vec2(14., -10.),
+                Align2::LEFT_CENTER,
+                name,
+                15.,
+                INK,
+                true,
+            );
+            txt(
+                p,
+                r.left_center() + vec2(14., 11.),
+                Align2::LEFT_CENTER,
+                info,
+                13.,
+                MUTED,
+                false,
+            );
+            txt(
+                p,
+                r.right_center() - vec2(43., 0.),
+                Align2::RIGHT_CENTER,
+                &self.releases[i],
+                13.,
+                SKY,
+                false,
+            );
+            icon(
+                p,
+                r.right_center() - vec2(20., 0.),
+                "arrow-up-right",
+                17.,
+                MUTED,
+            );
+            if row.clicked() {
+                ui.ctx().open_url(OpenUrl::new_tab(format!(
+                    "https://github.com/{repo}/releases"
+                )));
+            }
+        }
+        if self.releases.iter().any(|s| s == "Checking…") {
+            ui.spinner();
+        } else if primary(ui, "Check latest releases") {
+            for (i, (_, _, repo)) in PROJECTS.iter().copied().enumerate() {
+                self.releases[i] = "Checking…".into();
+                self.background(move || {
+                    Message::Release(i, version(repo).map_err(|e| e.to_string()))
+                });
+            }
+        }
+    }
+    fn files(&mut self, ui: &mut Ui, panel: Panel) {
+        if self.browser.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                note(ui, brief(&self.browser.status, 49));
+                if self.browser.status.starts_with("Copying") && ui.button("Stop copy").clicked() {
+                    self.browser.stop.store(true, Ordering::Relaxed);
+                }
+            });
+        } else if !self.browser.status.is_empty() {
+            ui.colored_label(Color32::from_rgb(255, 183, 132), &self.browser.status);
+        }
+        if let Some((task, msg)) = self.browser.waiting.clone() {
+            ui.label(msg);
+            note(
+                ui,
+                "Only new files are created. Orbit reads the copy back to check it.",
+            );
+            ui.horizontal(|ui| {
+                if primary(ui, "Send and verify") {
+                    self.browser.waiting = None;
+                    self.run(task);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.browser.waiting = None;
+                }
+            });
+            return;
+        }
+        ui.add_enabled_ui(!self.browser.busy,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                for source in self.browser.sources.clone(){
+                    let selected=self.browser.drives.first().is_some_and(|d|d.source==source);
+                    if ui.selectable_label(selected,brief(&source.label(),31)).clicked(){self.connect(source);}
+                }
+                if ui.button("Open folder…").clicked()&&let Some(p)=FileDialog::new().pick_folder(){self.connect(Source::Local(p));}
+                if image_button(ui,"cable","Connection help"){self.open(Panel::Link);}
+            });
+            if self.browser.drives.is_empty(){
+                if !self.browser.busy{
+                    ui.add_space(11.);
+                    let text=if self.live.is_some(){"Exit Orbit Link with + to return to USB file access."}else{"Connect a Switch in USB transfer mode, insert an SD card, or choose a local folder."};
+                    note(ui,text);
+                    if primary(ui,"Connection options"){self.open(Panel::Link);}
+                }
+                return
+            }
+            if self.browser.drives.len()>1{
+                ui.horizontal_wrapped(|ui|{
+                    let old=self.browser.active;
+                    for (i,d) in self.browser.drives.iter().enumerate(){ui.selectable_value(&mut self.browser.active,i,&d.title);}
+                    if old!=self.browser.active{self.load_panel();}
+                });
+            }
+            let d=self.browser.drives[self.browser.active].clone();
+            ui.horizontal(|ui|{
+                let space=if d.capacity>0{format!("{} free of {}",units(d.free),units(d.capacity))}else{"Capacity unavailable".into()};
+                note(ui,format!("{}    ·    {space}    ·    {}",brief(&d.title,24),if d.writable{"Read & write"}else{"Read only"}));
+            });
+            if d.capacity>0{ui.add(ProgressBar::new(1.-(d.free as f32/d.capacity as f32).clamp(0.,1.)).fill(SKY).desired_height(4.));}
+            if panel==Panel::Backups{note(ui,"Copy previously exported saves to this computer. Use JKSV or Checkpoint on the console to export them first.");}
+            if panel==Panel::Apps{note(ui,"Choose an NRO built for this console. A new app gets its own folder under /switch.");}
+            if panel==Panel::Album{note(ui,"Open an album folder and choose the download arrow to save a screenshot, video or folder to this computer.");}
+            let Some(current)=&self.browser.listing else{
+                if !self.browser.busy&&ui.button("Open root folder").clicked(){self.run(Task::List(vec![]));}
+                return
+            };
+            let path=current.path.clone();
+            let mut next=None;
+            let mut ask=None;
+            ui.horizontal(|ui|{
+                if !path.is_empty()&&image_button(ui,"arrow-left","Up one level"){
+                    let mut parent=path.clone();parent.pop();next=Some(Task::List(parent));
+                }
+                let address=format!("/{}",path.join("/"));
+                ui.label(RichText::new(brief(&address,32)).font(bold(15.))).on_hover_text(address);
+                if image_button(ui,"refresh-cw","Refresh folder"){next=Some(Task::List(path.clone()));}
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    ui.add(TextEdit::singleline(&mut self.browser.query).hint_text("Search folder").desired_width(152.));
+                });
+            });
+            if d.writable && matches!(panel,Panel::Apps|Panel::Transfer){
+                ui.horizontal(|ui|{
+                    if panel==Panel::Apps{
+                        if primary(ui,"Add homebrew…")&&let Some(p)=FileDialog::new().add_filter("Homebrew",&["nro"]).pick_file(){
+                            ask=Some((Task::Install(p.clone()),format!("Add {} to /switch on {}?",p.file_name().unwrap_or_default().to_string_lossy(),d.title)));
+                        }
+                        if let Some(p)=companion(self.prefs.model)&&ui.button("Add Orbit Link…").clicked(){
+                            ask=Some((Task::Install(p),format!("Add Orbit Link for {} to /switch/OrbitLink on {}?",self.prefs.model.title(),d.title)));
+                        }
+                    }else if primary(ui,"Send file…")&&let Some(p)=FileDialog::new().pick_file(){
+                        ask=Some((Task::Upload(path.clone(),p.clone()),format!("Send {} to /{} on {}?",p.file_name().unwrap_or_default().to_string_lossy(),path.join("/"),d.title)));
+                    }
+                    note(ui,"Up to 128 MB per file");
+                });
+            }
+            let query=self.browser.query.to_lowercase();
+            let items:Vec<_>=current.entries.iter().filter(|e|{
+                let name=e.name.to_lowercase();
+                if !name.contains(&query){return false;}
+                match panel{
+                    Panel::Album=>e.folder||e.is_media(),
+                    Panel::Apps=>e.folder||e.is_app(),
+                    Panel::Backups if path.is_empty()=>e.folder&&(name=="jksv"||name=="switch"||name.contains("checkpoint")||name.starts_with("jksv-")),
+                    Panel::Backups if path==["switch"]=>e.folder&&(name.contains("checkpoint")||name.starts_with("jksv")),
+                    _=>true
+                }
+            }).collect();
+            ui.separator();
+            if items.is_empty(){note(ui,"No matching items here.");}
+            ScrollArea::vertical().id_salt(("entries",&path)).max_height((ui.ctx().content_rect().height()-475.).clamp(156.,379.)).auto_shrink([false,true]).show_rows(ui,34.,items.len(),|ui,range|{
+                for idx in range{
+                    let entry=items[idx];
+                    ui.push_id(&entry.name,|ui|{
+                        let (_,rect)=ui.allocate_space(vec2(ui.available_width()-12.,34.));
+                        let row=hit(ui,rect,&format!("Open {}",entry.name));
+                        let p=ui.painter();
+                        if row.hovered(){p.rect_filled(rect,8,CARD);}
+                        let sym=if entry.folder{"folder"}else if entry.is_media(){"image"}else if entry.is_app(){"gamepad-2"}else{"file"};
+                        icon(p,rect.left_center()+vec2(16.,0.),sym,18.,if entry.folder{SKY}else{MUTED});
+                        txt(p,rect.left_center()+vec2(37.,0.),Align2::LEFT_CENTER,brief(&entry.name,46),14.,INK,false);
+                        if !entry.folder{txt(p,rect.right_center()-vec2(53.,0.),Align2::RIGHT_CENTER,units(entry.size),13.,MUTED,false);}
+                        let down=hit(ui,Rect::from_center_size(rect.right_center()-vec2(21.,0.),vec2(38.,34.)),"Download a copy").on_hover_text("Download a copy");
+                        icon(p,down.rect.center(),"download",17.,if down.hovered(){INK}else{MUTED});
+                        if down.clicked()||(!entry.folder&&row.clicked()){
+                            if let Some(dest)=FileDialog::new().set_title("Choose a destination for the copy").pick_folder(){next=Some(Task::Export(path.clone(),entry.clone(),dest));}
+                        }else if row.on_hover_text(&entry.name).clicked()&&entry.folder{
+                            let mut to=path.clone();to.push(entry.name.clone());next=Some(Task::List(to));
+                        }
+                    });
+                }
+            });
+            ui.horizontal(|ui|{
+                note(ui,format!("{} items",items.len()));
+                if let Some(last)=self.browser.recent.first(){ui.colored_label(OK,brief(last,60));}
+            });
+            if let Some(job)=next{self.run(job);}
+            if ask.is_some(){self.browser.waiting=ask;}
+        });
+    }
+}
+#[test]
+#[ignore = "Requires access to public GitHub release metadata"]
+fn release_tags() {
+    for &(_, _, repo) in &PROJECTS {
+        assert!(version(repo).is_ok_and(|v| !v.is_empty()), "{repo}");
+    }
+}

@@ -1,0 +1,233 @@
+// The scene stays in millimetres up to projection. RGB values are display
+// referred, matching the unorm colour space of egui's native textures.
+struct Scene {
+    view: vec4f,    // NDC units / mm, centre y, distance to floor
+    pose: vec4f,    // yaw, tilt, controller separation, generation
+    left: vec4f,
+    right: vec4f,
+    studio: vec4f,  // environment, display power, display mode, half width
+    keys_l: vec4f,
+    keys_r: vec4f,
+};
+@group(0) @binding(0) var<uniform> s: Scene;
+@group(0) @binding(1) var photo: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(3) var markings: texture_2d<f32>;
+const distance = 875.;
+const camera = -.145;
+fn rx(v:vec3f, t:f32)->vec3f {
+    return vec3f(v.x, cos(t)*v.y-sin(t)*v.z, sin(t)*v.y+cos(t)*v.z);
+}
+fn ry(v:vec3f, t:f32)->vec3f {
+    return vec3f(cos(t)*v.x+sin(t)*v.z,v.y,-sin(t)*v.x+cos(t)*v.z);
+}
+struct Surface {
+    @builtin(position) clip: vec4f,
+    @location(0) pos:vec3f,
+    @location(1) n:vec3f,
+    @location(2) uv:vec2f,
+    @location(3) @interpolate(flat) attrs:vec3f,
+    @location(4) local:vec3f,
+};
+@vertex fn mesh(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) m:f32,
+    @location(3) uv:vec2f,@location(4) side:f32,@builtin(instance_index) inst:u32)->Surface {
+    let orig=p+vec3f(side*s.pose.z,0.,0.);
+    var v=ry(rx(orig,s.pose.y),s.pose.x);
+    var normal=ry(rx(n,s.pose.y),s.pose.x);
+    if inst==0u {v.y=-2.*s.view.w-v.y; normal.y=-normal.y;}
+    v=rx(v,camera);
+    normal=rx(normal,camera);
+    let w=1.-v.z/distance;
+    let ndc=vec4f(v.xy*s.view.xy+vec2f(0.,s.view.z*w),.4-v.z/520.,w);
+    return Surface(ndc,v,normal,uv,vec3f(m,side,f32(inst)),p);
+}
+fn sat(v:f32)->f32{return clamp(v,0.,1.);}
+fn sq(x:f32)->f32{return x*x;}
+fn noise(p:vec2f)->f32 {
+    let v=fract(vec3f(p.xyx)*vec3f(.1031,.103,.0973));
+    let x=v+dot(v,v.yzx+33.33);
+    return fract((x.x+x.y)*x.z)-.5;
+}
+fn blue()->vec3f{
+    if s.studio.x==1. {return vec3f(.17,.76,.66);}
+    if s.studio.x==2. {return vec3f(.8,.85,.9);}
+    if s.studio.x==3. {return vec3f(.54,.64,.88);}
+    return vec3f(.23,.46,1.);
+}
+fn pink()->vec3f{
+    if s.studio.x==1. {return vec3f(.17,.43,.98);}
+    if s.studio.x==2. {return vec3f(.94,.87,.8);}
+    if s.studio.x==3. {return vec3f(.79,.76,.81);}
+    return vec3f(1.,.33,.54);
+}
+// Thin caustics along the crests of layered, translucent ribbons.
+fn ribbon(base:vec3f,d:f32,colour:vec3f,light:vec3f,phase:f32)->vec3f{
+    let within=smoothstep(-.001,.003,d);
+    let rim=exp(-abs(d)*165.);
+    let glow=exp(-abs(d)*20.);
+    let fibres=.96+.04*sin(380.*d+15.*phase)*sin(86.*d);
+    let depth=0.15+.82*exp(-max(0.,d)*(5.+3.5*sin(phase)));
+    let inner=colour*depth*fibres+light*(.19*glow+.36*rim);
+    return mix(base+colour*.11*glow,inner,within)+light*.18*rim;
+}
+fn wallpaper(uv:vec2f)->vec3f{
+    let x=uv.x;
+    let y=uv.y;
+    let l=vec3f(.02,.77,1.);
+    let p=vec3f(.58,.2,1.);
+    let r=vec3f(1.,.12,.4);
+    let hot=vec3f(1.,.55,.18);
+    let light=mix(vec3f(.6,.99,1.),vec3f(1.,.8,.65),x);
+    let tint=mix(mix(l,p,smoothstep(.05,.57,x)),r,smoothstep(.52,.91,x));
+    var c=mix(vec3f(.012,.035,.19),vec3f(.28,.032,.38),x)+.34*tint*exp(-sq((y-.54)*3.));
+    c+=vec3f(.01,.27,.55)*exp(-sq((x-.17)*3.)-sq((y-.22)*3.));
+    c=ribbon(c,y-.29+.23*sin(x*5.22+1.84)+x*.16,mix(vec3f(.03,.24,.95),p,x),light*.54,x*6.);
+    c=ribbon(c,y-.29+.29*sin(x*5.57+2.40),mix(tint,hot,smoothstep(.7,1.2,x)),light*.69,x*5.5);
+    let curve=.515+.255*sin(5.34*x+.36)-.19*x;
+    c=ribbon(c,y-curve+.065*sin(x*8.),tint*.67,light*.65,x*6.5);
+    c=ribbon(c,y-curve-.012,tint,light,x*5.+1.);
+    c=ribbon(c,y-.75+.32*sin(x*4.78-1.71)+.30*x,mix(mix(vec3f(.01,.19,1.),p,smoothstep(.17,.65,x)),hot,smoothstep(.53,.96,x)),light,x*5.-2.);
+    c=ribbon(c,y-.91+.24*sin(x*6.2-1.4)+.31*x,mix(vec3f(.05,.14,.66),r,x),light*.58,x*8.);
+    c+=.16*vec3f(.92,.18,1.)*exp(-sq((x-.6)*4.)-sq((y-.44)*5.));
+    return c;
+}
+@fragment fn shade(f:Surface)->@location(0) vec4f {
+    let surface=i32(f.attrs.x);
+    let n=normalize(f.n);
+    let v=normalize(vec3f(0.,0.,distance)-f.pos);
+    let rd=reflect(-v,n);
+    let edge=pow(1.-sat(dot(n,v)),3.);
+    let pair=select(s.left.rgb,s.right.rgb,f.attrs.y>0.);
+    let shell=select(s.keys_l,s.keys_r,f.attrs.y>0.);
+    let keys=select(s.keys_l,s.keys_r,f.attrs.y>0.);
+    let cool=blue();
+    let warm=pink();
+    let key=normalize(vec3f(-.52,.84,.76));
+    let light=0.54+0.68*sat(dot(key,n))+.12*n.y;
+    var paint=vec3f(.15,.156,.175);
+    var gloss=.7;
+    var spec=1.;
+    var grain=.023;
+    switch surface {
+        case 3: { paint=select(pair,select(vec3f(.166,.174,.199),shell.rgb*.91,shell.w>0.),s.pose.w>0.5); }
+        case 4: { paint=pair*1.12;gloss=.4; }
+        case 5: { paint=vec3f(.103,.109,.13); }
+        case 6: { paint=vec3f(.129,.132,.142);gloss=.59;grain=.035; }
+        case 7: { paint=vec3f(.02,.022,.029);gloss=.13;spec=.26; }
+        case 8: { paint=vec3f(.74,.765,.798);gloss=.1; }
+        case 9: { paint=vec3f(.54,.565,.62);gloss=1.;spec=2.; }
+        case 10: { paint=vec3f(.42,.435,.47);gloss=.5; }
+        case 11: { paint=vec3f(.168,.17,.174);gloss=.64;grain=.037; }
+        case 12: { paint=vec3f(.24); }
+        case 13: { paint=vec3f(.12); }
+        case 14: { paint=select(vec3f(.14,.145,.16),keys.rgb,keys.w>0. && s.pose.w<.5);gloss=.89; }
+        case 15: {
+            let a=textureSampleLevel(markings,linear_sampler,vec2f(f.uv.x*.5+select(.5,0.,s.pose.w>.5),f.uv.y),0.).a;
+            if a<.48 {discard;}
+            paint=vec3f(.88,.9,.948);gloss=.18;
+        }
+        case 16,17: {
+            if s.left.w<.5{discard;}
+            paint=select(vec3f(.21,.22,.24),vec3f(.14,.15,.17),surface==17);
+        }
+        default: {}
+    }
+    let band=exp(-sq((rd.y-.73)*5.))*.23 + exp(-sq((rd.x+.85)*8.))*.19;
+    let rim=cool*sat(-n.x*.95+.1)*.34+warm*sat(n.x*.95-.1)*.29;
+    let softbox=pow(sat(dot(rd,normalize(vec3f(.04,.28,1.)))),24.)*.081+pow(sat(dot(rd,key)),16.)*.36+pow(sat(dot(rd,normalize(vec3f(.74,.72,.54)))),27.)*.32;
+    var col=paint*light+rim*(.22+edge*.85)*spec+gloss*(band+softbox+edge*.17);
+    if surface==3 && s.pose.w>.5 {
+        let adjacent=abs(f.local.x)-117.62;
+        let elev=f.local.y-select(27.94,-1.25,f.attrs.y>.0);
+        let radius=length(vec2f(adjacent,elev));
+        if f.local.z>6.5 { col*=1.-.33*exp(-max(radius-9.,0.)*.52); }
+        if f.local.z< -6.5 {
+            let tag=abs(f.local.x)-108.;
+            let oval=length(vec2f(tag,max(abs(f.local.y-15.)-6.1,0.)));
+            if abs(oval-1.9)<.19 {col*=.4;}
+            if (abs(tag)<1. && abs(f.local.y-15.)<6. && fract(f.local.y*.95)>.38) ||
+               (abs(tag)<3.5 && f.local.y<4. && f.local.y> -28. && fract(f.local.y*1.6)>.3 && sin(tag*3.)>-.18) {col*=.61;}
+        }
+    }
+    col+=grain*noise(f.clip.xy);
+    if surface==1 || surface==2 {
+        let d=rd.x-.56*rd.y;
+        let strip=smoothstep(-.67,-.653,d)*(1.-smoothstep(-.60,-.1,d));
+        let strip2=smoothstep(.46,.49,d)*(1.-smoothstep(.51,.94,d));
+        let env=vec3f(.76,.83,1.)*(.02+.15*strip+.09*strip2+.062*smoothstep(-.44,.54,d)+.16*edge+.065*sat(rd.y))+.018*rim;
+        col=vec3f(.009,.016,.036)+env+grain*.25*noise(f.clip.xy);
+        if surface==2 && s.studio.y>0.5 {
+            var display=wallpaper(f.uv);
+            if s.studio.z>0.5 { display=textureSampleLevel(photo,linear_sampler,f.uv,0.).rgb; }
+            if s.studio.z<.5 && s.studio.x==3. {
+                let coord=(f.uv-.5)*vec2f(4.45,2.47)+.5;
+                display=mix(display*.76,vec3f(.018,.021,.048),.20);
+                let textuv=vec2f(coord.x*.5+select(.5,0.,s.pose.w>.5),coord.y);
+                let mask=textureSampleLevel(markings,linear_sampler,textuv,0.).a;
+                if all(coord>vec2f(0.)) && all(coord<vec2f(1.)){display=mix(display,vec3f(.945,.96,.986),mask);}
+            }
+            col+=display*(1.-.56*edge);
+        }
+    }
+    // The lower instance is the virtual image below the studio floor.
+    return vec4f(col,select(.40,1.,f.attrs.z>.5));
+}
+@vertex fn triangle(@builtin(vertex_index) id:u32)->@builtin(position) vec4f{
+    let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));
+    return vec4f(p[id],0.,1.);
+}
+@fragment fn studio(@builtin(position) px:vec4f)->@location(0) vec4f{
+    let dim=vec2f(textureDimensions(photo));
+    let uv=px.xy/dim;
+    let floor_y=.5-.5*s.view.z+.5*s.view.y*s.view.w*cos(camera);
+    let f=(uv.y-floor_y);
+    let centered=uv.x-.5;
+    let p=vec2f(centered*dim.x/dim.y,uv.y-.54);
+    let cool=blue();
+    let warm=pink();
+    let radial=exp(-dot(p*vec2f(1.36,2.0),p*vec2f(1.36,2.0))*1.5);
+    let wall=vec3f(.046,.049,.081)+vec3f(.173,.154,.28)*radial;
+    let spread=exp(-sq((f+.09)*4.7));
+    let shadeL=cool*exp(-sq((centered+.30)*4.5));
+    let shadeR=warm*exp(-sq((centered-.30)*4.5));
+    let pool=(shadeL*.45+shadeR*.34);
+    let fade=smoothstep(-.11,-.005,f);
+    var bg=wall+pool*spread+.072*spread;
+    let floor_light=(.21+.35*exp(-sq(centered*2.7)))*exp(-max(f,0.)*9.6);
+    let ground=vec3f(.054,.058,.087)+(pool+.18)*floor_light+.088*radial;
+    bg=mix(bg,ground,fade);
+    let width=s.view.x*s.studio.w*.49;
+    let len=width*(abs(cos(s.pose.x))+.08);
+    let shadow=f+centered*sin(s.pose.x)*.105;
+    let span=max(0.,abs(centered)-len*.70);
+    bg*=1.-.84*exp(-sq(span/.114)-sq(shadow/.042));
+    bg*=1.-.38*exp(-sq(span/.081)-sq(shadow/.017));
+    bg=mix(vec3f(.041,.044,.074),bg,smoothstep(-.02,.38,uv.y));
+    bg=mix(bg,vec3f(.042,.046,.076),smoothstep(.8,1.10,uv.y)*.74);
+    if s.studio.x==3. {
+        let ground_h=exp(-sq((f+.035)*9.4));
+        let stage=exp(-sq(centered*2.46));
+        let wall_glow=exp(-sq((uv.y-.466)*3.3)-sq(centered*2.43));
+        bg=vec3f(.087,.093,.101)+vec3f(.12,.126,.14)*wall_glow;
+        bg+=vec3f(.172,.192,.23)*stage*ground_h;
+        bg+=.04*(shadeL+shadeR)*spread;
+        bg*=1.-.79*exp(-sq(span/.120)-sq(shadow/.035));
+        bg*=1.-.47*exp(-sq(span/.082)-sq(shadow/.014));
+        bg=mix(vec3f(.087,.093,.101),bg,smoothstep(.0,.187,uv.x));
+    }
+    bg+=noise(px.xy)*.012;
+    let sample=textureSampleLevel(photo,linear_sampler,uv,0.);
+    if f>-.085 && sample.a<.67 {
+        let radius=clamp((f+.017)*.048,.00068,.012);
+        var lit=vec3f(0.);
+        for(var i=0;i<13;i++){
+            let angle=f32(i)*2.39996;
+            let step=vec2f(cos(angle)*.55,sin(angle))*sqrt(f32(i)/13.);
+            let bounce=textureSampleLevel(photo,linear_sampler,uv+step*radius,0.);
+            lit+=select(vec3f(0.),bounce.rgb,bounce.a<.65);
+        }
+        bg+=lit*(select(.58,.39,s.studio.x==3.)/13.)*exp(-max(0.,f)*10.)*(1.-smoothstep(.14,.29,f));
+    }
+    let a=smoothstep(.42,1.,sample.a);
+    return vec4f(mix(bg,sample.rgb,a),1.);
+}

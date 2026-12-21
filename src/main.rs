@@ -1,0 +1,1023 @@
+mod colors;
+mod decals;
+mod icons;
+mod library;
+mod link;
+mod model;
+mod panels;
+mod render;
+mod transfer;
+mod ui;
+use crate::{
+    library::{Drive, Listing, Output, Progress, Source, Task},
+    model::Generation,
+    render::{DEFAULT_COLORS, Rgb, Studio, View},
+    ui::*,
+};
+use eframe::egui::{self, *};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    Model,
+    Transfer,
+    Album,
+    Apps,
+    Backups,
+    Scene,
+    Colors,
+    Studio,
+    Link,
+}
+impl Panel {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Model => "Choose a console",
+            Self::Transfer => "File transfer",
+            Self::Album => "Captures",
+            Self::Apps => "Homebrew",
+            Self::Backups => "Save backups",
+            Self::Scene => "Release notes",
+            Self::Colors => "Joy-Con colors",
+            Self::Studio => "Studio controls",
+            Self::Link => "Connect a console",
+        }
+    }
+    fn uses_files(self) -> bool {
+        matches!(
+            self,
+            Self::Transfer | Self::Album | Self::Apps | Self::Backups
+        )
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(default)]
+struct Settings {
+    model: Generation,
+    colors: [[Rgb; 2]; 2],
+    lighting: u8,
+    display: bool,
+    auto: bool,
+    speed: f32,
+    lid: bool,
+    #[serde(default)]
+    names: [String; 2],
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model: Generation::Two,
+            colors: DEFAULT_COLORS,
+            lighting: 3,
+            display: true,
+            auto: true,
+            speed: 1.,
+            lid: false,
+            names: Default::default(),
+        }
+    }
+}
+fn config() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir()
+        .unwrap_or_default()
+        .join("Library/Application Support/Orbit Switch");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
+        .join("orbit-switch");
+    base.join("prefs.json")
+}
+impl Settings {
+    fn load() -> Self {
+        fs::read(config())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) -> anyhow::Result<()> {
+        let path = config();
+        let folder = path.parent().unwrap();
+        fs::create_dir_all(folder)?;
+        let file = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer(&file, self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
+enum Message {
+    Devices(Result<Vec<Source>, String>),
+    Done(Result<Output, String>),
+    Progress(String),
+    Wallpaper(Result<image::RgbaImage, String>),
+    Sample(Result<[Rgb; 2], String>),
+    Release(usize, Result<String, String>),
+}
+#[derive(Default)]
+struct Browser {
+    sources: Vec<Source>,
+    drives: Vec<Drive>,
+    active: usize,
+    listing: Option<Listing>,
+    query: String,
+    busy: bool,
+    status: String,
+    stop: Arc<AtomicBool>,
+    waiting: Option<(Task, String)>,
+    recent: Vec<String>,
+    loading: bool,
+    dirty: bool,
+}
+
+struct App {
+    studio: Studio,
+    prefs: Settings,
+    ui_ctx: Context,
+    tx: Sender<Message>,
+    rx: Receiver<Message>,
+    incoming: Receiver<Option<link::Reading>>,
+    live: Option<link::Reading>,
+    browser: Browser,
+    panel: Option<Panel>,
+    tick: Instant,
+    angle: f32,
+    tilt: f32,
+    zoom: f32,
+    spin: bool,
+    velocity: f32,
+    apart: bool,
+    gap: f32,
+    full: bool,
+    sample: Option<[Rgb; 2]>,
+    notice: String,
+    releases: Vec<String>,
+    shot: Option<PathBuf>,
+    frames: u32,
+}
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        ui::set_style(&ctx);
+        let (tx, rx) = mpsc::channel();
+        let (events, ctx2) = (tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let mut prev = None;
+            loop {
+                let current = library::discover().map_err(|e| e.to_string());
+                if prev.as_ref() != Some(&current) {
+                    prev = Some(current.clone());
+                    if events.send(Message::Devices(current)).is_err() {
+                        break;
+                    }
+                    ctx2.request_repaint();
+                }
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let shot = std::env::var_os("ORBIT_CAPTURE").map(PathBuf::from);
+        let mut prefs = if shot.is_some() {
+            Settings::default()
+        } else {
+            Settings::load()
+        };
+        let view = std::env::var("ORBIT_VIEW").unwrap_or_default();
+        if view == "classic" {
+            prefs.model = Generation::Switch;
+        }
+        if view == "reference" || view == "rear" {
+            prefs.display = false;
+            prefs.lid = true;
+        }
+        let spin = prefs.auto;
+        let mut app = Self {
+            studio: Studio::new(cc.wgpu_render_state.clone().expect("Metal render state")),
+            prefs,
+            incoming: link::monitor(ctx.clone()),
+            live: None,
+            ui_ctx: ctx,
+            tx,
+            rx,
+            browser: Browser::default(),
+            panel: None,
+            tick: Instant::now(),
+            angle: match view.as_str() {
+                "rear" => 3.04,
+                "side" => 1.58,
+                "three" => 2.54,
+                "reference" => 0.,
+                "classic" => 0.31,
+                _ => -0.39,
+            },
+            tilt: if view == "reference" { 0.145 } else { -0.045 },
+            zoom: 1.,
+            spin,
+            velocity: 0.,
+            apart: false,
+            gap: 0.,
+            full: false,
+            sample: None,
+            notice: String::new(),
+            releases: vec![String::new(); panels::PROJECTS.len()],
+            shot,
+            frames: 0,
+        };
+        match view.as_str() {
+            "files" => app.open(Panel::Transfer),
+            "studio" => app.open(Panel::Studio),
+            "colors" => app.open(Panel::Colors),
+            "scene" => app.open(Panel::Scene),
+            _ => {}
+        }
+        app
+    }
+    fn background(&self, f: impl FnOnce() -> Message + Send + 'static) {
+        let tx = self.tx.clone();
+        let ctx = self.ui_ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+    }
+    fn start(&mut self, source: Source, drive: Option<Drive>, task: Task) {
+        if self.browser.busy {
+            return;
+        }
+        self.browser.busy = true;
+        self.browser.status = match task {
+            Task::Probe => "Connecting…",
+            Task::List(_) => "Reading folder…",
+            Task::Export(..) => "Preparing copy…",
+            _ => "Sending and verifying…",
+        }
+        .into();
+        self.browser.stop = Arc::new(AtomicBool::new(false));
+        let stop = self.browser.stop.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ui_ctx.clone();
+        self.background(move || {
+            let notify = |s: String| {
+                let _ = tx.send(Message::Progress(s));
+                ctx.request_repaint();
+            };
+            let progress = Progress {
+                cancel: &stop,
+                update: &notify,
+            };
+            Message::Done(
+                library::perform(source, drive, task, &progress).map_err(|e| format!("{e:#}")),
+            )
+        });
+    }
+    fn run(&mut self, task: Task) {
+        if let Some(d) = self.browser.drives.get(self.browser.active).cloned() {
+            self.start(d.source.clone(), Some(d), task);
+        }
+    }
+    fn connect(&mut self, source: Source) {
+        if self.browser.busy {
+            return;
+        }
+        self.browser.listing = None;
+        self.browser.drives.clear();
+        self.browser.active = 0;
+        self.start(source, None, Task::Probe);
+    }
+    fn load_panel(&mut self) {
+        self.browser.listing = None;
+        let path = match self.panel {
+            Some(Panel::Apps) => vec!["switch".to_owned()],
+            _ => vec![],
+        };
+        self.run(Task::List(path));
+    }
+    fn open(&mut self, p: Panel) {
+        self.panel = Some(p);
+        self.notice.clear();
+        self.browser.query.clear();
+        self.browser.waiting = None;
+        if p.uses_files() {
+            if self.browser.busy {
+                self.browser.dirty = true;
+                return;
+            }
+            if self.browser.drives.is_empty() {
+                if self.browser.sources.len() == 1 {
+                    self.connect(self.browser.sources[0].clone());
+                }
+            } else {
+                self.load_panel();
+            }
+        }
+    }
+    fn process(&mut self) {
+        while let Ok(read) = self.incoming.try_recv() {
+            if let Some(r) = read {
+                self.prefs.model = r.model;
+            }
+            self.live = read;
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Message::Devices(Ok(list)) => {
+                    let old = std::mem::replace(&mut self.browser.sources, list);
+                    if let Some(d) = self.browser.drives.first()
+                        && old.contains(&d.source)
+                        && !self.browser.sources.contains(&d.source)
+                    {
+                        self.browser.drives.clear();
+                        self.browser.listing = None;
+                        self.browser.waiting = None;
+                        self.browser.status = "Storage was disconnected.".into();
+                    }
+                    if self.shot.is_none()
+                        && self.browser.sources.len() == 1
+                        && let Source::Usb { product, .. } = &self.browser.sources[0]
+                    {
+                        if product.contains("Switch 2") {
+                            self.prefs.model = Generation::Two;
+                        } else if product == "Nintendo Switch" {
+                            self.prefs.model = Generation::Switch;
+                        }
+                    }
+                    if self.panel.is_some_and(Panel::uses_files)
+                        && self.browser.drives.is_empty()
+                        && self.browser.sources.len() == 1
+                    {
+                        self.connect(self.browser.sources[0].clone());
+                    }
+                }
+                Message::Devices(Err(e)) => self.browser.status = e,
+                Message::Progress(s) => self.browser.status = s,
+                Message::Done(result) => {
+                    self.browser.busy = false;
+                    self.browser.status.clear();
+                    let reload = std::mem::take(&mut self.browser.dirty);
+                    match result {
+                        Ok(Output::Drives(v)) => {
+                            self.browser.drives = v;
+                            if self.browser.drives.is_empty() {
+                                self.browser.status =
+                                    "No accessible storage. Check the console's USB mode.".into();
+                            } else if self.panel.is_some_and(Panel::uses_files) {
+                                self.load_panel();
+                            }
+                        }
+                        Ok(Output::Folder(listing)) => {
+                            if reload {
+                                self.load_panel();
+                                continue;
+                            }
+                            if self.panel == Some(Panel::Album)
+                                && (listing.path.is_empty() || listing.path == ["Nintendo"])
+                            {
+                                let name = if listing.path.is_empty() {
+                                    "Nintendo"
+                                } else {
+                                    "Album"
+                                };
+                                if let Some(n) = listing
+                                    .entries
+                                    .iter()
+                                    .find(|n| n.folder && n.name.eq_ignore_ascii_case(name))
+                                {
+                                    let mut path = listing.path.clone();
+                                    path.push(n.name.clone());
+                                    self.run(Task::List(path));
+                                    continue;
+                                }
+                            }
+                            if let Some(d) = self.browser.drives.get_mut(self.browser.active) {
+                                *d = listing.drive.clone();
+                            }
+                            self.browser.listing = Some(listing);
+                            self.browser.query.clear();
+                        }
+                        Ok(Output::Saved(s)) => {
+                            self.browser.recent.insert(0, s);
+                            self.browser.recent.truncate(10);
+                            if let Some(list) = &self.browser.listing {
+                                self.run(Task::List(list.path.clone()));
+                            }
+                        }
+                        Err(e) => self.browser.status = e,
+                    }
+                }
+                Message::Wallpaper(r) => {
+                    self.browser.loading = false;
+                    match r {
+                        Ok(img) => {
+                            self.studio.wallpaper(Some(img));
+                            self.prefs.display = true;
+                            self.notice = "Wallpaper applied for this session.".into();
+                        }
+                        Err(e) => self.notice = e,
+                    }
+                }
+                Message::Sample(r) => {
+                    self.browser.loading = false;
+                    match r {
+                        Ok(pair) => {
+                            self.sample = Some(pair);
+                            self.notice.clear();
+                        }
+                        Err(e) => self.notice = e,
+                    }
+                }
+                Message::Release(i, v) => {
+                    self.releases[i] = v.unwrap_or_else(|_| "Unavailable".into())
+                }
+            }
+        }
+    }
+    fn reset(&mut self) {
+        self.spin = false;
+        self.velocity = 0.;
+        self.angle = 0.;
+        self.tilt = 0.145;
+        self.zoom = 1.;
+        self.apart = false;
+    }
+    fn active_live(&self) -> Option<link::Reading> {
+        self.live.filter(|l| l.model == self.prefs.model)
+    }
+    fn active_colors(&self) -> [Rgb; 2] {
+        if self.prefs.model == Generation::Switch
+            && let Some(c) = self.active_live().and_then(|l| l.colors)
+        {
+            return c;
+        }
+        self.prefs.colors[self.prefs.model.index()]
+    }
+    fn sidebar(&mut self, ui: &mut Ui, side: Rect) {
+        let p = ui.painter();
+        let width = side.width();
+        let x = side.left() + 15.;
+        let y = side.top() + 10.;
+        let model = self.prefs.model;
+        let title = &self.prefs.names[model.index()];
+        let t = if title.is_empty() {
+            model.title()
+        } else {
+            title
+        };
+        let heading = hit(
+            ui,
+            Rect::from_min_size(pos2(x, y), vec2(width - 14., 43.)),
+            "Choose console",
+        );
+        let bound = txt(
+            p,
+            pos2(x, y + 19.),
+            Align2::LEFT_CENTER,
+            t,
+            if t.chars().count() > 18 {
+                20.
+            } else if width < 272. {
+                21.
+            } else {
+                24.
+            },
+            INK,
+            true,
+        );
+        icon(
+            p,
+            pos2((bound.right() + 21.).min(side.right() - 6.), y + 19.),
+            "chevron-down",
+            21.,
+            MUTED,
+        );
+        let online = self
+            .browser
+            .sources
+            .iter()
+            .any(|s| matches!(s, Source::Usb { .. }));
+        let live = self.active_live();
+        let (text, col) = if let Some(r) = live {
+            (
+                if let Some(pct) = r.battery {
+                    format!("{pct}%    ·    Orbit Link")
+                } else {
+                    "Orbit Link connected".into()
+                },
+                OK,
+            )
+        } else if online {
+            ("USB connected".into(), OK)
+        } else if !self.browser.sources.is_empty() {
+            ("SD card mounted".into(), OK)
+        } else {
+            ("USB disconnected".into(), MUTED)
+        };
+        let mut label_x = x + 18.;
+        if let Some(pct) = live.and_then(|l| l.battery) {
+            p.rect_stroke(
+                Rect::from_min_size(pos2(x, y + 48.), vec2(28., 13.)),
+                3,
+                Stroke::new(1.3_f32, MUTED),
+                StrokeKind::Inside,
+            );
+            p.rect_filled(
+                Rect::from_min_size(pos2(x + 29., y + 52.), vec2(2., 5.)),
+                1,
+                MUTED,
+            );
+            p.rect_filled(
+                Rect::from_min_size(pos2(x + 2., y + 50.), vec2(24. * pct as f32 / 100., 9.)),
+                2,
+                col,
+            );
+            label_x = x + 40.;
+        } else {
+            p.circle_filled(pos2(x + 5., y + 54.), 4., col);
+        }
+        txt(
+            p,
+            pos2(label_x, y + 54.),
+            Align2::LEFT_CENTER,
+            text,
+            14.,
+            MUTED,
+            true,
+        );
+        let sub = if let Some(r) = live {
+            if r.colors.is_some() {
+                "Both Joy-Con attached"
+            } else {
+                "Waiting for Joy-Con"
+            }
+        } else if online {
+            "File transfer available"
+        } else {
+            "Gallery mode"
+        };
+        txt(
+            p,
+            pos2(x, y + 79.),
+            Align2::LEFT_CENTER,
+            sub,
+            14.,
+            MUTED,
+            false,
+        );
+        let top = side.top() + (side.height() * 0.214).clamp(119., 167.);
+        let step = ((side.bottom() - top - 66.) / 5.).clamp(67., 96.);
+        let mut chosen = heading.clicked().then_some(Panel::Model);
+        for (i, (tab, ico, title, desc)) in [
+            (
+                Panel::Transfer,
+                "arrow-left-right",
+                "File Transfer",
+                "USB & SD card",
+            ),
+            (Panel::Album, "images", "Captures", "Screenshots & videos"),
+            (
+                Panel::Apps,
+                "layout-grid",
+                "Homebrew",
+                "Apps on your console",
+            ),
+            (
+                Panel::Backups,
+                "archive",
+                "Save Backups",
+                "JKSV & Checkpoint",
+            ),
+            (
+                Panel::Scene,
+                "file-text",
+                "Release Notes",
+                "Community projects",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(
+                pos2(side.left(), top + step * i as f32),
+                vec2(width, step - 9.),
+            );
+            if command(ui, r, ico, title, desc) {
+                chosen = Some(tab);
+            }
+        }
+        let foot = Rect::from_min_size(pos2(side.left(), side.bottom() - 48.), vec2(width, 45.));
+        let status = hit(ui, foot, "Connection settings");
+        icon(
+            p,
+            foot.left_center() + vec2(25., 0.),
+            "cable",
+            20.,
+            if status.hovered() { INK } else { MUTED },
+        );
+        txt(
+            p,
+            foot.left_center() + vec2(48., 0.),
+            Align2::LEFT_CENTER,
+            "Connection",
+            14.,
+            if status.hovered() { INK } else { MUTED },
+            true,
+        );
+        icon(
+            p,
+            foot.right_center() - vec2(21., 0.),
+            "chevron-right",
+            16.,
+            MUTED,
+        );
+        if status.clicked() {
+            chosen = Some(Panel::Link);
+        }
+        if let Some(tab) = chosen {
+            self.open(tab);
+        }
+    }
+    fn studio_ui(&mut self, ui: &mut Ui, area: Rect, dt: f32) {
+        let center = area.center();
+        let region = Rect::from_min_max(
+            pos2(area.left() + 16., area.top() + area.height() * 0.19),
+            pos2(area.right() - 47., area.bottom() - area.height() * 0.21),
+        );
+        let gesture = ui
+            .interact(region, ui.id().with("rotate"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::Grab);
+        gesture.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                true,
+                "Rotate console. Use arrow keys or drag.",
+            )
+        });
+        let interactive = self.panel.is_none();
+        if interactive && gesture.dragged() {
+            self.spin = false;
+            let delta = gesture.drag_delta();
+            self.angle += delta.x * 0.009;
+            self.tilt = (self.tilt + delta.y * 0.008).clamp(-1.33, 1.33);
+            self.velocity = (delta.x * 0.009 / dt.max(0.008)).clamp(-4., 4.);
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if self.spin && interactive {
+            let speed = 0.092 + 0.54 * self.angle.sin().powi(2) + 0.13 * (1. - self.angle.cos());
+            self.angle += speed * dt * self.prefs.speed;
+        } else if interactive && self.velocity.abs() > 0.005 {
+            self.angle += self.velocity * dt;
+            self.velocity *= (-5. * dt).exp();
+        }
+        if gesture.double_clicked() {
+            self.reset();
+        }
+        if gesture.hovered() && interactive {
+            let dz = ui.input(|i| i.smooth_scroll_delta.y * 0.0015 + i.zoom_delta().ln());
+            self.zoom = (self.zoom * dz.exp()).clamp(0.62, 1.55);
+        }
+        let target = if self.apart { 28. } else { 0. };
+        self.gap += (target - self.gap) * (1. - (-10. * dt).exp());
+        if (self.gap - target).abs() < 0.03 {
+            self.gap = target;
+        }
+        let live = self.active_live();
+        let buttons = live.and_then(|l| {
+            if l.model == Generation::Two {
+                l.colors
+            } else {
+                l.keys
+            }
+        });
+        let colors = self.active_colors();
+        let v = View {
+            model: self.prefs.model,
+            yaw: self.angle,
+            tilt: self.tilt,
+            zoom: self.zoom,
+            gap: self.gap,
+            colors,
+            buttons,
+            lighting: self.prefs.lighting,
+            lid: self.prefs.lid,
+            display: self.prefs.display,
+            expanded: self.full,
+        };
+        let id = self
+            .studio
+            .draw(area.size(), ui.ctx().pixels_per_point(), &v);
+        let p = ui.painter();
+        p.image(
+            id,
+            area,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        if self.full {
+            if outline(
+                ui,
+                Rect::from_center_size(
+                    pos2(area.right() - 106., area.top() + 51.),
+                    vec2(157., 39.),
+                ),
+                "Exit gallery",
+                "minimize",
+            ) {
+                self.full = false;
+            }
+            if plain(
+                ui,
+                pos2(center.x, area.bottom() - 49.),
+                if self.spin { "Pause" } else { "Rotate" },
+                if self.spin { "pause" } else { "play" },
+            ) {
+                self.spin = !self.spin;
+                self.velocity = 0.;
+            }
+        } else {
+            let top = area.top() + (area.height() * 0.143).clamp(79., 125.);
+            let width = area.width();
+            let mut pick = None;
+            for (i, side) in [-1., 1.].into_iter().enumerate() {
+                let at = pos2(center.x + side * width * 0.286, top);
+                let label = if i == 0 {
+                    "Left Joy-Con"
+                } else {
+                    "Right Joy-Con"
+                };
+                let r = hit(ui, Rect::from_center_size(at, vec2(155., 60.)), label);
+                let c = if r.hovered() { INK } else { MUTED };
+                let ball = at - vec2(0., 19.);
+                p.circle_filled(ball, 6.5, rgb(colors[i]));
+                p.circle_stroke(
+                    ball,
+                    7.,
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(88)),
+                );
+                txt(
+                    p,
+                    at + vec2(0., 6.),
+                    Align2::CENTER_CENTER,
+                    label,
+                    14.,
+                    c,
+                    true,
+                );
+                p.line_segment(
+                    [
+                        at + vec2(0., 23.),
+                        at + vec2(0., (area.height() * 0.082).min(60.)),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(49)),
+                );
+                if r.clicked() {
+                    pick = Some(Panel::Colors);
+                }
+            }
+            let toggle = hit(
+                ui,
+                Rect::from_center_size(pos2(center.x, top - 4.), vec2(54., 55.)),
+                "Toggle console display",
+            )
+            .on_hover_text("Toggle the model’s screen");
+            icon(
+                p,
+                toggle.rect.center(),
+                "power",
+                26.,
+                if toggle.hovered() || self.prefs.display {
+                    INK
+                } else {
+                    MUTED
+                },
+            );
+            if toggle.clicked() {
+                self.prefs.display = !self.prefs.display;
+            }
+            let dock =
+                Rect::from_center_size(pos2(area.right() - 33., center.y - 16.), vec2(41., 130.));
+            p.rect(
+                dock,
+                21,
+                Color32::from_rgba_unmultiplied(32, 33, 36, 220),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(37)),
+                StrokeKind::Inside,
+            );
+            for (i, (s, t)) in [
+                ("plus", "Zoom in"),
+                ("minus", "Zoom out"),
+                ("maximize", "Expand gallery"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let pos = dock.center() + vec2(0., (i as f32 - 1.) * 40.);
+                let r = hit(ui, Rect::from_center_size(pos, Vec2::splat(37.)), t).on_hover_text(t);
+                icon(p, pos, s, 18., if r.hovered() { INK } else { MUTED });
+                if r.clicked() {
+                    match i {
+                        0 => self.zoom = (self.zoom + 0.1).min(1.55),
+                        1 => self.zoom = (self.zoom - 0.1).max(0.62),
+                        _ => self.full = true,
+                    }
+                }
+            }
+            let spacing = (width * 0.172).clamp(98., 163.);
+            let y = area.bottom() - (area.height() * 0.172).clamp(96., 144.);
+            for (i, (name, sym)) in [
+                if self.spin {
+                    ("Pause", "pause")
+                } else {
+                    ("Rotate", "play")
+                },
+                if self.apart {
+                    ("Attach", "chevrons-right-left")
+                } else {
+                    ("Detach", "chevrons-left-right")
+                },
+                ("Colors", "palette"),
+                ("Reset view", "rotate-ccw"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if plain(
+                    ui,
+                    pos2(center.x + (i as f32 - 1.5) * spacing, y),
+                    name,
+                    sym,
+                ) {
+                    match i {
+                        0 => {
+                            self.spin = !self.spin;
+                            self.velocity = 0.;
+                        }
+                        1 => self.apart = !self.apart,
+                        2 => pick = Some(Panel::Colors),
+                        _ => self.reset(),
+                    }
+                }
+            }
+            let by = area.bottom() - (area.height() * 0.068).clamp(40., 58.);
+            if outline(
+                ui,
+                Rect::from_center_size(pos2(center.x - 79., by), vec2(152., 38.)),
+                "Studio controls",
+                "sliders-horizontal",
+            ) {
+                pick = Some(Panel::Studio);
+            }
+            if outline(
+                ui,
+                Rect::from_center_size(pos2(center.x + 81., by), vec2(144., 38.)),
+                "Change view",
+                "flip-horizontal-2",
+            ) {
+                self.spin = false;
+                self.velocity = 0.;
+                self.tilt = 0.04;
+                self.angle = if self.angle.cos() > 0. {
+                    std::f32::consts::PI
+                } else {
+                    0.
+                };
+            }
+            if let Some(tab) = pick {
+                self.open(tab);
+            }
+        }
+        if interactive && (self.spin || self.velocity.abs() > 0.005 || self.gap != target) {
+            ui.ctx().request_repaint_after(Duration::from_millis(14));
+        }
+    }
+    fn shortcuts(&mut self, ctx: &Context) {
+        if self.panel.is_some() {
+            return;
+        }
+        let key = |k| ctx.input(|i| i.key_pressed(k));
+        if key(Key::Escape) {
+            self.full = false;
+        }
+        if key(Key::Space) && ctx.memory(|m| m.focused().is_none()) {
+            self.spin = !self.spin;
+            self.velocity = 0.;
+        }
+        for (k, x, y) in [
+            (Key::ArrowLeft, -0.14, 0.),
+            (Key::ArrowRight, 0.14, 0.),
+            (Key::ArrowDown, 0., 0.12),
+            (Key::ArrowUp, 0., -0.12),
+        ] {
+            if key(k) {
+                self.spin = false;
+                self.velocity = 0.;
+                self.angle += x;
+                self.tilt = (self.tilt + y).clamp(-1.33, 1.33);
+            }
+        }
+        if key(Key::R) {
+            self.reset();
+        }
+        if key(Key::F) {
+            self.full = !self.full;
+        }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let dt = self.tick.elapsed().as_secs_f32().min(0.065);
+        self.tick = Instant::now();
+        self.frames += 1;
+        self.process();
+        self.shortcuts(ctx);
+        CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let width = if self.full {
+                    0.
+                } else {
+                    (rect.width() * 0.265).clamp(252., 348.)
+                };
+                let left = if self.full { 0. } else { width + 25. };
+                let full = self.full;
+                self.studio_ui(
+                    ui,
+                    Rect::from_min_max(rect.min + vec2(left, 0.), rect.max),
+                    if self.shot.is_some() { 0. } else { dt },
+                );
+                if !full {
+                    self.sidebar(
+                        ui,
+                        Rect::from_min_max(pos2(22., 33.), pos2(width + 22., rect.bottom() - 18.)),
+                    );
+                }
+                let drag = ui.interact(
+                    Rect::from_min_max(pos2(80., 0.), pos2(rect.right(), 27.)),
+                    ui.id().with("title"),
+                    Sense::drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            });
+        if let Some(panel) = self.panel {
+            self.overlay(ctx, panel);
+        }
+        if let Some(shot) = &self.shot {
+            if self.frames == 38 {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+            if let Some(pic) = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            }) {
+                let data: Vec<_> = pic.pixels.iter().flat_map(|v| v.to_array()).collect();
+                if let Err(e) = image::save_buffer(
+                    shot,
+                    &data,
+                    pic.width() as u32,
+                    pic.height() as u32,
+                    image::ColorType::Rgba8,
+                ) {
+                    eprintln!("{e}");
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+    }
+    fn on_exit(&mut self) {
+        if self.shot.is_none()
+            && let Err(e) = self.prefs.save()
+        {
+            eprintln!("Could not save preferences: {e}");
+        }
+    }
+}
+fn main() -> eframe::Result {
+    let small = std::env::var_os("ORBIT_COMPACT").is_some();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Orbit.png"))
+        .expect("bundled app icon");
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_icon(icon)
+            .with_inner_size(if small { [920., 650.] } else { [1200., 814.] })
+            .with_min_inner_size([916., 650.])
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native("Orbit", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

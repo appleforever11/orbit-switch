@@ -1,0 +1,213 @@
+use crate::icons::glyph;
+use eframe::egui::*;
+pub const BG: Color32 = Color32::from_rgb(22, 24, 26);
+pub const CARD: Color32 = Color32::from_rgb(41, 43, 46);
+pub const SOFT: Color32 = Color32::from_rgb(34, 36, 39);
+pub const INK: Color32 = Color32::from_rgb(244, 245, 247);
+pub const MUTED: Color32 = Color32::from_rgb(169, 172, 179);
+pub const LINE: Color32 = Color32::from_rgb(68, 71, 77);
+pub const OK: Color32 = Color32::from_rgb(102, 222, 169);
+pub const SKY: Color32 = Color32::from_rgb(130, 196, 255);
+pub fn set_style(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    for (name, data) in [
+        (
+            "Inter",
+            include_bytes!("../assets/Inter-Regular.ttf").as_slice(),
+        ),
+        (
+            "Bold",
+            include_bytes!("../assets/Inter-SemiBold.ttf").as_slice(),
+        ),
+        ("Symbol", include_bytes!("../assets/lucide.ttf").as_slice()),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(data).into());
+        if name == "Inter" {
+            fonts
+                .families
+                .get_mut(&FontFamily::Proportional)
+                .unwrap()
+                .insert(0, name.into());
+        } else {
+            fonts.families.insert(
+                FontFamily::Name(name.into()),
+                vec![name.into(), "Inter".into()],
+            );
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.set_visuals(Visuals::dark());
+    ctx.style_mut(|s| {
+        s.text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.));
+        s.text_styles.insert(TextStyle::Heading, bold(22.));
+        s.text_styles.insert(TextStyle::Button, bold(14.));
+        s.spacing.item_spacing = vec2(9., 10.);
+        s.spacing.button_padding = vec2(12., 8.);
+        s.visuals.window_fill = Color32::from_rgb(31, 33, 36);
+        s.visuals.override_text_color = Some(INK);
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(54, 57, 61);
+        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
+        s.visuals.widgets.inactive.corner_radius = 8.into();
+        s.visuals.widgets.hovered.corner_radius = 8.into();
+        s.visuals.selection.bg_fill = Color32::from_rgb(54, 92, 119);
+        s.visuals.window_corner_radius = 18.into();
+        s.visuals.hyperlink_color = SKY;
+    });
+}
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Bold".into()))
+}
+pub fn txt(
+    p: &Painter,
+    at: Pos2,
+    align: Align2,
+    t: impl ToString,
+    size: f32,
+    color: Color32,
+    strong: bool,
+) -> Rect {
+    p.text(
+        at,
+        align,
+        t,
+        if strong {
+            bold(size)
+        } else {
+            FontId::proportional(size)
+        },
+        color,
+    )
+}
+pub fn icon(p: &Painter, at: Pos2, s: &str, size: f32, color: Color32) {
+    p.text(
+        at,
+        Align2::CENTER_CENTER,
+        glyph(s),
+        FontId::new(size, FontFamily::Name("Symbol".into())),
+        color,
+    );
+}
+pub fn hit(ui: &Ui, rect: Rect, name: &str) -> Response {
+    let r = ui
+        .interact(rect, ui.make_persistent_id(name), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.),
+            11,
+            Stroke::new(1.5_f32, SKY),
+            StrokeKind::Outside,
+        );
+    }
+    r
+}
+pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool {
+    let p = ui.painter();
+    let r = hit(ui, rect, title);
+    p.rect_filled(
+        rect,
+        13,
+        if r.hovered() {
+            Color32::from_rgb(55, 57, 61)
+        } else {
+            CARD
+        },
+    );
+    icon(
+        p,
+        pos2(rect.left() + 30., rect.center().y),
+        sym,
+        21.,
+        Color32::from_gray(183),
+    );
+    txt(
+        p,
+        pos2(rect.left() + 56., rect.center().y - 11.),
+        Align2::LEFT_CENTER,
+        title,
+        17.,
+        INK,
+        true,
+    );
+    txt(
+        p,
+        pos2(rect.left() + 56., rect.center().y + 12.),
+        Align2::LEFT_CENTER,
+        info,
+        13.,
+        MUTED,
+        false,
+    );
+    icon(
+        p,
+        pos2(rect.right() - 22., rect.center().y),
+        "chevron-right",
+        17.,
+        Color32::from_gray(122),
+    );
+    r.clicked()
+}
+pub fn plain(ui: &Ui, at: Pos2, label: &str, sym: &str) -> bool {
+    let r = hit(ui, Rect::from_center_size(at, vec2(98., 64.)), label);
+    let col = if r.hovered() {
+        INK
+    } else {
+        Color32::from_gray(193)
+    };
+    icon(ui.painter(), at - vec2(0., 11.), sym, 24., col);
+    txt(
+        ui.painter(),
+        at + vec2(0., 17.),
+        Align2::CENTER_CENTER,
+        label,
+        13.,
+        col,
+        true,
+    );
+    r.clicked()
+}
+pub fn outline(ui: &Ui, rect: Rect, title: &str, sym: &str) -> bool {
+    let r = hit(ui, rect, title);
+    let p = ui.painter();
+    if r.hovered() {
+        p.rect_filled(rect, 9, SOFT);
+    }
+    p.rect_stroke(
+        rect,
+        9,
+        Stroke::new(1.0_f32, if r.hovered() { MUTED } else { LINE }),
+        StrokeKind::Inside,
+    );
+    let c = rect.center();
+    icon(p, pos2(rect.left() + 20., c.y), sym, 16., MUTED);
+    txt(
+        p,
+        c + vec2(10., 0.),
+        Align2::CENTER_CENTER,
+        title,
+        13.,
+        if r.hovered() { INK } else { MUTED },
+        true,
+    );
+    r.clicked()
+}
+pub fn note(ui: &mut Ui, t: impl Into<String>) {
+    ui.label(RichText::new(t).color(MUTED).size(14.));
+}
+pub fn image_button(ui: &mut Ui, sym: &str, title: &str) -> bool {
+    let r = ui
+        .button(RichText::new(glyph(sym)).font(FontId::new(16., FontFamily::Name("Symbol".into()))))
+        .on_hover_text(title);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+    r.clicked()
+}
+pub fn rgb(col: [u8; 3]) -> Color32 {
+    Color32::from_rgb(col[0], col[1], col[2])
+}
+pub fn hex(c: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}

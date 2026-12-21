@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit
+Comment=Switch gallery and homebrew companion
+Exec=orbit-switch
+Icon=orbit-switch
+Categories=Utility;FileTransfer;
+Terminal=false
