@@ -23,3 +23,9 @@ A private report is separate from usage sharing. It contains the category, title
 Internet connections expose network information such as an IP address to the receiving provider. Google processes private report and count requests. The collector does not ask for or save IP addresses. Provider infrastructure may process request metadata under its own policies. See [Google's privacy policy](https://policies.google.com/privacy).
 
 On macOS, Sparkle checks a signed feed hosted by GitHub. The system profile option is off. Automatic checks can be disabled in **About & updates**. GitHub also hosts downloads, public issues and the community release information requested in the app. See [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement). Linux updates are manual.
+
+## Orbit Link on the console
+
+Orbit Link sends battery and controller status and color fields over the USB cable. Saving a screen with **Y** stores a local image on the card. The desktop usage choice is independent of both features. The offline edition has no network updater.
+
+The experimental online edition only contacts GitHub after **X** and an explicit confirmation. It requests a public file for the selected console generation, then a signed release’s NRO only if you choose to install it. GitHub receives ordinary request information such as your IP address, the model-specific path and an Orbit Link user agent. No controller readings, captures, account details, logs or serial numbers are included. Orbit Link does not enable networking or run background update checks.

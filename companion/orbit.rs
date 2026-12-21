@@ -1,10 +1,11 @@
-//! Orbit Link. Built separately against the console's HID, console and USB ABI.
-//! No SD, internet, commands from the host or controller configuration writes.
-#![no_std]
-#![no_main]
+//! HID and USB report loop. Display and storage are owned by this thread.
+use crate::{
+    MODEL,
+    screen::{self, Connection, H, State, Surface, W},
+};
 use core::{
     ffi::{c_char, c_void},
-    ptr::{addr_of_mut, null_mut},
+    ptr::addr_of_mut,
 };
 
 #[repr(C)]
@@ -32,17 +33,30 @@ struct Page([u8; 4096]);
 static mut REPORT: Page = Page([0; 4096]);
 const HANDHELD: u32 = 0x20;
 const PLUS: u64 = 1 << 10;
-#[cfg(switch2)]
-const MODEL: u8 = 2;
-#[cfg(not(switch2))]
-const MODEL: u8 = 1;
+const Y: u64 = 1 << 3;
 
+// Larger than both SDK Framebuffer layouts. Only accessed by the SDK.
+#[repr(C, align(16))]
+struct Framebuffer([u8; 256]);
 unsafe extern "C" {
-    fn consoleInit(console: *mut c_void) -> *mut c_void;
-    fn consoleUpdate(console: *mut c_void);
-    fn consoleExit(console: *mut c_void);
-    fn puts(msg: *const c_char) -> i32;
-    fn printf(fmt: *const c_char, ...) -> i32;
+    fn nwindowGetDefault() -> *mut c_void;
+    fn framebufferCreate(
+        fb: *mut Framebuffer,
+        win: *mut c_void,
+        w: u32,
+        h: u32,
+        format: u32,
+        n: u32,
+    ) -> u32;
+    fn framebufferMakeLinear(fb: *mut Framebuffer) -> u32;
+    fn framebufferClose(fb: *mut Framebuffer);
+    fn framebufferBegin(fb: *mut Framebuffer, stride: *mut u32) -> *mut u8;
+    fn framebufferEnd(fb: *mut Framebuffer);
+    fn appletSetScreenShotPermission(permission: u32) -> u32;
+    fn open(path: *const c_char, flags: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
+    fn unlink(path: *const c_char) -> i32;
     fn padConfigureInput(players: u32, style: u32);
     fn padInitializeWithMask(pad: *mut Pad, mask: u64);
     fn padUpdate(pad: *mut Pad);
@@ -61,6 +75,57 @@ unsafe extern "C" {
     fn usbCommsGetWriteResult(urb: u32, bytes: *mut u32, index: u32) -> u32;
     fn eventWait(ev: *mut c_void, timeout: u64) -> u32;
 }
+// SD is mounted by the SDK's default app initialization. Create new files
+// exclusively, even if the user has renamed or copied a previous screenshot.
+fn capture(data: &[u8], stride: usize) -> bool {
+    #[cfg(feature = "preview")]
+    let mut path = *b"sdmc:/switch/OrbitLinkPreview/OrbitLink-00.bmp\0";
+    #[cfg(not(feature = "preview"))]
+    let mut path = *b"sdmc:/switch/OrbitLink-00.bmp\0";
+    for i in 0..100 {
+        let n = path.len() - 7;
+        path[n] = b'0' + i / 10;
+        path[n + 1] = b'0' + i % 10;
+        // SAFETY: NUL-terminated path and open flags from devkitA64 newlib
+        // (O_WRONLY | O_CREAT | O_EXCL). The descriptor is local to this call.
+        unsafe {
+            let fd = open(path.as_ptr().cast(), 0xa01, 0o600);
+            if fd < 0 {
+                continue;
+            }
+            let ok = screen::bmp(data, stride, |b| {
+                write(fd, b.as_ptr(), b.len()) == b.len() as isize
+            });
+            if close(fd) == 0 && ok {
+                return true;
+            }
+            unlink(path.as_ptr().cast());
+            break;
+        }
+    }
+    false
+}
+fn draw(fb: &mut Framebuffer, state: State, save: bool) -> bool {
+    // SAFETY: the SDK owns the linear buffer until framebufferEnd. Use its
+    // byte stride, validate dimensions, and never retain a reference afterwards.
+    unsafe {
+        let mut stride = 0;
+        let ptr = framebufferBegin(fb, &mut stride);
+        if ptr.is_null() {
+            return false;
+        }
+        let pitch = stride as usize;
+        let ok = if (W * 4..=8192).contains(&pitch) {
+            let pixels = core::slice::from_raw_parts_mut(ptr, H * pitch);
+            Surface::new(pixels, pitch).render(state);
+            !save || capture(pixels, pitch)
+        } else {
+            false
+        };
+        framebufferEnd(fb);
+        ok
+    }
+}
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {
@@ -68,15 +133,32 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     }
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn main() -> i32 {
+pub extern "C" fn main(_argc: i32, _argv: *const *const c_char) -> i32 {
     // SAFETY: single-threaded libnx/libounce app lifecycle. Every pointer
     // passed to C is live for the duration of its use. Pad and Colors match
     // the C layouts. No write to the aligned DMA page while a URB is pending.
     unsafe {
-        let console = consoleInit(null_mut());
-        if console.is_null() {
+        #[cfg(feature = "online")]
+        let correct_path = _argc > 0
+            && !_argv.is_null()
+            && !(*_argv).is_null()
+            && crate::install::expected_path(core::ffi::CStr::from_ptr(*_argv));
+        #[cfg(feature = "online")]
+        let mut prompt = crate::update::Prompt::Idle;
+        let mut fb = Framebuffer([0; 256]);
+        let window = nwindowGetDefault();
+        if window.is_null() || framebufferCreate(&mut fb, window, W as u32, H as u32, 1, 2) != 0 {
             return 1;
         }
+        if framebufferMakeLinear(&mut fb) != 0 {
+            framebufferClose(&mut fb);
+            return 1;
+        }
+        let _ = appletSetScreenShotPermission(1);
+        let mut last = None;
+        let mut notice = None;
+        let mut age = 0u32;
+        let mut prev = 0u64;
         padConfigureInput(1, 0x1f);
         let mut pad = Pad::default();
         padInitializeWithMask(&mut pad, (1 << HANDHELD) | 1);
@@ -85,7 +167,7 @@ pub extern "C" fn main() -> i32 {
         let battery = psmInitialize() == 0;
         let mut pending = false;
         let mut urb = 0;
-        let mut sent = 0u32;
+        let mut last_send = None;
         let mut count = 0u32;
         let mut report = [0u8; 64];
         report[..4].copy_from_slice(b"ORB2");
@@ -122,7 +204,7 @@ pub extern "C" fn main() -> i32 {
                     0
                 };
             }
-            for (field, v) in report[8..].chunks_exact_mut(4).zip([
+            for (field, v) in report[8..].as_chunks_mut::<4>().0.iter_mut().zip([
                 l.body,
                 l.buttons,
                 r.body,
@@ -146,7 +228,7 @@ pub extern "C" fn main() -> i32 {
                     if !event.is_null() && eventWait(event, 0) == 0 {
                         let mut n = 0;
                         if usbCommsGetWriteResult(urb, &mut n, 0) == 0 && n == report.len() as u32 {
-                            sent = sent.wrapping_add(1);
+                            last_send = Some(count);
                         }
                         pending = false;
                     }
@@ -156,30 +238,69 @@ pub extern "C" fn main() -> i32 {
                     pending = usbCommsWriteAsync(ptr, report.len(), &mut urb, 0) == 0;
                 }
             }
-            if count.is_multiple_of(10) {
-                puts(c"\x1b[2J\x1b[2;3HOrbit Link 0.2.1  /  Joy-Con colors\n".as_ptr());
-                puts(
-                    c"  Attach both controllers and connect a USB data cable to your computer."
-                        .as_ptr(),
-                );
-                puts(c"  Open Orbit on your computer. Press + to exit.\n".as_ptr());
-                if valid {
-                    printf(c"  Left  %08X    Right  %08X\n".as_ptr(), l.body, r.body);
+            let pressed = pad.current & !prev;
+            prev = pad.current;
+            let save = pressed & Y != 0;
+            if age == 0 {
+                notice = None;
+            } else {
+                age -= 1;
+            }
+            let state = State {
+                usb: if result != 0 {
+                    Connection::Unavailable
+                } else if last_send.is_some_and(|t| count.wrapping_sub(t) < 45) {
+                    Connection::Streaming
                 } else {
-                    puts(c"  Waiting for a handheld pair with color data.".as_ptr());
+                    Connection::Waiting
+                },
+                battery: report[6].checked_sub(1),
+                colors: valid.then_some([l.body, l.buttons, r.body, r.buttons]),
+                footer: if save { None } else { notice },
+                banner: None,
+                #[cfg(feature = "online")]
+                offered: None,
+            };
+            #[cfg(feature = "online")]
+            let state = {
+                use crate::{install, update::Prompt};
+                let mut state = state;
+                if pressed & 3 == 1 && matches!(prompt, Prompt::Consent | Prompt::Offer(_)) {
+                    let mut busy = state;
+                    busy.banner = Some(if prompt == Prompt::Consent {
+                        (
+                            "Checking for updates",
+                            "Contacting GitHub and verifying the signed release.",
+                        )
+                    } else {
+                        (
+                            "Installing update",
+                            "Keep the console powered on and the microSD inserted.",
+                        )
+                    });
+                    busy.footer = Some("Please wait");
+                    draw(&mut fb, busy, false);
+                    last = None;
                 }
-                printf(
-                    c"  Handheld  %08X    HID  %08X    Status  %08X\n".as_ptr(),
-                    style,
-                    kind,
-                    status,
-                );
-                if result == 0 {
-                    printf(c"  USB reports sent  %u\n".as_ptr(), sent);
-                } else {
-                    printf(c"  USB unavailable  %08X\n".as_ptr(), result);
+                prompt.press(pressed, install::check, |r| {
+                    install::install(r, correct_path)
+                });
+                prompt.describe(&mut state);
+                state
+            };
+            if last != Some(state) || save || count.is_multiple_of(40) {
+                let ok = draw(&mut fb, state, save);
+                if ok {
+                    last = Some(state);
                 }
-                consoleUpdate(console);
+                if save {
+                    notice = Some(if ok {
+                        "Screen saved to microSD"
+                    } else {
+                        "Could not save. Check the microSD."
+                    });
+                    age = 55;
+                }
             }
             count = count.wrapping_add(1);
             svcSleepThread(50_000_000);
@@ -190,7 +311,7 @@ pub extern "C" fn main() -> i32 {
         if battery {
             psmExit();
         }
-        consoleExit(console);
+        framebufferClose(&mut fb);
         0
     }
 }

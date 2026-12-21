@@ -21,15 +21,29 @@ I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
 
 | Platform | Download | How to run |
 | --- | --- | --- |
-| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.2.0 is Developer ID signed, notarized by Apple and stapled. |
+| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.2.1 is Developer ID signed, notarized by Apple and stapled. |
 | Ubuntu 24.04 on x86-64 | amd64 DEB | Install the local package with your software center. Open Orbit from the app launcher. |
 | Linux x86-64 with glibc 2.39 or later | Linux tar.gz | Extract the folder and run `./orbit-switch` from inside it. Install a Vulkan driver, libxkbcommon and libxkbcommon-x11. |
 
-I publish SHA-256 checksums alongside the downloads. Orbit Link is optional. The macOS app includes both companions under **Connection & Orbit Link**. On Linux download the companion for your console separately.
+I publish SHA-256 checksums alongside the downloads. **Orbit Link is optional.** The Mac app includes offline NROs for both models. Linux users can download [Orbit Link separately](companion/README.md).
+
+## Getting started
+
+On first launch, choose **Don’t Share** or **Share** for optional usage counts. Both choices open the same guide. Reopen it at any time from **Help & feedback → Getting started**.
+
+| What you want to do | What to open on the console |
+| --- | --- |
+| Explore the 3D gallery | Nothing. You can start with just the desktop app. |
+| Browse microSD files, transfer captures or add homebrew | Start USB file access (MTP) in your homebrew menu, or use a card reader. Keep Orbit Link closed. |
+| View the battery and attached Joy-Con colors | Launch the matching Orbit Link NRO in handheld mode with the controllers attached. |
+
+[![Getting started in Orbit](docs/screenshots/welcome.jpg)](docs/screenshots/welcome.jpg)
+
+[See the privacy choices](docs/screenshots/privacy.jpg) · [Install Orbit Link](companion/README.md)
 
 ## Updates
 
-**Coming from 0.1.0 on Mac?** Download the 0.2.0 ZIP once, quit Orbit and replace the app. From 0.2.0 onward, Sparkle checks for signed releases and asks before installation. Use **Orbit → Check for Updates…** or **Help & feedback → About & updates**. You can turn automatic checks off there. Linux users can download a new DEB or tarball from [Releases](https://github.com/appleforever11/orbit-switch/releases).
+**Coming from 0.1.0 on Mac?** Download the latest Mac ZIP once, quit Orbit and replace the app. From 0.2.0 onward, Sparkle checks for signed releases and asks before installation. Use **Orbit → Check for Updates…** or **Help & feedback → About & updates**. You can turn automatic checks off there. Linux users can download a new DEB or tarball from [Releases](https://github.com/appleforever11/orbit-switch/releases).
 
 ## Help, reports and privacy
 
@@ -83,7 +97,11 @@ The volume uses a temporary WebDAV service bound to this computer’s loopback a
 
 ## Read an attached pair
 
-On a compatible homebrew setup, choose the matching Orbit Link NRO and put it in `/switch/OrbitLink/OrbitLink.nro`. Open Orbit on the computer, attach the controllers and start Orbit Link. Press **+** to leave the companion before returning to file transfers.
+Open **Homebrew → Add Orbit Link** on Mac or follow the [installation and update guide](companion/README.md). Exit file transfer mode, attach the controllers and open Orbit Link. Press **Y** to save an image of the companion screen, then **+** to return to the homebrew menu. The standard edition works entirely offline. The separate online edition offers experimental, user-initiated signed updates.
+
+![Live Switch 2 screen captured from the Orbit Link offline preview](docs/screenshots/orbit-link-switch2.png)
+
+*Saved on the Switch 2 with Y during a USB session with the Mac app.*
 
 Orbit Link reports battery level and the system’s controller color fields. I tested it on Switch 2 with a charcoal pair. The console reported two identical gray shell colors and two identical button colors. It did not identify the cyan and orange ring accents. Use **Colors** to preview those separately or sample a front-facing photo locally. Shell swaps, lighting and reflections can affect the match.
 
