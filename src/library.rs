@@ -94,6 +94,35 @@ pub struct Drive {
     pub free: u64,
     pub writable: bool,
 }
+impl Drive {
+    pub fn is_sd(&self) -> bool {
+        let label: String = self
+            .title
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        matches!(
+            label.as_str(),
+            "sd" | "sdcard"
+                | "microsd"
+                | "microsdcard"
+                | "sdmc"
+                | "sdcard1"
+                | "1sdcard"
+                | "1sdmc"
+                | "microsdexpress"
+                | "sdcardexpress"
+        )
+    }
+    pub fn name(&self) -> &str {
+        if self.is_sd() {
+            "microSD card"
+        } else {
+            &self.title
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
@@ -125,6 +154,7 @@ pub enum Task {
     Export(Vec<String>, Entry, PathBuf),
     Install(PathBuf),
     Upload(Vec<String>, PathBuf),
+    CreateDir(Vec<String>, String),
 }
 #[derive(Debug)]
 pub enum Output {
@@ -168,7 +198,7 @@ fn local_folder(root: &Path, path: &[String]) -> Result<PathBuf> {
     }
     Ok(out)
 }
-fn allowed_name(name: &str) -> bool {
+pub(crate) fn allowed_name(name: &str) -> bool {
     valid_name(name) && !name.starts_with('.') && !name.to_lowercase().ends_with(".keys")
 }
 async fn list(fs: &Fs<'_>, at: &Folder) -> Result<Vec<Entry>> {
@@ -398,6 +428,27 @@ async fn operation(
             }
             Ok(Output::Saved(format!("Verified /switch/{app}/{app}.nro")))
         }
+        Task::CreateDir(path, name) => {
+            ensure!(
+                drive.writable && allowed_name(&name),
+                "Folder creation is unavailable"
+            );
+            let folder = resolve(&fs, &path).await?;
+            ensure!(
+                !list(&fs, &folder)
+                    .await?
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&name)),
+                "Folder already exists"
+            );
+            match fs {
+                Fs::Remote(s) => {
+                    s.create_folder(folder.parent, &name).await?;
+                }
+                Fs::Local(_) => fs::create_dir(folder.local.join(&name))?,
+            }
+            Ok(Output::Saved("Folder created".into()))
+        }
         Task::Upload(path, file) => {
             ensure!(drive.writable, "This storage is read-only");
             let name = file
@@ -429,6 +480,12 @@ pub fn perform(
     task: Task,
     progress: &Progress<'_>,
 ) -> Result<Output> {
+    // Most MTP responders allow one session at a time. Share that session
+    // boundary between Orbit's browser and all file-manager requests.
+    static USB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _usb =
+        matches!(source, Source::Usb { .. }).then(|| USB.lock().unwrap_or_else(|e| e.into_inner()));
+    progress.check()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -474,7 +531,10 @@ pub fn perform(
                                 },
                                 capacity: i.total_capacity,
                                 free: i.free_space,
-                                writable: i.is_writable,
+                                writable: i.is_writable
+                                    && !["user", "internal", "nand", "system", "bis"].iter().any(
+                                        |part| i.description.to_ascii_lowercase().contains(part),
+                                    ),
                             }
                         })
                         .collect();
@@ -485,6 +545,7 @@ pub fn perform(
                     let Some((storage, now)) = stores.iter().zip(drives).find(|(s, d)| {
                         s.id() == StorageId(old.id)
                             && d.source == old.source
+                            && d.title == old.title
                             && old.capacity == d.capacity
                     }) else {
                         bail!("Storage changed. Reconnect and refresh.")

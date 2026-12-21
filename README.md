@@ -43,6 +43,10 @@ Use the **arrow keys** for small adjustments or **Turn 90°** for a single quart
 
 ## Connect over USB
 
+Orbit automatically mounts a recognized microSD storage from a single Nintendo USB file service. Look for **Orbit microSD** in Finder or use **Open in Files** on a Linux desktop with GIO and GVfs. The Ubuntu packages are `libglib2.0-bin`, `gvfs-backends` and `gvfs-fuse`. Use **Eject** before disconnecting. The in-app browser works independently of a desktop mount.
+
+The volume uses a temporary WebDAV service bound to this computer’s loopback address. Keep Orbit open while copying. Opening a file can stage a temporary copy on your computer. Copy new, non-empty files up to 128 MiB to the card. Existing files cannot be replaced, renamed or deleted through the mount. Hidden files and key files are excluded. Other storages appear in Orbit only when the console exposes them. My Switch 2 homebrew menu exported the SD card alone.
+
 1. Connect a data cable directly to the computer. Open an MTP service on a homebrew-enabled console for SD access. Some homebrew menus start this service automatically. For the stock capture album, use the console’s **Copy to a Computer via USB** option in Data Management.
 2. Open **File Transfer** and select the available storage. You can also insert a card or open a folder on your computer. If the device is busy, close other USB file-transfer apps and select it again.
 3. Use the download arrow to copy a file or folder. On writable storage, **Send file** accepts individual files up to 128 MB. Orbit checks the new copy by reading it back and refuses to replace existing files. A disconnected device can leave an incomplete upload. Inspect it before retrying.

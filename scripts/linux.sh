@@ -30,7 +30,7 @@ Maintainer: appleforever11 <125943047+appleforever11@users.noreply.github.com>
 Section: utils
 Priority: optional
 Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0 | libx11-6
-Recommends: xdg-desktop-portal, xdg-utils, mesa-vulkan-drivers
+Recommends: xdg-desktop-portal, xdg-utils, mesa-vulkan-drivers, gvfs-backends, gvfs-fuse, libglib2.0-bin
 Description: Interactive gallery and USB homebrew companion for Switch and Switch 2
 CONTROL
 chmod 755 "$deb" "$deb/DEBIAN"

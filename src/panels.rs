@@ -390,6 +390,53 @@ impl App {
             "The console stays where you leave it. Use the arrow keys for small adjustments or Turn 90° for a quarter turn. F expands the gallery. R resets the view.",
         );
     }
+    fn volume_controls(&mut self, ui: &mut Ui) {
+        if self.browser.mounting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                note(ui, format!("Mounting microSD in {}…", mount::MANAGER));
+            });
+            return;
+        }
+        if let Some(mount) = self.browser.mount.as_mut() {
+            let mut eject = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(OK, "microSD mounted");
+                if ui.button(format!("Open in {}", mount::MANAGER)).clicked() {
+                    self.browser.mount_error = mount
+                        .show()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default();
+                }
+                if ui.button("Eject").clicked() {
+                    match mount.unmount() {
+                        Ok(()) => eject = true,
+                        Err(e) => self.browser.mount_error = e.to_string(),
+                    }
+                }
+            });
+            if eject {
+                self.browser.ejected = true;
+                self.browser.mount = None;
+                self.browser.mount_error.clear();
+            }
+        } else if let Some(sd) = self
+            .browser
+            .drives
+            .iter()
+            .find(|d| d.is_sd() && matches!(d.source, Source::Usb { .. }))
+            .cloned()
+            && ui
+                .button(format!("Mount microSD in {}", mount::MANAGER))
+                .clicked()
+        {
+            self.mount_card(sd);
+        }
+        if !self.browser.mount_error.is_empty() {
+            note(ui, self.browser.mount_error.clone());
+        }
+    }
     fn connect_help(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("USB file transfer").font(bold(16.)));
         note(
@@ -406,6 +453,7 @@ impl App {
                 ui.colored_label(OK, source.label());
             }
         }
+        self.volume_controls(ui);
         if ui.button("Open File Transfer").clicked() {
             self.open(Panel::Transfer);
         }
@@ -546,6 +594,7 @@ impl App {
                 if ui.button("Open folder…").clicked()&&let Some(p)=FileDialog::new().pick_folder(){self.connect(Source::Local(p));}
                 if image_button(ui,"cable","Connection help"){self.open(Panel::Link);}
             });
+            self.volume_controls(ui);
             if self.browser.drives.is_empty(){
                 if !self.browser.busy{
                     ui.add_space(11.);
@@ -558,14 +607,14 @@ impl App {
             if self.browser.drives.len()>1{
                 ui.horizontal_wrapped(|ui|{
                     let old=self.browser.active;
-                    for (i,d) in self.browser.drives.iter().enumerate(){ui.selectable_value(&mut self.browser.active,i,&d.title);}
+                    for (i,d) in self.browser.drives.iter().enumerate(){ui.selectable_value(&mut self.browser.active,i,d.name());}
                     if old!=self.browser.active{self.load_panel();}
                 });
             }
             let d=self.browser.drives[self.browser.active].clone();
             ui.horizontal(|ui|{
                 let space=if d.capacity>0{format!("{} free of {}",units(d.free),units(d.capacity))}else{"Capacity unavailable".into()};
-                note(ui,format!("{}    ·    {space}    ·    {}",brief(&d.title,24),if d.writable{"Read & write"}else{"Read only"}));
+                note(ui,format!("{}    ·    {space}    ·    {}",brief(d.name(),24),if d.writable{"Read & write"}else{"Read only"}));
             });
             if d.capacity>0{ui.add(ProgressBar::new(1.-(d.free as f32/d.capacity as f32).clamp(0.,1.)).fill(SKY).desired_height(4.));}
             if panel==Panel::Backups{note(ui,"Copy previously exported saves to this computer. Use JKSV or Checkpoint on the console to export them first.");}

@@ -4,6 +4,7 @@ mod icons;
 mod library;
 mod link;
 mod model;
+mod mount;
 mod panels;
 mod render;
 mod transfer;
@@ -117,6 +118,7 @@ impl Settings {
 
 enum Message {
     Devices(Result<Vec<Source>, String>),
+    Mounted(Result<mount::Mount, String>),
     Done(Result<Output, String>),
     Progress(String),
     Wallpaper(Result<image::RgbaImage, String>),
@@ -125,6 +127,10 @@ enum Message {
 }
 #[derive(Default)]
 struct Browser {
+    mount: Option<mount::Mount>,
+    mounting: bool,
+    mount_error: String,
+    ejected: bool,
     sources: Vec<Source>,
     drives: Vec<Drive>,
     active: usize,
@@ -319,6 +325,17 @@ impl App {
         self.browser.active = 0;
         self.start(source, None, Task::Probe);
     }
+    fn mount_card(&mut self, drive: Drive) {
+        if self.browser.mounting || self.browser.mount.is_some() || self.shot.is_some() {
+            return;
+        }
+        self.browser.ejected = false;
+        self.browser.mount_error.clear();
+        self.browser.mounting = true;
+        self.background(move || {
+            Message::Mounted(mount::Mount::new(drive).map_err(|e| format!("{e:#}")))
+        });
+    }
     fn load_panel(&mut self) {
         self.browser.listing = None;
         let path = match self.panel {
@@ -357,6 +374,24 @@ impl App {
             match msg {
                 Message::Devices(Ok(list)) => {
                     let old = std::mem::replace(&mut self.browser.sources, list);
+                    if self
+                        .browser
+                        .mount
+                        .as_ref()
+                        .is_some_and(|m| !self.browser.sources.contains(&m.drive.source))
+                    {
+                        let previous = self.browser.mount.take();
+                        thread::spawn(move || drop(previous));
+                    }
+                    if !self
+                        .browser
+                        .sources
+                        .iter()
+                        .any(|s| matches!(s, Source::Usb { .. }))
+                    {
+                        self.browser.ejected = false;
+                        self.browser.mount_error.clear();
+                    }
                     if let Some(d) = self.browser.drives.first()
                         && old.contains(&d.source)
                         && !self.browser.sources.contains(&d.source)
@@ -376,7 +411,21 @@ impl App {
                             self.prefs.model = Generation::Switch;
                         }
                     }
-                    if self.panel.is_some_and(Panel::uses_files)
+                    // Auto-mount only an unambiguous Nintendo USB device, never
+                    // a local directory or a volume inferred from its size.
+                    let mut devices = self
+                        .browser
+                        .sources
+                        .iter()
+                        .filter(|s| matches!(s, Source::Usb { .. }));
+                    if let Some(source) = devices.next().cloned()
+                        && devices.next().is_none()
+                        && self.shot.is_none()
+                        && !self.browser.busy
+                        && self.browser.drives.is_empty()
+                    {
+                        self.connect(source);
+                    } else if self.panel.is_some_and(Panel::uses_files)
                         && self.browser.drives.is_empty()
                         && self.browser.sources.len() == 1
                     {
@@ -384,13 +433,35 @@ impl App {
                     }
                 }
                 Message::Devices(Err(e)) => self.browser.status = e,
+                Message::Mounted(result) => {
+                    self.browser.mounting = false;
+                    match result {
+                        Ok(volume) if self.browser.sources.contains(&volume.drive.source) => {
+                            self.browser.mount = Some(volume);
+                        }
+                        Ok(volume) => {
+                            thread::spawn(move || drop(volume));
+                        }
+                        Err(e) => self.browser.mount_error = e,
+                    }
+                }
                 Message::Progress(s) => self.browser.status = s,
                 Message::Done(result) => {
                     self.browser.busy = false;
                     self.browser.status.clear();
                     let reload = std::mem::take(&mut self.browser.dirty);
                     match result {
-                        Ok(Output::Drives(v)) => {
+                        Ok(Output::Drives(mut v)) => {
+                            v.sort_by_key(|drive| !drive.is_sd());
+                            self.browser.active = 0;
+                            if let Some(sd) = v.first()
+                                && sd.is_sd()
+                                && matches!(sd.source, Source::Usb { .. })
+                                && self.browser.sources.contains(&sd.source)
+                                && !self.browser.ejected
+                            {
+                                self.mount_card(sd.clone());
+                            }
                             self.browser.drives = v;
                             if self.browser.drives.is_empty() {
                                 self.browser.status =
@@ -565,6 +636,8 @@ impl App {
                 },
                 OK,
             )
+        } else if self.browser.mount.is_some() {
+            (format!("microSD in {}", mount::MANAGER), OK)
         } else if online {
             ("USB storage connected".into(), OK)
         } else if !self.browser.sources.is_empty() {
@@ -1029,6 +1102,7 @@ impl eframe::App for App {
         }
     }
     fn on_exit(&mut self) {
+        drop(self.browser.mount.take());
         if self.shot.is_none()
             && let Err(e) = self.prefs.save()
         {
