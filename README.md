@@ -24,9 +24,9 @@ I publish SHA-256 checksums alongside the downloads. Orbit Link is optional. The
 
 ## Explore the gallery
 
-Choose a console from the menu at the top left. Drag to turn or tilt it, scroll to zoom, and double-click to return to the front. Use **Detach** to separate the Joy-Con, **Change view** to see the back and **Studio controls** to change the lighting, speed and screen artwork. You can explore either model without plugging in a console.
+Choose a console from the menu at the top left. The gallery opens still. Drag to turn or tilt the model and release to hold that exact angle. Scroll to zoom or double-click to return to the front. Use **Detach** to separate the Joy-Con, **Change view** to see the back and **Studio controls** to change the lighting and screen artwork. You can explore either model without plugging in a console.
 
-Press **Space** to pause, **R** to reset or **F** for a larger view. The power icon toggles the artwork on the virtual display. It never sends a power command to your console.
+Use the **arrow keys** for small adjustments or **Turn 90°** for a single quarter turn. Press **R** to reset or **F** for a larger view. The power icon toggles the artwork on the virtual display. It never sends a power command to your console.
 
 | Original Switch in the compact layout | Switch 2 with detached Joy-Con |
 | --- | --- |

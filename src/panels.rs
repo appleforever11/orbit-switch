@@ -365,13 +365,6 @@ impl App {
             }
         });
         ui.separator();
-        ui.checkbox(&mut self.prefs.auto, "Rotate when Orbit opens");
-        ui.add(
-            Slider::new(&mut self.prefs.speed, 0.35..=2.5)
-                .text("Rotation speed")
-                .suffix("×")
-                .fixed_decimals(2),
-        );
         ui.checkbox(&mut self.prefs.display, "Show screen artwork");
         if self.prefs.model == Generation::Two {
             ui.checkbox(&mut self.prefs.lid, "Show raised game-card cover");
@@ -394,7 +387,7 @@ impl App {
         );
         note(
             ui,
-            "Space pauses rotation. Arrow keys turn the console. F expands the gallery. R resets the view.",
+            "The console stays where you leave it. Use the arrow keys for small adjustments or Turn 90° for a quarter turn. F expands the gallery. R resets the view.",
         );
     }
     fn connect_help(&mut self, ui: &mut Ui) {

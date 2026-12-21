@@ -96,6 +96,10 @@ pub fn hit(ui: &Ui, rect: Rect, name: &str) -> Response {
         .interact(rect, ui.make_persistent_id(name), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+    if r.clicked() {
+        // The scene is drawn before its controls and otherwise sleeps at rest.
+        ui.ctx().request_repaint();
+    }
     if r.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(2.),

@@ -31,6 +31,8 @@ jobs:
           mkdir -p -m 700 "$XDG_RUNTIME_DIR"
           timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' ./dist/Orbit-linux-x86_64/orbit-switch
           test -s "$ORBIT_CAPTURE"
+          ORBIT_CAPTURE="$RUNNER_TEMP/later.png" ORBIT_CAPTURE_FRAME=89 timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' ./dist/Orbit-linux-x86_64/orbit-switch
+          cmp "$ORBIT_CAPTURE" "$RUNNER_TEMP/later.png"
           dpkg-deb -x dist/*.deb "$RUNNER_TEMP/installed"
           cmp "$RUNNER_TEMP/installed/usr/bin/orbit-switch" dist/Orbit-linux-x86_64/orbit-switch
           cp "$ORBIT_CAPTURE" dist/linux-preview.png

@@ -69,8 +69,6 @@ struct Settings {
     colors: [[Rgb; 2]; 2],
     lighting: u8,
     display: bool,
-    auto: bool,
-    speed: f32,
     lid: bool,
     #[serde(default)]
     names: [String; 2],
@@ -82,8 +80,6 @@ impl Default for Settings {
             colors: DEFAULT_COLORS,
             lighting: 3,
             display: true,
-            auto: true,
-            speed: 1.,
             lid: false,
             names: Default::default(),
         }
@@ -158,8 +154,6 @@ struct App {
     angle: f32,
     tilt: f32,
     zoom: f32,
-    spin: bool,
-    velocity: f32,
     apart: bool,
     gap: f32,
     full: bool,
@@ -167,6 +161,7 @@ struct App {
     notice: String,
     releases: Vec<String>,
     shot: Option<PathBuf>,
+    capture_frame: u32,
     frames: u32,
 }
 impl App {
@@ -218,7 +213,6 @@ impl App {
             prefs.display = false;
             prefs.lid = true;
         }
-        let spin = prefs.auto;
         let mut app = Self {
             logo,
             studio: Studio::new(cc.wgpu_render_state.clone().expect("GPU render state")),
@@ -245,8 +239,6 @@ impl App {
             },
             tilt: if view == "reference" { 0.145 } else { -0.045 },
             zoom: 1.,
-            spin,
-            velocity: 0.,
             apart: false,
             gap: 0.,
             full: false,
@@ -254,6 +246,11 @@ impl App {
             notice: String::new(),
             releases: vec![String::new(); panels::PROJECTS.len()],
             shot,
+            capture_frame: std::env::var("ORBIT_CAPTURE_FRAME")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(38_u32)
+                .clamp(5, 600),
             frames: 0,
         };
         match view.as_str() {
@@ -470,8 +467,6 @@ impl App {
         }
     }
     fn reset(&mut self) {
-        self.spin = false;
-        self.velocity = 0.;
         self.angle = 0.;
         self.tilt = 0.145;
         self.zoom = 1.;
@@ -709,21 +704,15 @@ impl App {
             )
         });
         let interactive = self.panel.is_none();
+        // Only direct input changes the camera. Releasing a drag holds the
+        // exact last orientation, even if a previous build saved auto=true.
         if interactive && gesture.dragged() {
-            self.spin = false;
             let delta = gesture.drag_delta();
             self.angle += delta.x * 0.009;
             self.tilt = (self.tilt + delta.y * 0.008).clamp(-1.33, 1.33);
-            self.velocity = (delta.x * 0.009 / dt.max(0.008)).clamp(-4., 4.);
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        } else if self.spin && interactive {
-            let speed = 0.092 + 0.54 * self.angle.sin().powi(2) + 0.13 * (1. - self.angle.cos());
-            self.angle += speed * dt * self.prefs.speed;
-        } else if interactive && self.velocity.abs() > 0.005 {
-            self.angle += self.velocity * dt;
-            self.velocity *= (-5. * dt).exp();
         }
-        if gesture.double_clicked() {
+        if interactive && gesture.double_clicked() {
             self.reset();
         }
         if gesture.hovered() && interactive {
@@ -782,11 +771,10 @@ impl App {
             if plain(
                 ui,
                 pos2(center.x, area.bottom() - 49.),
-                if self.spin { "Pause" } else { "Rotate" },
-                if self.spin { "pause" } else { "play" },
+                "Turn 90°",
+                "rotate-cw",
             ) {
-                self.spin = !self.spin;
-                self.velocity = 0.;
+                self.turn_quarter();
             }
         } else {
             let top = area.top() + (area.height() * 0.143).clamp(79., 125.);
@@ -888,11 +876,7 @@ impl App {
             let spacing = (width * 0.172).clamp(98., 163.);
             let y = area.bottom() - (area.height() * 0.172).clamp(96., 144.);
             for (i, (name, sym)) in [
-                if self.spin {
-                    ("Pause", "pause")
-                } else {
-                    ("Rotate", "play")
-                },
+                ("Turn 90°", "rotate-cw"),
                 if self.apart {
                     ("Attach", "chevrons-right-left")
                 } else {
@@ -911,10 +895,7 @@ impl App {
                     sym,
                 ) {
                     match i {
-                        0 => {
-                            self.spin = !self.spin;
-                            self.velocity = 0.;
-                        }
+                        0 => self.turn_quarter(),
                         1 => self.apart = !self.apart,
                         2 => pick = Some(Panel::Colors),
                         _ => self.reset(),
@@ -936,8 +917,6 @@ impl App {
                 "Change view",
                 "flip-horizontal-2",
             ) {
-                self.spin = false;
-                self.velocity = 0.;
                 self.tilt = 0.04;
                 self.angle = if self.angle.cos() > 0. {
                     std::f32::consts::PI
@@ -949,9 +928,12 @@ impl App {
                 self.open(tab);
             }
         }
-        if interactive && (self.spin || self.velocity.abs() > 0.005 || self.gap != target) {
+        if interactive && self.gap != target {
             ui.ctx().request_repaint_after(Duration::from_millis(14));
         }
+    }
+    fn turn_quarter(&mut self) {
+        self.angle = (self.angle + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
     }
     fn shortcuts(&mut self, ctx: &Context) {
         if self.panel.is_some() {
@@ -961,10 +943,6 @@ impl App {
         if key(Key::Escape) {
             self.full = false;
         }
-        if key(Key::Space) && ctx.memory(|m| m.focused().is_none()) {
-            self.spin = !self.spin;
-            self.velocity = 0.;
-        }
         for (k, x, y) in [
             (Key::ArrowLeft, -0.14, 0.),
             (Key::ArrowRight, 0.14, 0.),
@@ -972,8 +950,6 @@ impl App {
             (Key::ArrowUp, 0., -0.12),
         ] {
             if key(k) {
-                self.spin = false;
-                self.velocity = 0.;
                 self.angle += x;
                 self.tilt = (self.tilt + y).clamp(-1.33, 1.33);
             }
@@ -1007,7 +983,7 @@ impl eframe::App for App {
                 self.studio_ui(
                     ui,
                     Rect::from_min_max(rect.min + vec2(left, 0.), rect.max),
-                    if self.shot.is_some() { 0. } else { dt },
+                    dt,
                 );
                 if !full {
                     self.sidebar(
@@ -1028,7 +1004,7 @@ impl eframe::App for App {
             self.overlay(ctx, panel);
         }
         if let Some(shot) = &self.shot {
-            if self.frames == 38 {
+            if self.frames == self.capture_frame {
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
             if let Some(pic) = ctx.input(|i| {
@@ -1077,4 +1053,17 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Orbit", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[test]
+fn earlier_rotation_settings_are_retired_without_resetting_the_gallery() {
+    let settings: Settings = serde_json::from_str(
+        r#"{"model":"Switch","lighting":1,"display":false,"auto":true,"speed":2.5}"#,
+    )
+    .unwrap();
+    assert_eq!(settings.model, Generation::Switch);
+    assert_eq!(settings.lighting, 1);
+    assert!(!settings.display);
+    let saved = serde_json::to_value(settings).unwrap();
+    assert!(saved.get("auto").is_none() && saved.get("speed").is_none());
 }
