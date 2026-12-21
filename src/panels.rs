@@ -732,7 +732,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spinner();
                 note(ui, brief(&self.browser.status, 49));
-                if self.browser.status.starts_with("Copying") && ui.button("Stop copy").clicked() {
+                if self.browser.can_stop && ui.button("Stop copy").clicked() {
                     self.browser.stop.store(true, Ordering::Relaxed);
                 }
             });
@@ -818,10 +818,15 @@ impl App {
                         if let Some(p)=companion(self.prefs.model)&&ui.button("Add Orbit Link…").clicked(){
                             ask=Some((Task::Install(p),format!("Add Orbit Link for {} to /switch/OrbitLink on {}?",self.prefs.model.title(),d.title)));
                         }
-                    }else if primary(ui,"Send file…")&&let Some(p)=FileDialog::new().pick_file(){
-                        ask=Some((Task::Upload(path.clone(),p.clone()),format!("Send {} to /{} on {}?",p.file_name().unwrap_or_default().to_string_lossy(),path.join("/"),d.title)));
+                    }else if primary(ui,"Send files…") && let Some(files)=FileDialog::new().pick_files() && !files.is_empty() {
+                        let label=if files.len()==1 {
+                            files[0].file_name().unwrap_or_default().to_string_lossy().into_owned()
+                        } else {
+                            format!("{} files",files.len())
+                        };
+                        ask=Some((Task::Upload(path.clone(),files),format!("Send {label} to /{} on {}?",path.join("/"),d.title)));
                     }
-                    note(ui,"Up to 128 MB per file");
+                    note(ui,"Verified after copying");
                 });
             }
             let query=self.browser.query.to_lowercase();

@@ -26,7 +26,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 pub const MANAGER: &str = "Finder";
 #[cfg(target_os = "linux")]
 pub const MANAGER: &str = "Files";
-const LIMIT: u64 = 128 * 1024 * 1024;
 type Path = Vec<String>;
 
 fn components(path: &DavPath) -> FsResult<Path> {
@@ -218,8 +217,10 @@ impl DavFileSystem for Card {
                 if !self.drive.writable || options.append || entry.is_some() {
                     return Err(FsError::Forbidden);
                 }
-                if options.size.is_some_and(|n| n > LIMIT) {
-                    return Err(FsError::TooLarge);
+                if let Some(size) = options.size
+                    && fs2::available_space(tmp.path())? < size
+                {
+                    return Err(FsError::InsufficientStorage);
                 }
                 if !options.create && !self.pending(&names) {
                     return Err(FsError::NotFound);
@@ -228,7 +229,7 @@ impl DavFileSystem for Card {
             } else {
                 let entry = entry.filter(|e| !e.folder).ok_or(FsError::NotFound)?;
                 let size = entry.size;
-                if fs2::available_space(tmp.path())? < size.saturating_add(32 * 1024 * 1024) {
+                if fs2::available_space(tmp.path())? < size {
                     return Err(FsError::InsufficientStorage);
                 }
                 self.run(Task::Export(
@@ -267,7 +268,7 @@ impl DavFile for Transfer {
     }
     fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
         Box::pin(async move {
-            let mut data = vec![0; count.min(1024 * 1024)];
+            let mut data = vec![0; count.min(crate::transfer::CHUNK)];
             let n = self.file.read(&mut data).await?;
             data.truncate(n);
             Ok(data.into())
@@ -282,21 +283,29 @@ impl DavFile for Transfer {
         })
     }
     fn write_buf(&mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
-        if buf.remaining() as u64 > LIMIT {
-            return Box::pin(async { Err(FsError::TooLarge) });
-        }
-        self.write_bytes(buf.copy_to_bytes(buf.remaining()))
+        Box::pin(async move {
+            while buf.has_remaining() {
+                let count = buf.remaining().min(crate::transfer::CHUNK);
+                self.write_bytes(buf.copy_to_bytes(count)).await?;
+            }
+            Ok(())
+        })
     }
     fn write_bytes(&mut self, data: Bytes) -> FsFuture<'_, ()> {
         Box::pin(async move {
             if !self.writing {
                 return Err(FsError::Forbidden);
             }
-            if self.node.size + data.len() as u64 > LIMIT {
-                return Err(FsError::TooLarge);
+            let size = self
+                .node
+                .size
+                .checked_add(data.len() as u64)
+                .ok_or(FsError::TooLarge)?;
+            if self.expected.is_some_and(|n| size > n) {
+                return Err(FsError::GeneralFailure);
             }
             self.file.write_all(&data).await?;
-            self.node.size += data.len() as u64;
+            self.node.size = size;
             Ok(())
         })
     }
@@ -319,7 +328,7 @@ impl DavFile for Transfer {
             } else {
                 let parent = self.path[..self.path.len() - 1].to_owned();
                 let disk = self.dir.path().join(&self.node.name);
-                self.card.run(Task::Upload(parent, disk)).await?;
+                self.card.run(Task::Upload(parent, vec![disk])).await?;
                 let mut state = self.card.index.lock().unwrap();
                 state.last = None;
                 state.reserved.remove(&self.path);
@@ -550,6 +559,57 @@ mod tests {
             free: fs2::available_space(root).unwrap(),
         }
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Uses the Finder mount service with a temporary large file"]
+    fn mounted_large_file() -> Result<()> {
+        mounted_copy(128 * 1024 * 1024 + 12345)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Uses the Finder mount service and multiple GiB of temporary disk space"]
+    fn mounted_past_four_gib() -> Result<()> {
+        mounted_copy((1u64 << 32) + 12345)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mounted_copy(size: u64) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mac = tempfile::tempdir()?;
+        ensure!(
+            fs2::available_space(tmp.path())? > 4 * size,
+            "Need space for the mount cache and copies"
+        );
+
+        let input = mac.path().join("input.bin");
+        crate::transfer::fixture(&input, size)?;
+        let mut mount = Mount::new(local_card(tmp.path()))?;
+        let name = "Orbit large copy.bin";
+        let mut source = std::fs::File::open(&input)?;
+        {
+            let mut dest = std::fs::File::create_new(mount.path.join(name))
+                .context("opening a new file through the Finder mount")?;
+            ensure!(
+                std::io::copy(&mut source, &mut dest).context("writing to the Finder mount")?
+                    == size
+            );
+            // WebDAV commits on close. macOS F_FULLFSYNC is for local disks.
+            std::io::Write::flush(&mut dest)?;
+        }
+        mount.unmount()?;
+        let output = tmp.path().join(name);
+        crate::transfer::check_fixture(&output, size)?;
+        ensure!(
+            Command::new("/usr/bin/cmp")
+                .arg(&input)
+                .arg(&output)
+                .status()?
+                .success()
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Uses the logged-in desktop’s WebDAV mount service and a temporary fixture"]
     fn mounted_fixture() -> Result<()> {

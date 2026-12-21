@@ -21,7 +21,7 @@ I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
 
 | Platform | Download | How to run |
 | --- | --- | --- |
-| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.2.1 is Developer ID signed, notarized by Apple and stapled. |
+| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.2.2 is Developer ID signed, notarized by Apple and stapled. |
 | Ubuntu 24.04 on x86-64 | amd64 DEB | Install the local package with your software center. Open Orbit from the app launcher. |
 | Linux x86-64 with glibc 2.39 or later | Linux tar.gz | Extract the folder and run `./orbit-switch` from inside it. Install a Vulkan driver, libxkbcommon and libxkbcommon-x11. |
 
@@ -88,11 +88,13 @@ To get this look, open **Studio controls**, select **Twilight** and turn on **Sh
 
 Orbit automatically mounts a recognized microSD storage from a single Nintendo USB file service. Look for **Orbit microSD** in Finder or use **Open in Files** on a Linux desktop with GIO and GVfs. The Ubuntu packages are `libglib2.0-bin`, `gvfs-backends` and `gvfs-fuse`. Use **Eject** before disconnecting. The in-app browser works independently of a desktop mount.
 
-The volume uses a temporary WebDAV service bound to this computer’s loopback address. Keep Orbit open while copying. Opening a file can stage a temporary copy on your computer. Copy new, non-empty files up to 128 MiB to the card. Existing files cannot be replaced, renamed or deleted through the mount. Hidden files and key files are excluded. Other storages appear in Orbit only when the console exposes them. My Switch 2 homebrew menu exported the SD card alone.
+The volume uses a temporary WebDAV service bound to this computer’s loopback address. Keep Orbit open while copying. Finder and Files stage a temporary copy on your computer, so allow room for the file there too. Use **File Transfer** directly if local disk space is tight. The mount accepts new, non-empty files. Existing files cannot be replaced, renamed or deleted through the mount. Hidden files and key files are excluded. Other storages appear in Orbit only when the console exposes them. My Switch 2 homebrew menu exported the SD card alone.
+
+**Large transfers in 0.2.2.** Orbit streams uploads and verifies each file in chunks. There is no Orbit file-size or batch-size cap. Available space, the destination filesystem and the console’s USB service still determine what fits. A regular FAT32 file must be smaller than 4 GiB. For larger files use storage and a USB service that support them. Orbit does not silently split a file. Upgrade from 0.2.1 or earlier to remove the 128 MiB upload limit.
 
 1. Connect a data cable directly to the computer. Open an MTP service on a homebrew-enabled console for SD access. Some homebrew menus start this service automatically. For the stock capture album, use the console’s **Copy to a Computer via USB** option in Data Management.
-2. Open **File Transfer** and select the available storage. You can also insert a card or open a folder on your computer. If the device is busy, close other USB file-transfer apps and select it again.
-3. Use the download arrow to copy a file or folder. On writable storage, **Send file** accepts individual files up to 128 MB. Orbit checks the new copy by reading it back and refuses to replace existing files. A disconnected device can leave an incomplete upload. Inspect it before retrying.
+2. Open **File Transfer** and select the available storage. You can also insert a card or open a folder on your computer. If USB is busy, quit other transfer apps and select the console again. On macOS, Photos and Image Capture can also take the USB connection.
+3. Use the download arrow to copy a file or folder. On writable storage, choose **Send files…** and select one or more files. Orbit checks for name conflicts, copies each file and reads it back for byte-for-byte verification. **Stop copy** keeps completed files. A stopped or disconnected USB transfer can leave a partial or unverified file on the card. Inspect it before retrying.
 4. Use **Homebrew** to add an NRO built for your console to a new folder under `/switch`. The header check cannot establish compatibility. **Save Backups** copies existing JKSV and Checkpoint exports. Export the saves on your console first.
 
 ## Read an attached pair
@@ -117,7 +119,7 @@ Run `scripts/macos.sh` on Apple silicon after building the companions, or `scrip
 
 ## Scope and references
 
-I verified USB file transfer, byte-for-byte readback and Orbit Link battery and controller reports on a Switch 2 from an Apple silicon Mac. I read the same file through the Finder volume and through Orbit. I tested desktop writes using temporary data on macOS and in a Linux GVfs session. Physical Linux USB access, the original Switch and the stock capture album remain unverified. Orbit assumes you already have compatible homebrew support where required. It does not modify firmware.
+I verified USB file transfer, byte-for-byte readback and Orbit Link battery and controller reports on a Switch 2 from an Apple silicon Mac. I read the same file through the Finder volume and through Orbit. The new upload code sent and verified a single 4,294,979,641-byte file on the Switch 2 microSD over USB. A separate Finder test copied the same size through the WebDAV mount backed by a temporary Mac folder. I tested desktop writes using temporary data on macOS and in a Linux GVfs session. Physical Linux USB access, the original Switch and the stock capture album remain unverified. Orbit assumes you already have compatible homebrew support where required. It does not modify firmware.
 
 I used Nintendo’s [Switch specifications](https://www.nintendo.com/au/nintendo-switch-family/switch/), [Switch 2 product views](https://www.nintendo.com/sg/hardware/switch2/specs/index.html) and [Joy-Con 2 diagrams](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68499) together with my own front and rear photos. The meshes are visual reconstructions. The dimensions of small details are estimates. The outline sampling example takes Nintendo’s 2220 by 1272 front view as local input.
 

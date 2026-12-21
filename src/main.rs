@@ -150,6 +150,7 @@ struct Browser {
     listing: Option<Listing>,
     query: String,
     busy: bool,
+    can_stop: bool,
     status: String,
     stop: Arc<AtomicBool>,
     waiting: Option<(Task, String)>,
@@ -338,6 +339,8 @@ impl App {
             Task::CreateDir(..) => "Folder creation started",
         }));
         self.browser.busy = true;
+        self.browser.can_stop =
+            matches!(task, Task::Export(..) | Task::Upload(..) | Task::Install(_));
         self.browser.status = match task {
             Task::Probe => "Connecting…",
             Task::List(_) => "Reading folder…",

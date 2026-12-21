@@ -1,6 +1,6 @@
 //! An MTP session is scoped to one operation. Always reopen the selected
 //! device and resolve the path again since handles can change on reconnect.
-use crate::transfer::{add_app, homebrew, upload_new, valid_name};
+use crate::transfer::{CHUNK, Upload, add_app, meter, upload_new, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageId};
 use std::{
@@ -153,7 +153,7 @@ pub enum Task {
     List(Vec<String>),
     Export(Vec<String>, Entry, PathBuf),
     Install(PathBuf),
-    Upload(Vec<String>, PathBuf),
+    Upload(Vec<String>, Vec<PathBuf>),
     CreateDir(Vec<String>, String),
 }
 #[derive(Debug)]
@@ -168,7 +168,7 @@ pub struct Progress<'a> {
     pub update: &'a dyn Fn(String),
 }
 impl Progress<'_> {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             !self.cancel.load(Ordering::Relaxed),
             "Copy stopped. Completed files were kept."
@@ -305,7 +305,7 @@ async fn export(
             }
             continue;
         }
-        (progress.update)(format!("Copying {}  ·  {} complete", entry.name, count));
+        let mut report = meter(progress, "Copying", entry.size);
         let mut out = tempfile::NamedTempFile::new_in(parent)?;
         let mut size = 0;
         match fs {
@@ -316,7 +316,7 @@ async fn export(
                     "Not a regular file"
                 );
                 let mut f = fs::File::open(path)?;
-                let mut buf = vec![0; 1024 * 1024];
+                let mut buf = vec![0; CHUNK];
                 loop {
                     progress.check()?;
                     let n = f.read(&mut buf)?;
@@ -325,6 +325,7 @@ async fn export(
                     }
                     out.write_all(&buf[..n])?;
                     size += n as u64;
+                    report(size);
                 }
             }
             Fs::Remote(s) => {
@@ -342,6 +343,7 @@ async fn export(
                     }
                     out.write_all(&chunk)?;
                     size += chunk.len() as u64;
+                    report(size);
                 }
             }
         }
@@ -363,15 +365,6 @@ pub fn units(bytes: u64) -> String {
         }
     }
     format!("{bytes} B")
-}
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("Invalid destination")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(path)?;
-    ensure!(fs::read(path)? == bytes, "Readback failed");
-    Ok(())
 }
 async fn operation(
     fs: Fs<'_>,
@@ -412,9 +405,12 @@ async fn operation(
                 name
             };
             ensure!(allowed_name(app), "Invalid app name");
-            let data = homebrew(&file)?;
+            let data = Upload::homebrew(&file)?;
+            if drive.free > 0 {
+                data.check_space(drive.free)?;
+            }
             match fs {
-                Fs::Remote(s) => add_app(s, app, data).await?,
+                Fs::Remote(s) => add_app(s, app, data, progress).await?,
                 Fs::Local(root) => {
                     let dir = local_folder(root, &["switch".to_owned()])?.join(app);
                     ensure!(
@@ -423,7 +419,11 @@ async fn operation(
                     );
                     fs::create_dir(&dir)
                         .context("Create a new app directory. Existing apps are kept.")?;
-                    write_new(&dir.join(format!("{app}.nro")), &data)?;
+                    if let Err(error) = data.write_new(&dir.join(format!("{app}.nro")), progress) {
+                        // This call created the directory. Remove it only if it is still empty.
+                        let _ = fs::remove_dir(&dir);
+                        return Err(error);
+                    }
                 }
             }
             Ok(Output::Saved(format!("Verified /switch/{app}/{app}.nro")))
@@ -449,27 +449,73 @@ async fn operation(
             }
             Ok(Output::Saved("Folder created".into()))
         }
-        Task::Upload(path, file) => {
+        Task::Upload(path, files) => {
             ensure!(drive.writable, "This storage is read-only");
-            let name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .context("Missing name")?;
-            ensure!(allowed_name(name), "Unsupported name");
-            let mut data = vec![];
-            fs::File::open(&file)?
-                .take(128 * 1024 * 1024 + 1)
-                .read_to_end(&mut data)?;
-            ensure!(
-                data.len() <= 128 * 1024 * 1024,
-                "Sending is limited to 128 MB per file"
-            );
+            ensure!(!files.is_empty(), "Select at least one file");
             let folder = resolve(&fs, &path).await?;
-            match fs {
-                Fs::Remote(s) => upload_new(s, folder.parent, name, data).await?,
-                Fs::Local(_) => write_new(&folder.local.join(name), &data)?,
+            let count = files.len();
+            let mut names = std::collections::HashSet::new();
+            if count > 1 {
+                // Fail before sending the first file if the batch has a known conflict.
+                for entry in list(&fs, &folder).await? {
+                    names.insert(entry.name.to_lowercase());
+                }
             }
-            Ok(Output::Saved(format!("Sent and verified {name}")))
+            let mut total = 0u64;
+            let mut batch = Vec::with_capacity(count);
+            for file in &files {
+                progress.check()?;
+                let name = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("Missing name")?;
+                ensure!(allowed_name(name), "Unsupported name: {name}");
+                ensure!(
+                    names.insert(name.to_lowercase()),
+                    "Duplicate or existing name: {name}"
+                );
+                let meta = file.metadata()?;
+                ensure!(meta.is_file(), "Choose a regular file: {name}");
+                total = total
+                    .checked_add(meta.len())
+                    .context("Invalid total size")?;
+                batch.push((name, file));
+            }
+            if drive.free > 0 {
+                ensure!(
+                    total <= drive.free,
+                    "The selection needs {} and {} is available.",
+                    units(total),
+                    units(drive.free)
+                );
+            }
+            for (index, &(name, file)) in batch.iter().enumerate() {
+                progress.check()?;
+                let update = |status: String| {
+                    (progress.update)(if count == 1 {
+                        status
+                    } else {
+                        format!("{} of {count}  ·  {status}", index + 1)
+                    })
+                };
+                let part = Progress {
+                    cancel: progress.cancel,
+                    update: &update,
+                };
+                let data = Upload::open(file)?;
+                let result = match &fs {
+                    Fs::Remote(s) => upload_new(s, folder.parent, name, data, &part).await,
+                    Fs::Local(_) => data.write_new(&folder.local.join(name), &part),
+                };
+                result.with_context(|| {
+                    format!("Could not finish {name}. {index} of {count} files verified.")
+                })?;
+            }
+            Ok(Output::Saved(if count == 1 {
+                format!("Sent and verified {}", batch[0].0)
+            } else {
+                format!("Sent and verified {count} files  ·  {}", units(total))
+            }))
         }
     }
 }
@@ -514,7 +560,15 @@ pub fn perform(
                     .timeout(Duration::from_secs(15))
                     .open_by_location(*location)
                     .await
-                    .context("Cannot open USB. Close other transfer apps, then retry.")?;
+                    .map_err(|err| {
+                        #[cfg(target_os = "macos")]
+                        if matches!(err, mtp_rs::mtp::Error::ExclusiveAccess) {
+                            return anyhow::Error::new(err).context(
+                                "USB is busy. Quit Photos, Image Capture and other transfer apps. Select the console again to retry."
+                            );
+                        }
+                        anyhow::Error::new(err).context("Cannot open USB. Check the data cable and USB file mode, then retry.")
+                    })?;
                 let result = async {
                     let stores = device.storages().await?;
                     let drives: Vec<_> = stores
@@ -624,7 +678,7 @@ mod tests {
         fs::create_dir(card.path().join("JKSV")).unwrap();
         let f = mac.path().join("2026.zip");
         fs::write(&f, b"sample").unwrap();
-        let up = Task::Upload(vec!["JKSV".into()], f);
+        let up = Task::Upload(vec!["JKSV".into()], vec![f]);
         perform_local(&src, up.clone()).unwrap();
         assert!(perform_local(&src, up).is_err());
         let Output::Folder(root) = perform_local(&src, Task::List(vec![])).unwrap() else {
@@ -637,6 +691,74 @@ mod tests {
             b"sample"
         );
         assert!(perform_local(&src, save).is_err());
+    }
+    fn copy_fixture(size: u64) -> Result<()> {
+        let card = tempfile::tempdir()?;
+        let mac = tempfile::tempdir()?;
+        let file = mac.path().join("larger.bin");
+        crate::transfer::fixture(&file, size)?;
+        let task = Task::Upload(vec![], vec![file]);
+        perform_local(&local(&card), task.clone())?;
+        assert!(perform_local(&local(&card), task).is_err());
+        let target = card.path().join("larger.bin");
+        crate::transfer::check_fixture(&target, size)?;
+        Ok(())
+    }
+    #[test]
+    fn upload_past_old_limit_and_preserve_existing_files() -> Result<()> {
+        copy_fixture(128 * 1024 * 1024 + 1)
+    }
+    #[test]
+    #[ignore = "Writes and verifies a temporary file larger than four GiB"]
+    fn upload_past_four_gib() -> Result<()> {
+        copy_fixture((1u64 << 32) + 12345)
+    }
+    #[test]
+    fn cancel_during_verification_leaves_no_local_copy() -> Result<()> {
+        let card = tempfile::tempdir()?;
+        let mac = tempfile::tempdir()?;
+        let file = mac.path().join("cancel.bin");
+        crate::transfer::fixture(&file, CHUNK as u64 * 3)?;
+        let flag = Cancel::default();
+        let on_progress = |s: String| {
+            if s.starts_with("Verifying") {
+                flag.store(true, Ordering::Relaxed);
+            }
+        };
+        let source = local(&card);
+        let result = perform(
+            source.clone(),
+            Some(info(&source)),
+            Task::Upload(vec![], vec![file]),
+            &Progress {
+                cancel: &flag,
+                update: &on_progress,
+            },
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("stopped"));
+        assert_eq!(fs::read_dir(card.path())?.count(), 0);
+        Ok(())
+    }
+    #[test]
+    fn batch_checks_for_conflicts_before_copying() -> Result<()> {
+        let card = tempfile::tempdir()?;
+        let mac = tempfile::tempdir()?;
+        let a = mac.path().join("one.txt");
+        let b = mac.path().join("two.txt");
+        fs::write(&a, b"one")?;
+        fs::write(&b, b"two")?;
+        let src = local(&card);
+        fs::write(card.path().join("two.txt"), b"old")?;
+        let task = Task::Upload(vec![], vec![a.clone(), b.clone()]);
+        assert!(perform_local(&src, task.clone()).is_err());
+        assert!(!card.path().join("one.txt").exists());
+        assert_eq!(fs::read(card.path().join("two.txt"))?, b"old");
+        fs::remove_file(card.path().join("two.txt"))?;
+        assert!(perform_local(&src, Task::Upload(vec![], vec![a.clone(), a])).is_err());
+        perform_local(&src, task)?;
+        assert_eq!(fs::read(card.path().join("one.txt"))?, b"one");
+        assert_eq!(fs::read(card.path().join("two.txt"))?, b"two");
+        Ok(())
     }
     #[test]
     fn skips_symlinks_and_protected_files() {
@@ -705,8 +827,16 @@ mod tests {
                 let stores = device.storages().await.unwrap();
                 let s = &stores[0];
                 let data = vec![45; 340_234];
-                add_app(s, "OrbitTest", data.clone()).await.unwrap();
-                assert!(add_app(s, "OrbitTest", data.clone()).await.is_err());
+                let input = mac.path().join("source.bin");
+                fs::write(&input, &data).unwrap();
+                add_app(s, "OrbitTest", Upload::open(&input).unwrap(), &p)
+                    .await
+                    .unwrap();
+                assert!(
+                    add_app(s, "OrbitTest", Upload::open(&input).unwrap(), &p)
+                        .await
+                        .is_err()
+                );
                 let path = vec!["switch".into(), "OrbitTest".into()];
                 let Output::Folder(list) =
                     operation(Fs::Remote(s), drive.clone(), Task::List(path.clone()), &p)
@@ -727,6 +857,50 @@ mod tests {
             }
             device.close().await.unwrap();
         });
+    }
+    #[test]
+    #[ignore = "The virtual MTP device buffers a whole large object in its test transport"]
+    fn virtual_mtp_large_upload() -> Result<()> {
+        let card = tempfile::tempdir()?;
+        let mac = tempfile::tempdir()?;
+        let size = 128 * 1024 * 1024 + 12345;
+        let file = mac.path().join("large.bin");
+        crate::transfer::fixture(&file, size)?;
+        let drive = info(&local(&card));
+        let flag = Cancel::default();
+        let p = Progress {
+            cancel: &flag,
+            update: &|_| {},
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let device = MtpDevice::builder()
+                    .open_virtual(VirtualDeviceConfig {
+                        storages: vec![VirtualStorageConfig {
+                            description: "SD Card".into(),
+                            capacity: 1 << 30,
+                            read_only: false,
+                            backing_dir: card.path().to_owned(),
+                        }],
+                        watch_backing_dirs: false,
+                        ..Default::default()
+                    })
+                    .await?;
+                {
+                    let stores = device.storages().await?;
+                    operation(
+                        Fs::Remote(&stores[0]),
+                        drive,
+                        Task::Upload(vec![], vec![file]),
+                        &p,
+                    )
+                    .await?;
+                }
+                device.close().await?;
+                crate::transfer::check_fixture(&card.path().join("large.bin"), size)
+            })
     }
     #[test]
     #[ignore = "Requires Orbit Link already on the connected Switch 2 SD card"]
