@@ -15,6 +15,8 @@
 
 I built Orbit to put my Nintendo Switch and Switch 2 in a 3D studio and manage their homebrew files from the same window. The desktop app is written in Rust with egui and wgpu. The optional Orbit Link companion is Rust linked against libnx or libounce.
 
+I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
+
 ## Install
 
 | Platform | Download | How to run |
