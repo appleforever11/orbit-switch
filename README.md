@@ -21,11 +21,21 @@ I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
 
 | Platform | Download | How to run |
 | --- | --- | --- |
-| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. I signed this build locally. It has no Apple notarization. |
+| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.2.0 is Developer ID signed, notarized by Apple and stapled. |
 | Ubuntu 24.04 on x86-64 | amd64 DEB | Install the local package with your software center. Open Orbit from the app launcher. |
 | Linux x86-64 with glibc 2.39 or later | Linux tar.gz | Extract the folder and run `./orbit-switch` from inside it. Install a Vulkan driver, libxkbcommon and libxkbcommon-x11. |
 
 I publish SHA-256 checksums alongside the downloads. Orbit Link is optional. The macOS app includes both companions under **Connection & Orbit Link**. On Linux download the companion for your console separately.
+
+## Updates
+
+**Coming from 0.1.0 on Mac?** Download the 0.2.0 ZIP once, quit Orbit and replace the app. From 0.2.0 onward, Sparkle checks for signed releases and asks before installation. Use **Orbit → Check for Updates…** or **Help & feedback → About & updates**. You can turn automatic checks off there. Linux users can download a new DEB or tarball from [Releases](https://github.com/appleforever11/orbit-switch/releases).
+
+## Help, reports and privacy
+
+Select the information icon beside the settings gear or press **F1** on macOS or Linux. Choose **Bug report**, **Feature request** or **Feedback**. **Generate local log** lets you inspect, save or copy a session log. Including it is optional and off by default. **Review report** shows what will be shared. Send privately to the developer or copy the report and finish a public issue on GitHub.
+
+On first launch Orbit asks whether to share anonymous daily activity and tool counts. All tools work with sharing off. You can change the choice in **Help & feedback → Privacy**. [Read what Orbit sends and stores](docs/privacy.md).
 
 ## Explore the gallery
 
@@ -85,7 +95,7 @@ Install a current stable Rust toolchain. Run `cargo run --locked --release` from
 
 To build the optional companion, install devkitA64, libnx, libounce, elf2nro and nacptool. Run `rustup target add aarch64-unknown-none` for the stable toolchain and then `scripts/build-link.sh`. The outputs are in `target/companions`. You can set `DEVKITPRO` or `LIBNX` to point at existing kits.
 
-Run `scripts/macos.sh` on Apple silicon after building the companions, or `scripts/linux.sh` on Ubuntu x86-64. Both scripts write to `dist`. The Linux workflow starts the packaged app on a virtual X11 display using Mesa and captures a frame.
+Run `scripts/macos.sh` on Apple silicon after building the companions, or `scripts/linux.sh` on Ubuntu x86-64. Both scripts write to `dist`. The default macOS script creates an ad hoc development build. See [the signed release process](docs/releasing.md) for distribution. The Linux workflow starts the packaged app on a virtual X11 display using Mesa and captures a frame.
 
 ## Scope and references
 

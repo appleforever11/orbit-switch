@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || { echo 'Build on an Apple silicon Mac.' >&2; exit 1; }
+mode="${1:-development}"
+[[ "$mode" == development || "$mode" == release ]] || { echo "Usage: $0 [development|release]" >&2; exit 1; }
 for gen in 1 2; do
   test -s "target/companions/OrbitLink-Switch$gen.nro" || { echo 'Run scripts/build-link.sh first.' >&2; exit 1; }
 done
@@ -14,6 +16,7 @@ mkdir -p dist
 # Stage and verify outside the checkout, then export only the clean archive.
 stage="$(mktemp -d "${TMPDIR:-/tmp}/orbit-package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
+source scripts/sparkle.sh
 icons="$stage/Orbit.iconset"
 app="$stage/Orbit.app"
 resources="$app/Contents/Resources"
@@ -41,6 +44,14 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$version</string>
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>SUFeedURL</key><string>https://raw.githubusercontent.com/appleforever11/orbit-switch/main/docs/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>$public_key</string>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SURequireSignedFeed</key><true/>
+    <key>SURequireFeedBundleIdentifier</key><true/>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUAutomaticallyUpdate</key><false/>
+    <key>SUSendsSystemProfile</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSUSBUsageDescription</key><string>Orbit uses USB to find your console, copy files you choose and read Orbit Link controller colors.</string>
@@ -49,10 +60,24 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - --options runtime --timestamp=none "$app"
-codesign --verify --strict --verbose=2 "$app"
+embed_sparkle
+codesign "${sign_args[@]}" "$app"
+codesign --verify --deep --strict --verbose=2 "$app"
+"$app/Contents/MacOS/Orbit" --verify-updater
 zip="dist/Orbit-$version-macOS-arm64.zip"
-ditto -c -k --norsrc --keepParent "$app" "$zip"
-ditto -x -k "$zip" "$stage/export"
-codesign --verify --strict --verbose=2 "$stage/export/Orbit.app"
+if [[ $mode == release ]]; then
+  notarize
+else
+  zip="dist/Orbit-$version-macOS-arm64-development.zip"
+  echo "Local development build only. Ad hoc signed, no notarization."
+fi
+ditto -c -k --norsrc --keepParent "$app" "$stage/final.zip"
+ditto -x -k "$stage/final.zip" "$stage/export"
+codesign --verify --deep --strict --verbose=2 "$stage/export/Orbit.app"
+if [[ $mode == release ]]; then
+  xcrun stapler validate "$stage/export/Orbit.app"
+  spctl --assess -vv --type execute "$stage/export/Orbit.app"
+fi
+mv "$stage/final.zip" "$zip"
+if [[ $mode == release ]]; then make_feed; fi
 echo "Created $zip"

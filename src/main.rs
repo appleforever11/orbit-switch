@@ -8,8 +8,12 @@ mod model;
 mod mount;
 mod panels;
 mod render;
+mod service;
+mod support;
 mod transfer;
 mod ui;
+#[cfg(target_os = "macos")]
+mod updater;
 use crate::{
     library::{Drive, Listing, Output, Progress, Source, Task},
     model::Generation,
@@ -28,9 +32,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use support::Event as Diagnostic;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
+    Privacy,
+    Support,
     About,
     Model,
     Transfer,
@@ -46,6 +53,8 @@ impl Panel {
     fn name(self) -> &'static str {
         match self {
             Self::About => "About Orbit",
+            Self::Privacy => "Usage privacy",
+            Self::Support => "Help & feedback",
             Self::Model => "Choose a console",
             Self::Transfer => "File transfer",
             Self::Album => "Captures",
@@ -118,6 +127,7 @@ impl Settings {
 }
 
 enum Message {
+    Report(bool),
     Devices(Result<Vec<Source>, String>),
     Mounted(Result<mount::Mount, String>),
     Done(Result<Output, String>),
@@ -147,6 +157,9 @@ struct Browser {
 }
 
 struct App {
+    support: support::Support,
+    #[cfg(target_os = "macos")]
+    updater: Option<updater::Updater>,
     material: glass::Material,
     logo: TextureHandle,
     studio: Studio,
@@ -231,6 +244,13 @@ impl App {
             prefs.lighting = 1;
         }
         let mut app = Self {
+            support: support::Support::new(shot.is_some()),
+            #[cfg(target_os = "macos")]
+            updater: if shot.is_none() {
+                updater::Updater::start()
+            } else {
+                None
+            },
             material: glass::Material::new(cc, shot.is_none()),
             logo,
             studio: Studio::new(cc.wgpu_render_state.clone().expect("GPU render state")),
@@ -273,6 +293,8 @@ impl App {
         };
         match view.as_str() {
             "about" => app.open(Panel::About),
+            "privacy" => app.open(Panel::Privacy),
+            "support" => app.open(Panel::Support),
             "detached" => {
                 app.apart = true;
                 app.gap = 28.;
@@ -282,6 +304,9 @@ impl App {
             "colors" => app.open(Panel::Colors),
             "scene" => app.open(Panel::Scene),
             _ => {}
+        }
+        if app.shot.is_none() && app.support.consent.is_none() {
+            app.open(Panel::Privacy);
         }
         app
     }
@@ -297,6 +322,14 @@ impl App {
         if self.browser.busy {
             return;
         }
+        self.support.event(Diagnostic::Begin(match task {
+            Task::Probe => "Storage connection started",
+            Task::List(_) => "Directory read started",
+            Task::Export(..) => "Export started",
+            Task::Upload(..) => "Upload started",
+            Task::Install(_) => "Homebrew copy started",
+            Task::CreateDir(..) => "Folder creation started",
+        }));
         self.browser.busy = true;
         self.browser.status = match task {
             Task::Probe => "Connecting…",
@@ -357,6 +390,7 @@ impl App {
         self.run(Task::List(path));
     }
     fn open(&mut self, p: Panel) {
+        self.support.opening(p);
         self.panel = Some(p);
         self.notice.clear();
         self.browser.query.clear();
@@ -380,11 +414,16 @@ impl App {
             if let Some(r) = read {
                 self.prefs.model = r.model;
             }
+            if self.live.is_some() != read.is_some() {
+                self.support.event(Diagnostic::Link(read.is_some()));
+            }
             self.live = read;
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Message::Report(accepted) => self.support.finished(accepted),
                 Message::Devices(Ok(list)) => {
+                    self.support.event(Diagnostic::Discovery(true));
                     let old = std::mem::replace(&mut self.browser.sources, list);
                     if self
                         .browser
@@ -444,8 +483,12 @@ impl App {
                         self.connect(self.browser.sources[0].clone());
                     }
                 }
-                Message::Devices(Err(e)) => self.browser.status = e,
+                Message::Devices(Err(e)) => {
+                    self.support.event(Diagnostic::Discovery(false));
+                    self.browser.status = e;
+                }
                 Message::Mounted(result) => {
+                    self.support.event(Diagnostic::Mount(result.is_ok()));
                     self.browser.mounting = false;
                     match result {
                         Ok(volume) if self.browser.sources.contains(&volume.drive.source) => {
@@ -459,6 +502,7 @@ impl App {
                 }
                 Message::Progress(s) => self.browser.status = s,
                 Message::Done(result) => {
+                    self.support.event(Diagnostic::Complete(result.is_ok()));
                     self.browser.busy = false;
                     self.browser.status.clear();
                     let reload = std::mem::take(&mut self.browser.dirty);
@@ -592,6 +636,22 @@ impl App {
             INK,
             true,
         );
+        let help = hit(
+            ui,
+            Rect::from_center_size(pos2(side.right() - 63., mark_center.y), Vec2::splat(36.)),
+            "Help & feedback",
+        )
+        .on_hover_text("Help & feedback · F1");
+        if help.hovered() {
+            p.circle_filled(help.rect.center(), 18., CARD);
+        }
+        icon(
+            p,
+            help.rect.center(),
+            "info",
+            20.,
+            if help.hovered() { INK } else { MUTED },
+        );
         let setup = hit(
             ui,
             Rect::from_center_size(pos2(side.right() - 23., mark_center.y), Vec2::splat(39.)),
@@ -691,6 +751,9 @@ impl App {
         let top = side.top() + (side.height() * 0.236).clamp(146., 198.);
         let step = ((side.bottom() - top - 68.) / 5.).clamp(65., 110.);
         let mut chosen = heading.clicked().then_some(Panel::Model);
+        if help.clicked() {
+            chosen = Some(Panel::Support);
+        }
         if about.clicked() {
             chosen = Some(Panel::About);
         }
@@ -1008,6 +1071,10 @@ impl App {
             return;
         }
         let key = |k| ctx.input(|i| i.key_pressed(k));
+        if key(Key::F1) {
+            self.open(Panel::Support);
+            return;
+        }
         if key(Key::Escape) {
             self.full = false;
         }
@@ -1038,6 +1105,9 @@ impl eframe::App for App {
         let dt = self.tick.elapsed().as_secs_f32().min(0.065);
         self.tick = Instant::now();
         self.frames += 1;
+        if ctx.input(|i| !i.events.is_empty() && i.focused) {
+            self.support.active();
+        }
         self.process();
         self.shortcuts(ctx);
         CentralPanel::default()
@@ -1096,6 +1166,20 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--verify-updater")
+    {
+        let main = objc2::MainThreadMarker::new().expect("main thread");
+        let _app = objc2_app_kit::NSApplication::sharedApplication(main);
+        if updater::Updater::start().is_none() {
+            eprintln!("Embedded update preflight failed");
+            std::process::exit(1);
+        }
+        println!("Embedded Sparkle updater started");
+        return Ok(());
+    }
     let small = std::env::var_os("ORBIT_COMPACT").is_some();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Orbit-192.png"))
         .expect("bundled app icon");

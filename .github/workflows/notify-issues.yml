@@ -1,0 +1,38 @@
+name: Notify Orbit maintainer
+on:
+  issues:
+    types: [opened]
+permissions: {}
+jobs:
+  notify:
+    if: github.repository == 'appleforever11/orbit-switch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Forward the public issue number
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ORBIT_ISSUE_TOKEN: ${{ secrets.ORBIT_ISSUE_TOKEN }}
+        shell: bash
+        run: |
+          # No checkout or untrusted issue text. No SMTP credentials or mailbox in the runner.
+          node --input-type=module <<'JS'
+          const number = process.env.ISSUE_NUMBER;
+          const token = process.env.ORBIT_ISSUE_TOKEN;
+          const url = 'https://script.google.com/macros/s/AKfycbwgeq3qZRXXkI5TywTPWP0Mqyf01j4Gd9zUsz29PBAmu767fielNbtVL-IiQ-ELquAYdQ/exec';
+          if (!/^[1-9][0-9]{0,9}$/.test(number) || !token) throw Error("Missing issue configuration");
+          const signal = AbortSignal.timeout(30000);
+          let response = await fetch(url, {
+            method: 'POST', redirect: 'manual', signal,
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({type: 'issue', number, token})
+          });
+          if ([302, 303].includes(response.status)) {
+            const next = new URL(response.headers.get('location'));
+            if (next.origin !== 'https://script.googleusercontent.com' || next.pathname !== '/macros/echo') {
+              throw Error('Unexpected receipt location');
+            }
+            response = await fetch(next, {redirect: 'error', signal});
+          }
+          if (!response.ok || await response.text() !== 'accepted') throw Error('Issue notification failed');
+          JS

@@ -1,0 +1,25 @@
+# Privacy and support in Orbit
+
+## Optional usage counts
+
+The first time you open Orbit 0.2 or later, choose **Don’t share** or **Share anonymous counts**. Closing the question leaves sharing off and Orbit asks again next time. You can change your choice under **Help & feedback → Privacy**. All tools work either way. The update preference is independent.
+
+If you opt in, Orbit sends an activity count when you open the app or first interact with it on a new UTC day. It also counts which of eight tools you open. Each installation records at most one count of each kind per UTC day. A count contains only the platform (macOS or Linux) and a category. The categories are active, files, captures, homebrew, backups, studio, colors, link and releases.
+
+There is no installation ID, user ID, account, console identifier, location field, timestamp, file or diagnostic text in these messages. Orbit keeps the consent choice and today's counted categories in a local file called `optional-usage.json` next to its settings. It skips missed counts instead of queuing them for later. Turning off sharing stops new counts. Counts already included in a total cannot be linked back to you.
+
+The developer uses the totals to improve Orbit. The [collector](../services/google/Code.gs) adds counts to private daily totals, keeps 90 days of them and emails daily summaries to the developer. Aggregate emails can remain in the developer's mailbox. Active installations are an estimate among people who opt in. They cannot measure unique people or track anyone across days.
+
+## Diagnostics and reports
+
+Use **Help & feedback** or **F1**. A local log contains the app version, platform, processor architecture and up to 80 recent session events, with time relative to launch. It excludes file names, paths, USB identifiers, raw error messages, console nicknames, images and report text. Orbit holds events in memory until you clear them or close the app. **Save log** writes a text file to a location you select. **Copy log** sends that text to your system clipboard.
+
+A private report is separate from usage sharing. It contains the category, title, message, app version, platform and only the log you explicitly include. **Review report** shows a snapshot. **Send privately** delivers it through Google Apps Script to the developer's private mailbox. It can be retained there to investigate the issue. No reply address is collected automatically. Do not include secrets, passwords or private files. Use a public GitHub issue for a discussion if appropriate.
+
+**Copy report and open GitHub** copies your reviewed report to the clipboard and opens a template. It does not put your message or log in a URL or create an issue automatically. Review the content again before submitting. GitHub issues are public under your GitHub account. The developer receives a link by email when a new issue opens.
+
+## Network services
+
+Internet connections expose network information such as an IP address to the receiving provider. Google processes private report and count requests. The collector does not ask for or save IP addresses. Provider infrastructure may process request metadata under its own policies. See [Google's privacy policy](https://policies.google.com/privacy).
+
+On macOS, Sparkle checks a signed feed hosted by GitHub. The system profile option is off. Automatic checks can be disabled in **About & updates**. GitHub also hosts downloads, public issues and the community release information requested in the app. See [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement). Linux updates are manual.

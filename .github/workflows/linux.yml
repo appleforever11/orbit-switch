@@ -34,11 +34,18 @@ jobs:
           test -s "$ORBIT_CAPTURE"
           ORBIT_CAPTURE="$RUNNER_TEMP/later.png" ORBIT_CAPTURE_FRAME=89 timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' ./dist/Orbit-linux-x86_64/orbit-switch
           cmp "$ORBIT_CAPTURE" "$RUNNER_TEMP/later.png"
+          for view in privacy support; do
+            ORBIT_VIEW="$view" ORBIT_COMPACT=1 ORBIT_CAPTURE="$RUNNER_TEMP/$view.png" timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' ./dist/Orbit-linux-x86_64/orbit-switch
+            test -s "$RUNNER_TEMP/$view.png"
+          done
+          cmp -s "$RUNNER_TEMP/privacy.png" "$RUNNER_TEMP/support.png" && exit 1
           dpkg-deb -x dist/*.deb "$RUNNER_TEMP/installed"
           cmp "$RUNNER_TEMP/installed/usr/bin/orbit-switch" dist/Orbit-linux-x86_64/orbit-switch
           cp "$ORBIT_CAPTURE" dist/linux-preview.png
       - name: Run the hardware-independent tests
-        run: cargo test --locked --release --bin orbit-switch
+        run: |
+          cargo test --locked --release --bin orbit-switch
+          node --test services/google/test.cjs
       - name: Exercise the file manager through a private GVfs session
         run: |
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"

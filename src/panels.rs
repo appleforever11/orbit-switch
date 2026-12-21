@@ -122,6 +122,8 @@ impl App {
                             ui.set_min_height((ctx.content_rect().height() - 190.).min(540.));
                         }
                         match panel {
+                            Panel::Privacy => self.privacy(ui),
+                            Panel::Support => self.help(ui),
                             Panel::About => self.about(ui),
                             Panel::Model => self.models(ui),
                             Panel::Colors => self.joy_colors(ui),
@@ -146,9 +148,9 @@ impl App {
             }
         }
     }
-    fn about(&self, ui: &mut Ui) {
+    fn about(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
-            ui.image((self.logo.id(), Vec2::splat(104.)));
+            ui.image((self.logo.id(), Vec2::splat(76.)));
             ui.label(RichText::new("Orbit").font(bold(30.)));
             note(
                 ui,
@@ -164,12 +166,24 @@ impl App {
             );
             ui.label("3D gallery and homebrew tools for Switch and Switch 2");
             ui.add_space(5.);
-            ui.hyperlink_to("Project and downloads", env!("CARGO_PKG_REPOSITORY"));
+            #[cfg(target_os = "macos")]
+            if let Some(updater) = self.updater.as_ref() {
+                updater.controls(ui, self.browser.busy || self.browser.mounting);
+            } else {
+                note(ui, "Sparkle is available in the packaged Mac app.");
+            }
+            #[cfg(target_os = "linux")]
+            note(ui, "Download Linux updates manually from GitHub.");
             ui.hyperlink_to(
-                "Report a problem",
-                concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"),
+                "Releases and downloads",
+                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
             );
-            ui.add_space(5.);
+            if ui.button("Help & feedback").clicked() {
+                self.open(Panel::Support);
+            }
+            if ui.button("Usage privacy").clicked() {
+                self.open(Panel::Privacy);
+            }
             note(ui, "Independent project. Unaffiliated with Nintendo.");
         });
     }
