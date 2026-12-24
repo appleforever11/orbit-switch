@@ -535,7 +535,7 @@ impl App {
                 .button(format!("Mount microSD in {}", mount::MANAGER))
                 .clicked()
         {
-            self.mount_card(sd);
+            self.mount_card(sd, None);
         }
         if !self.browser.mount_error.is_empty() {
             note(ui, self.browser.mount_error.clone());

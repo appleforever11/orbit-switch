@@ -156,7 +156,7 @@ enum Message {
     Report(bool),
     Devices(Result<Vec<Source>, String>),
     Mounted(Result<mount::Mount, String>),
-    Done(Result<Output, String>),
+    Done(Result<Output, String>, Option<library::FinderLease>),
     Progress(String),
     Wallpaper(Result<image::RgbaImage, String>),
     Sample(Result<[Rgb; 2], String>),
@@ -248,7 +248,7 @@ impl App {
             thread::spawn(move || {
                 let mut prev = None;
                 loop {
-                    let current = library::discover().map_err(|e| e.to_string());
+                    let current = library::poll_sources().map_err(|e| e.to_string());
                     if prev.as_ref() != Some(&current) {
                         prev = Some(current.clone());
                         if events.send(Message::Devices(current)).is_err() {
@@ -450,9 +450,16 @@ impl App {
                 cancel: &stop,
                 update: &notify,
             };
-            let result =
-                library::perform(source, drive, task, &progress).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Message::Done(result));
+            // Keep the same USB interface from discovery through Finder startup.
+            let mut lease = None;
+            let result = (|| {
+                if matches!(task, Task::Probe) {
+                    lease = library::FinderLease::acquire(&source)?;
+                }
+                library::perform(source, drive, task, &progress)
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Message::Done(result, lease));
             ctx.request_repaint();
         }));
     }
@@ -471,7 +478,15 @@ impl App {
         }
     }
     fn connect(&mut self, source: Source) {
-        if self.browser.busy {
+        if self.browser.busy || self.browser.mounting {
+            return;
+        }
+        if let Some(mounted) = &self.browser.mount
+            && mounted.drive.source == source
+        {
+            self.browser.drives = vec![mounted.drive.clone()];
+            self.browser.active = 0;
+            self.load_panel();
             return;
         }
         self.browser.storage = Default::default();
@@ -480,7 +495,7 @@ impl App {
         self.browser.active = 0;
         self.start(source, None, Task::Probe);
     }
-    fn mount_card(&mut self, drive: Drive) {
+    fn mount_card(&mut self, drive: Drive, lease: Option<library::FinderLease>) {
         if self.browser.mounting || self.browser.mount.is_some() || self.shot.is_some() {
             return;
         }
@@ -488,7 +503,7 @@ impl App {
         self.browser.mount_error.clear();
         self.browser.mounting = true;
         self.background(move || {
-            Message::Mounted(mount::Mount::new(drive).map_err(|e| format!("{e:#}")))
+            Message::Mounted(mount::Mount::with_lease(drive, lease).map_err(|e| format!("{e:#}")))
         });
     }
     fn load_panel(&mut self) {
@@ -694,7 +709,7 @@ impl App {
                     self.browser.catalog = Some(result);
                 }
                 Message::Progress(s) => self.browser.status = s,
-                Message::Done(result) => {
+                Message::Done(result, lease) => {
                     self.support.event(Diagnostic::Complete(result.is_ok()));
                     self.browser.worker.take();
                     if self.browser.close_blocked {
@@ -840,7 +855,7 @@ impl App {
                                 && self.browser.sources.contains(&sd.source)
                                 && !self.browser.ejected
                             {
-                                self.mount_card(sd.clone());
+                                self.mount_card(sd.clone(), lease);
                             }
                             self.browser.drives = v;
                             if self.browser.drives.is_empty() {
@@ -1116,11 +1131,22 @@ impl App {
             p,
             pos2(label_x, y + 54.),
             Align2::LEFT_CENTER,
-            text,
+            &text,
             14.,
             MUTED,
             true,
         );
+        if text == "USB busy · Retry"
+            && let Some(source) = self.browser.failed_probe.clone()
+            && hit(
+                ui,
+                Rect::from_min_size(pos2(x, y + 43.), vec2(width - 14., 24.)),
+                "Retry USB connection",
+            )
+            .clicked()
+        {
+            self.connect(source);
+        }
         let top = side.top() + (side.height() * 0.236).clamp(146., 198.);
         let step = ((side.bottom() - top - 68.) / 6.).clamp(49., 100.);
         let mut chosen = heading.clicked().then_some(Panel::Model);

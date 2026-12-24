@@ -450,9 +450,16 @@ pub struct Mount {
     active: bool,
 }
 impl Mount {
+    #[cfg(test)]
     pub fn new(drive: Drive) -> Result<Self> {
+        Self::with_lease(drive, None)
+    }
+    pub fn with_lease(drive: Drive, lease: Option<library::FinderLease>) -> Result<Self> {
         ensure!(drive.is_sd(), "Choose the console’s microSD card");
-        let lease = library::FinderLease::acquire(&drive.source)?;
+        let lease = match lease {
+            Some(active) => Some(active),
+            None => library::FinderLease::acquire(&drive.source)?,
+        };
         if lease.is_some() {
             let cancel = Default::default();
             let progress = Progress {
@@ -677,6 +684,7 @@ fn connected_card() -> Result<()> {
         cancel: &flag,
         update: &|_| {},
     };
+    let lease = library::FinderLease::acquire(&source)?;
     let Output::Drives(drives) = library::perform(source.clone(), None, Task::Probe, &progress)?
     else {
         anyhow::bail!("No storage")
@@ -685,7 +693,7 @@ fn connected_card() -> Result<()> {
         .into_iter()
         .find(Drive::is_sd)
         .context("No SD volume")?;
-    let mut mount = Mount::new(sd.clone())?;
+    let mut mount = Mount::with_lease(sd.clone(), lease)?;
     if std::env::var_os("ORBIT_TEST_IDLE").is_some() {
         println!("Mounted. Waiting for camera discovery and Finder cache expiry.");
         std::thread::sleep(Duration::from_secs(14));

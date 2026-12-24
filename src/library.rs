@@ -1,5 +1,7 @@
 //! Serialize MTP operations. Reuse the session for a Finder mount, but always
 //! revalidate the selected storage and resolve paths on every request.
+#[cfg(target_os = "macos")]
+mod camera;
 mod inventory;
 pub mod manage;
 pub mod package;
@@ -41,6 +43,14 @@ impl Source {
     }
 }
 
+// Keep the hotplug monitor from reporting a temporary detach during recovery.
+#[cfg(target_os = "macos")]
+static RECONNECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn poll_sources() -> Result<Vec<Source>> {
+    #[cfg(target_os = "macos")]
+    let _guard = RECONNECT.lock().unwrap_or_else(|e| e.into_inner());
+    discover()
+}
 pub fn discover() -> Result<Vec<Source>> {
     let mut sources = Vec::new();
     for d in MtpDevice::list_devices()? {
@@ -636,9 +646,27 @@ pub fn perform(
                 ensure!(existing.source == source, "USB source changed");
                 existing
             } else {
-                let device = rt.block_on(MtpDevice::builder()
-                    .timeout(Duration::from_secs(15))
-                    .open_by_location(*location))
+                let open = || {
+                    rt.block_on(
+                        MtpDevice::builder()
+                            .timeout(Duration::from_secs(15))
+                            .open_by_location(*location),
+                    )
+                };
+                let opened = open();
+                #[cfg(target_os = "macos")]
+                let opened = if matches!(opened, Err(mtp_rs::mtp::Error::ExclusiveAccess))
+                    && matches!(task, Task::Probe)
+                    && drive.is_none()
+                    && state.owner.as_ref() == Some(&source)
+                    && camera::reconnect(&source, progress).is_some()
+                {
+                    progress.check()?;
+                    open()
+                } else {
+                    opened
+                };
+                let device = opened
                     .map_err(|err| {
                         #[cfg(target_os = "macos")]
                         if matches!(err, mtp_rs::mtp::Error::ExclusiveAccess) {
