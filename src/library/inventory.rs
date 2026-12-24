@@ -315,7 +315,9 @@ fn connected_storage() -> Result<()> {
     let Output::Storage(_, report) = perform(
         source,
         Some(drive),
-        Task::Storage(storage::Request::Scan(false)),
+        Task::Storage(storage::Request::Scan(
+            std::env::var_os("ORBIT_DEEP_SCAN").is_some(),
+        )),
         &p,
     )?
     else {
@@ -328,5 +330,59 @@ fn connected_storage() -> Result<()> {
     for (group, items) in &report.findings {
         println!("{group} · {}", items.len());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Read-only Switch 2 speed test and verified settings backup to temporary storage"]
+fn connected_settings() -> Result<()> {
+    let devices = discover()?
+        .into_iter()
+        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch 2"))
+        .collect::<Vec<_>>();
+    ensure!(devices.len() == 1, "Connect one Switch 2");
+    let source = devices[0].clone();
+    let cancel = Cancel::default();
+    let p = Progress {
+        cancel: &cancel,
+        update: &|_| {},
+    };
+    let Output::Drives(drives) = perform(source.clone(), None, Task::Probe, &p)? else {
+        bail!("No drives")
+    };
+    let drive = drives.into_iter().find(Drive::is_sd).context("No card")?;
+    let test = |op| perform(source.clone(), Some(drive.clone()), Task::Storage(op), &p);
+    let Output::StorageResult(speed) = test(storage::Request::Benchmark)? else {
+        bail!("No speed")
+    };
+    println!("{speed}");
+    let out = tempfile::tempdir()?;
+    test(storage::Request::Config(out.path().to_owned()))?;
+    let folder = fs::read_dir(out.path())?
+        .next()
+        .context("Missing backup")??
+        .path();
+    let Output::Review(plan) = perform(
+        source,
+        Some(drive),
+        Task::Package(package::Job::Settings(folder)),
+        &p,
+    )?
+    else {
+        bail!("No restore preview")
+    };
+    ensure!(
+        !plan.rows.is_empty()
+            && plan
+                .rows
+                .iter()
+                .all(|r| r.old == r.new && r.locked && !r.selected),
+        "Settings mismatch"
+    );
+    println!(
+        "Verified {} files via restore preview without applying changes",
+        plan.rows.len()
+    );
     Ok(())
 }

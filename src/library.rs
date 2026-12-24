@@ -1,5 +1,5 @@
-//! An MTP session is scoped to one operation. Always reopen the selected
-//! device and resolve the path again since handles can change on reconnect.
+//! Serialize MTP operations. Reuse the session for a Finder mount, but always
+//! revalidate the selected storage and resolve paths on every request.
 mod inventory;
 pub mod manage;
 pub mod package;
@@ -539,6 +539,56 @@ async fn operation(
     }
 }
 
+// Finder issues separate metadata and file reads. Closing the interface
+// between them lets Image Capture acquire it halfway through a copy.
+struct Session {
+    source: Source,
+    rt: tokio::runtime::Runtime,
+    device: MtpDevice,
+}
+impl Session {
+    fn close(self) -> Result<()> {
+        self.rt
+            .block_on(self.device.close())
+            .context("Session ended unexpectedly. Refresh before retrying.")
+    }
+}
+#[derive(Default)]
+struct LinkState {
+    owner: Option<Source>,
+    session: Option<Session>,
+}
+static USB: std::sync::Mutex<LinkState> = std::sync::Mutex::new(LinkState {
+    owner: None,
+    session: None,
+});
+pub struct FinderLease(Source);
+impl FinderLease {
+    pub fn acquire(source: &Source) -> Result<Option<Self>> {
+        if !cfg!(target_os = "macos") || matches!(source, Source::Local(_)) {
+            return Ok(None);
+        }
+        let mut state = USB.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            state.owner.is_none(),
+            "Eject the previous USB volume first."
+        );
+        state.owner = Some(source.clone());
+        Ok(Some(Self(source.clone())))
+    }
+}
+impl Drop for FinderLease {
+    fn drop(&mut self) {
+        let mut state = USB.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner.as_ref() == Some(&self.0) {
+            state.owner = None;
+            if let Some(session) = state.session.take() {
+                let _ = session.close();
+            }
+        }
+    }
+}
+
 pub fn perform(
     source: Source,
     drive: Option<Drive>,
@@ -555,37 +605,40 @@ pub fn perform(
     if let Task::Manage(changes, ..) = &mut task {
         rt.block_on(manage::prepare(changes, progress))?;
     }
-    // Most MTP responders allow one session at a time. Share that session
-    // boundary between Orbit's browser and all file-manager requests.
-    static USB: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _usb =
-        matches!(source, Source::Usb { .. }).then(|| USB.lock().unwrap_or_else(|e| e.into_inner()));
     progress.check()?;
-    rt.block_on(async {
-        match &source {
-            Source::Local(p) => {
-                let local = Drive {
-                    source: source.clone(),
-                    id: 0,
-                    title: source.label(),
-                    capacity: fs2::total_space(p)?,
-                    free: fs2::available_space(p)?,
-                    writable: !p.metadata()?.permissions().readonly(),
-                };
-                if let Some(old) = drive {
-                    ensure!(
-                        old.source == source && old.capacity == local.capacity,
-                        "Storage changed. Refresh the list."
-                    );
-                }
-                operation(Fs::Local(p), local, task, progress).await
+    match &source {
+        Source::Local(p) => {
+            let local = Drive {
+                source: source.clone(),
+                id: 0,
+                title: source.label(),
+                capacity: fs2::total_space(p)?,
+                free: fs2::available_space(p)?,
+                writable: !p.metadata()?.permissions().readonly(),
+            };
+            if let Some(old) = drive {
+                ensure!(
+                    old.source == source && old.capacity == local.capacity,
+                    "Storage changed. Refresh the list."
+                );
             }
-            Source::Usb { location, .. } => {
-                ensure!(discover()?.contains(&source), "USB device disconnected");
-                let device = MtpDevice::builder()
+            rt.block_on(operation(Fs::Local(p), local, task, progress))
+        }
+        Source::Usb { location, .. } => {
+            let mut state = USB.lock().unwrap_or_else(|e| e.into_inner());
+            progress.check()?;
+            ensure!(
+                state.owner.as_ref().is_none_or(|s| s == &source),
+                "Eject the mounted USB volume first."
+            );
+            ensure!(discover()?.contains(&source), "USB device disconnected");
+            let session = if let Some(existing) = state.session.take() {
+                ensure!(existing.source == source, "USB source changed");
+                existing
+            } else {
+                let device = rt.block_on(MtpDevice::builder()
                     .timeout(Duration::from_secs(15))
-                    .open_by_location(*location)
-                    .await
+                    .open_by_location(*location))
                     .map_err(|err| {
                         #[cfg(target_os = "macos")]
                         if matches!(err, mtp_rs::mtp::Error::ExclusiveAccess) {
@@ -595,7 +648,14 @@ pub fn perform(
                         }
                         anyhow::Error::new(err).context("Cannot open USB. Check the data cable and USB file mode, then retry.")
                     })?;
-                let result = async {
+                Session {
+                    source: source.clone(),
+                    rt,
+                    device,
+                }
+            };
+            let device = &session.device;
+            let result = session.rt.block_on(async {
                     if let Task::Manage(changes,..)=&task
                         && changes.iter().any(|c|c.current.is_some()&&!matches!(c.action,manage::Action::Backup|manage::Action::Remove)){
                         ensure!(device.supports_rename(),"This USB service cannot safely swap files. Use a card reader or local backup.");
@@ -639,15 +699,18 @@ pub fn perform(
                         bail!("Storage changed. Reconnect and refresh.")
                     };
                     operation(Fs::Remote(storage), now, task, progress).await
+                });
+            if state.owner.is_some() && result.is_ok() {
+                state.session = Some(session);
+            } else {
+                let closed = session.close();
+                if result.is_ok() {
+                    closed?;
                 }
-                .await;
-                let close = device.close().await;
-                let out = result?;
-                close.context("Session ended unexpectedly. Refresh before retrying.")?;
-                Ok(out)
             }
+            result
         }
-    })
+    }
 }
 
 #[cfg(test)]

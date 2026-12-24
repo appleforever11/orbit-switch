@@ -130,6 +130,11 @@ pub(super) fn category(path: &str) -> &'static str {
         "Other"
     }
 }
+// A single extracted game can contain thousands of USB objects per directory.
+// Leave that subtree available in Files and on mounted cards.
+fn skip_usb_tree(remote: bool, logical: &str) -> bool {
+    remote && logical.eq_ignore_ascii_case("switch/kaidump/dumps")
+}
 fn protected(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -313,6 +318,11 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             let path = format!("{rel}{}", entry.name);
             let lower = format!("{logical}{}", entry.name.to_lowercase());
             if entry.folder {
+                if skip_usb_tree(matches!(fs, Fs::Remote(_)), &lower) {
+                    r.skipped += 1;
+                    r.add("Large archives · scan with a card reader", path);
+                    continue;
+                }
                 if depth >= 64
                     || entry.id.is_some_and(|id| !seen.insert(id))
                     || protected(&entry.name)
@@ -591,10 +601,33 @@ async fn benchmark(fs: &Fs<'_>, drive: &Drive, p: &Progress<'_>) -> Result<Strin
             speed(32 * CHUNK as u64, start)
         ));
     }
-    let (dir, e) = scan(fs, drive, false, p)
-        .await?
-        .sample
-        .context("No accessible NRO for a read test")?;
+    let (dir, e) = if matches!(fs, Fs::Remote(_)) {
+        let root = resolve(fs, &manage::app_root(fs)).await?;
+        let apps = inventory::scan(fs, root, &[], p).await?;
+        let app = apps
+            .iter()
+            .max_by_key(|app| app.size)
+            .context("No accessible NRO for a read test")?;
+        let mut parts = app
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let name = parts.pop().context("Missing name")?;
+        let dir = resolve(fs, &parts).await?;
+        let entry = list(fs, &dir)
+            .await?
+            .into_iter()
+            .find(|e| e.name == name && !e.folder)
+            .context("App changed")?;
+        (dir, entry)
+    } else {
+        scan(fs, drive, false, p)
+            .await?
+            .sample
+            .context("No accessible NRO for a read test")?
+    };
     let t = Instant::now();
     inventory::checksum(fs, &dir, &e, p).await?;
     Ok(format!(
@@ -691,6 +724,18 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_exclude_extracted_dump_tree_on_usb() {
+        assert!(skip_usb_tree(true, "switch/KaiDump/dumps"));
+        for path in [
+            "switch/kaidump",
+            "switch/kaidump/dumps-backup",
+            "switch/other/dumps",
+        ] {
+            assert!(!skip_usb_tree(true, path));
+        }
+        assert!(!skip_usb_tree(false, "switch/KaiDump/dumps"));
+    }
     #[test]
     fn diagnostics_and_backup() -> Result<()> {
         let card = tempfile::tempdir()?;

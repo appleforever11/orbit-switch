@@ -58,7 +58,7 @@ Open **Homebrew** with a console in MTP mode, a mounted card, a local SD backup,
 
 ## Storage and maintenance
 
-Open **Storage** with an MTP microSD volume, mounted card or local backup. Select the root of the card for the broadest coverage. **Scan storage** reads visible files and groups their sizes. **Duplicates & dependencies** compares SHA-256 for files with matching sizes and checks NRO images for references to ten known shared library names when scanning the card root. A reference can be optional. Verify publisher requirements before adding libraries. Repeated files can be intentional. Orbit leaves them in place.
+Open **Storage** with an MTP microSD volume, mounted card or local backup. Select the root of the card for the broadest coverage. **Scan storage** reads visible files and groups their sizes. USB analysis skips the extracted KaiDump archive tree, which can stall MTP during directory enumeration. A card reader includes it. File transfers are unaffected. **Duplicates & dependencies** compares SHA-256 for files with matching sizes and checks NRO images for references to ten known shared library names when scanning the card root. A reference can be optional. Verify publisher requirements before adding libraries. Repeated files can be intentional. Orbit leaves them in place.
 
 - **Findings** flags files of at least 100 MB, empty directories, app folders without an NRO, invalid NRO headers, possible interrupted transfers and selected missing resources from known package layouts. **Save report** exports a local JSON snapshot. These checks cannot measure physical flash wear.
 - **Settings** exports recognized configuration files to a new folder with a verified SHA-256 manifest. Choose a private location outside the scanned folder.

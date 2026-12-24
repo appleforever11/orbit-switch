@@ -445,12 +445,27 @@ impl Drop for Bridge {
 pub struct Mount {
     pub drive: Drive,
     _bridge: Bridge,
+    lease: Option<library::FinderLease>,
     path: PathBuf,
     active: bool,
 }
 impl Mount {
     pub fn new(drive: Drive) -> Result<Self> {
         ensure!(drive.is_sd(), "Choose the console’s microSD card");
+        let lease = library::FinderLease::acquire(&drive.source)?;
+        if lease.is_some() {
+            let cancel = Default::default();
+            let progress = Progress {
+                cancel: &cancel,
+                update: &|_| {},
+            };
+            library::perform(
+                drive.source.clone(),
+                Some(drive.clone()),
+                Task::List(vec![]),
+                &progress,
+            )?;
+        }
         let bridge = Bridge::start(drive.clone())?;
         #[cfg(target_os = "macos")]
         let path = {
@@ -494,6 +509,7 @@ impl Mount {
         Ok(Self {
             drive,
             _bridge: bridge,
+            lease,
             path,
             active: true,
         })
@@ -536,6 +552,7 @@ impl Mount {
             );
         }
         self.active = false;
+        self.lease.take();
         Ok(())
     }
 }
@@ -669,6 +686,10 @@ fn connected_card() -> Result<()> {
         .find(Drive::is_sd)
         .context("No SD volume")?;
     let mut mount = Mount::new(sd.clone())?;
+    if std::env::var_os("ORBIT_TEST_IDLE").is_some() {
+        println!("Mounted. Waiting for camera discovery and Finder cache expiry.");
+        std::thread::sleep(Duration::from_secs(14));
+    }
     let from_mount = std::fs::read(mount.path.join("switch/OrbitLink/OrbitLink.nro"))?;
     let tmp = tempfile::tempdir()?;
     let folder = vec!["switch".to_owned(), "OrbitLink".to_owned()];

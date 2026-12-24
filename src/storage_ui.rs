@@ -45,6 +45,12 @@ impl App {
                 confirm=Some((Request::Eject,format!("Eject {}? Close open files on this volume first.",root.display())));
             }
         });
+        if matches!(d.source, Source::Usb { .. }) {
+            note(
+                ui,
+                "USB scans skip extracted KaiDump archives. Use a card reader to include them. File transfers are unaffected.",
+            );
+        }
         if !v.message.is_empty() {
             ui.colored_label(OK, &v.message);
         }
