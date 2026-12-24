@@ -536,6 +536,12 @@ impl App {
         {
             self.mount_card(sd, None);
         }
+        #[cfg(target_os = "macos")]
+        if self.browser.mount.is_none()
+            && (!self.browser.mount_error.is_empty() || self.panel == Some(Panel::Link))
+        {
+            self.finder_setup(ui);
+        }
         if !self.browser.mount_error.is_empty() {
             note(ui, self.browser.mount_error.clone());
         }
@@ -551,6 +557,8 @@ impl App {
                 );
             });
         });
+        #[cfg(target_os = "macos")]
+        self.finder_setup(ui);
         ui.add_space(6.);
         for (heading, body, button, target) in [
             (

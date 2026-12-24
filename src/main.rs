@@ -1,5 +1,7 @@
 mod colors;
 mod decals;
+#[cfg(target_os = "macos")]
+mod finder;
 mod glass;
 mod homebrew;
 mod icons;
@@ -83,6 +85,7 @@ impl Panel {
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
+    finder_intro: bool,
     folders: Vec<PathBuf>,
     notifications: bool,
     daily: bool,
@@ -98,6 +101,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            finder_intro: false,
             folders: vec![],
             notifications: false,
             daily: false,
@@ -149,6 +153,8 @@ impl Settings {
 }
 
 enum Message {
+    #[cfg(target_os = "macos")]
+    Finder(finder::Status),
     Archive(String, String, Result<String, String>),
     SavedArchive(String),
     Backups(Result<Vec<library::manage::Snapshot>, String>),
@@ -206,6 +212,8 @@ struct Browser {
 }
 
 struct App {
+    #[cfg(target_os = "macos")]
+    finder: finder::Setup,
     support: support::Support,
     #[cfg(target_os = "macos")]
     updater: Option<updater::Updater>,
@@ -294,6 +302,8 @@ impl App {
             prefs.lighting = 1;
         }
         let mut app = Self {
+            #[cfg(target_os = "macos")]
+            finder: Default::default(),
             support: support::Support::new(shot.is_some()),
             #[cfg(target_os = "macos")]
             updater: if shot.is_none() {
@@ -567,6 +577,8 @@ impl App {
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                #[cfg(target_os = "macos")]
+                Message::Finder(status) => self.finder_result(status),
                 Message::Report(accepted) => self.support.finished(accepted),
                 Message::Devices(Ok(list)) => {
                     self.support.event(Diagnostic::Discovery(true));
@@ -1509,6 +1521,8 @@ impl eframe::App for App {
             self.support.active();
         }
         self.process();
+        #[cfg(target_os = "macos")]
+        self.finder_tick();
         if self.prefs.daily
             && self.shot.is_none()
             && !self.browser.fetching
@@ -1603,6 +1617,17 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--verify-finder")
+    {
+        println!(
+            "Finder extension: {:?}",
+            objc2::rc::autoreleasepool(|_| finder::status())
+        );
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if std::env::args_os()
         .nth(1)
