@@ -212,7 +212,7 @@ async fn apply(
             );
             if let Action::Verified(pkg, _) = &change.action {
                 ensure!(
-                    pkg.matches(app) && pkg.identity(&title),
+                    pkg.matches(app) && (pkg.identity(&title) || !pkg.curated),
                     "Unconfirmed application identity"
                 )
             }
@@ -338,9 +338,21 @@ pub(super) async fn prepare(changes: &mut [Change], p: &Progress<'_>) -> Result<
             let (title, version) = inventory::inspect(&temp, &dir, &entry)
                 .await?
                 .context("Missing NRO metadata")?;
-            ensure!(pkg.identity(&title), "Wrong application in download");
-            if semver::Version::parse(pkg.version.trim_start_matches('v'))
-                .is_ok_and(|v| v.pre.is_empty())
+            if !pkg.curated {
+                // The community project, asset name and archive member are pinned.
+                // An update additionally has to identify the existing app by embedded title.
+                if let Some(old) = &c.current {
+                    ensure!(
+                        !title.is_empty() && old.title.eq_ignore_ascii_case(&title),
+                        "Installed app and download have different identities"
+                    );
+                }
+            } else {
+                ensure!(pkg.identity(&title), "Wrong application in download");
+            }
+            if pkg.curated
+                && semver::Version::parse(pkg.version.trim_start_matches('v'))
+                    .is_ok_and(|v| v.pre.is_empty())
             {
                 ensure!(
                     version.trim_start_matches('v') == pkg.version.trim_start_matches('v'),
@@ -643,6 +655,89 @@ mod tests {
     }
     #[test]
     #[ignore = "downloads catalog NROs into disposable storage"]
+    fn live_community_install() -> Result<()> {
+        let sd = tempfile::tempdir()?;
+        fs::create_dir(sd.path().join("switch"))?;
+        let source = Source::Local(sd.path().into());
+        let flag = Cancel::default();
+        let p = Progress {
+            cancel: &flag,
+            update: &|_| {},
+        };
+        let packages: Vec<_> = crate::homebrew::catalog()?
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    p.title,
+                    "Hozon"
+                        | "KaiPhotos"
+                        | "KaiReader"
+                        | "NS2xUSBDirect"
+                        | "SDBench NX2"
+                        | "ShareBridge"
+                        | "Switch 2 Display"
+                )
+            })
+            .collect();
+        assert_eq!(packages.len(), 7);
+        let mut catalog = packages.clone();
+        let mut failures = vec![];
+        for pkg in packages {
+            let title = pkg.title;
+            println!("Checking {title}");
+            if title == "SDBench NX2" {
+                let archive = sd.path().join("check.zip");
+                pkg.save_archive(&archive, &p)?;
+                assert_eq!(digest(&archive)?, pkg.asset.sha256);
+            }
+            let verified = VerifiedCount::default();
+            let change = Change {
+                current: None,
+                action: Action::Release(pkg),
+            };
+            if let Err(err) = perform(
+                source.clone(),
+                None,
+                Task::Manage(vec![change], false, verified.clone()),
+                &p,
+            ) {
+                failures.push(format!("{title} {err:#}"));
+            } else {
+                assert_eq!(verified.load(Ordering::Acquire), 1);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        for pkg in &mut catalog {
+            pkg.recall_archive();
+        }
+        let Output::Folder(f) =
+            perform(source.clone(), None, Task::Inventory(catalog.clone()), &p)?
+        else {
+            bail!("Missing inventory")
+        };
+        let apps = f.installed.unwrap();
+        assert_eq!(apps.len(), 7);
+        let mut changes = vec![];
+        for app in apps {
+            let pkg = catalog.iter().find(|pkg| pkg.matches(&app)).unwrap();
+            assert_eq!(pkg.status(&app), "Up to date", "{}", app.title);
+            changes.push(Change {
+                current: Some(app),
+                action: Action::Release(pkg.clone()),
+            });
+        }
+        let verified = VerifiedCount::default();
+        perform(
+            source,
+            None,
+            Task::Manage(changes, false, verified.clone()),
+            &p,
+        )?;
+        assert_eq!(verified.load(Ordering::Acquire), 7);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "downloads catalog NROs into disposable storage"]
     fn live_install() -> Result<()> {
         let sd = tempfile::tempdir()?;
         fs::create_dir(sd.path().join("switch"))?;
@@ -652,7 +747,10 @@ mod tests {
             cancel: &flag,
             update: &|_| {},
         };
-        let packages = crate::homebrew::catalog()?;
+        let packages: Vec<_> = crate::homebrew::catalog()?
+            .into_iter()
+            .filter(|p| p.curated)
+            .collect();
         assert_eq!(packages.len(), 11);
         let mut existing = vec![];
         let catalog = packages.clone();

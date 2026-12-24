@@ -41,18 +41,30 @@ On first launch, choose **Don’t Share** or **Share** for optional usage counts
 
 [See the privacy choices](docs/screenshots/privacy.jpg) · [Install Orbit Link](companion/README.md)
 
-## Homebrew Manager in 0.3.1
+## Homebrew Manager in 1.0.x development
 
 Open **Homebrew** with a console in MTP mode, a mounted card, a local SD backup, or the `switch` folder itself. Orbit reads names, icons and versions from `/switch` and one directory below. Scans work offline. Choose **Rescan** after changing files outside Orbit.
 
 1. Select the Switch 2 model for local folders. Choose **Check for updates** to fetch public Brewstore metadata on the computer. The console can stay offline. Orbit streams matching NROs to check SHA-256 locally. An exact match counts as up to date even if the embedded version differs. Different builds with the same version need review.
-2. Choose **Update** on an app or **Update all** for unambiguous newer versions. Review the paths and releases. Custom versions and ambiguous matches need manual review. **Discover** offers eleven curated Switch 2 projects. Only the NRO is installed, including the Switch 2 NRO inside Sphaira’s archive. Install additional assets separately if needed.
+2. **Discover** searches the [Brewstore catalog](https://github.com/HerXayah/brewstore-repo) by title, publisher, description or asset. The bundled index maps 146 projects, including 11 curated projects. It identifies 81 standalone executables and 52 main executables inside ZIPs. The other 13 link to the publisher for manual setup. Live availability depends on the release metadata. A mapping doesn't establish compatibility or guarantee an install.
+   - **Update all** selects unique, newer stable matches with a recognized title. Community apps also require a standalone release at the expected location. Review other builds individually. A changed community archive or standalone file at the same version requires a new index entry. Newer stable versions can use the same publisher and asset name.
+   - **Check ZIP** downloads a selected archive and compares the installed file with the main executable inside it. Orbit remembers the verified executable checksum for the session. **Discover → Details → Save complete ZIP** saves the verified archive to a new file on your computer.
+   - Orbit installs the selected NRO only. Check publisher instructions for required plugins, assets or additional steps. An up-to-date result covers the executable only.
 3. **Keep a backup** starts checked. Leave it checked to restore the previous NRO from **Backups**. Clear it to discard temporary copies after successful completion. After an error, inspect the recovery location in the message and rescan. Completed updates in a batch stay installed.
 4. Orbit checks download sizes and SHA-256 against the catalog, stages replacements and verifies copies before switching filenames. USB replacements require rename support. Use a card reader if the USB service cannot rename files. Avoid editing the same files in Finder while updating.
 5. The verification summary shows which final files matched their installation source, any unverified items and how many verified changes retained a backup. A checksum confirms file contents. It cannot confirm runtime compatibility.
 6. **Actions** supports manual replacement, backup, reinstall for matched releases and uninstall. Uninstall backs up and removes only the NRO. Settings, saves and plugins stay in place. Backups are local to the computer. Check the selected destination before restoring.
 
 **File Transfer** accepts files and folders. A folder upload skips hidden entries and refuses links and protected names. Pause takes effect between files. Retry checks existing uploads byte for byte and stops at conflicts. If a USB disconnect leaves a partial file, inspect it before retrying. File counts, speed and time estimates are for the current queue and phase. History and pending retries last for the session. Completion notifications are optional.
+
+## Storage and maintenance
+
+Open **Storage** with an MTP microSD volume, mounted card or local backup. Select the root of the card for the broadest coverage. **Scan storage** reads visible files and groups their sizes. **Find duplicates** also compares SHA-256 for files with matching sizes. Repeated files can be intentional. Orbit leaves them in place.
+
+- **Findings** flags files of at least 100 MB, empty directories, app folders without an NRO, invalid NRO headers, possible interrupted transfers and selected missing resources from known package layouts. **Save report** exports a local JSON snapshot. These checks cannot measure physical flash wear.
+- **Settings** exports recognized configuration files to a new folder with a verified SHA-256 manifest. Choose a private location outside the scanned folder.
+- **Mac metadata** previews recognized Finder and AppleDouble files on local storage. Select individual files and confirm to move them into Metadata Recovery in Orbit's application support folder. Orbit checks the recovery copies before removing originals. Hidden system directories are excluded.
+- **Speed test** uses a temporary 32 MiB file on writable local storage. On MTP it measures read and checksum throughput using an existing NRO. Results include caching and processing time. Close open files before ejecting a mounted card.
 
 ## Updates
 

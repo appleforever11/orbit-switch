@@ -27,7 +27,7 @@ pub const PROJECTS: [(&str, &str, &str); 6] = [
     ),
 ];
 
-fn primary(ui: &mut Ui, label: &str) -> bool {
+pub(super) fn primary(ui: &mut Ui, label: &str) -> bool {
     ui.add(
         Button::new(RichText::new(label).color(BG).font(bold(14.)))
             .fill(INK)
@@ -780,10 +780,23 @@ impl App {
             .filter(|_| switch2)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let matching = |app: &homebrew::Installed| catalog.iter().find(|pkg| pkg.matches(app));
+        let mut check_archive = None;
+        let mut save_archive = None;
+        let matching = |app: &homebrew::Installed| {
+            let exact = catalog
+                .iter()
+                .find(|p| p.executable_sha256.is_some() && p.executable_sha256 == app.checksum);
+            exact.or_else(|| {
+                let mut candidates = catalog.iter().filter(|p| p.matches(app));
+                let first = candidates.next()?;
+                candidates.next().is_none().then_some(first)
+            })
+        };
         let automatic = |app: &homebrew::Installed| {
             matching(app).filter(|pkg| {
-                pkg.status(app) == "Update available"
+                (pkg.curated
+                    || (!pkg.archive() && pkg.destination().eq_ignore_ascii_case(&app.path)))
+                    && pkg.status(app) == "Update available"
                     && apps.iter().filter(|other| pkg.matches(other)).count() == 1
             })
         };
@@ -821,7 +834,7 @@ impl App {
             note(
                 ui,
                 format!(
-                    "{} installed · {compared} comparable · {count} ready to update · {} supported projects",
+                    "{} installed · {compared} comparable · {count} for Update all · {} catalog entries",
                     apps.len(),
                     catalog.len()
                 ),
@@ -834,9 +847,29 @@ impl App {
         );
         let query = self.browser.query.trim().to_lowercase();
         let section = self.browser.section;
+        if section == 1 && !catalog.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in ["All", "Curated", "Standalone NRO", "ZIP", "Manual"]
+                    .iter()
+                    .enumerate()
+                {
+                    ui.selectable_value(&mut self.browser.discover_filter, i as u8, *label);
+                }
+            });
+            note(
+                ui,
+                format!(
+                    "{} catalog entries · {} executable routes · {} manual. ZIP installs copy only the primary NRO.",
+                    catalog.len(),
+                    catalog.iter().filter(|p| p.enabled()).count(),
+                    catalog.iter().filter(|p| !p.enabled()).count()
+                ),
+            );
+        }
+        let filter = self.browser.discover_filter;
         let mut shown = 0;
         ScrollArea::vertical()
-            .id_salt(("manager", section))
+            .id_salt(("manager", section,filter,&query))
             .max_height((ui.ctx().content_rect().height() - 495.).clamp(170., 380.))
             .show(ui, |ui| {
                 if section == 3 {
@@ -878,31 +911,46 @@ impl App {
                 } else if section == 1 {
                     for pkg in catalog
                         .iter()
-                        .filter(|pkg| pkg.title.to_lowercase().contains(&query))
+                        .filter(|pkg|match filter{1=>pkg.curated,2=>pkg.enabled()&&!pkg.archive(),3=>pkg.enabled()&&pkg.archive(),4=>!pkg.enabled(),_=>true})
+                        .filter(|pkg|[pkg.title,pkg.repo,pkg.asset.author.as_str(),pkg.asset.asset.as_str(),pkg.asset.description.as_str()].iter().any(|s|s.to_lowercase().contains(&query)))
                     {
                         shown += 1;
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(pkg.title);
                             ui.label(&pkg.version);
-                            ui.label(units(pkg.asset.size));
+                            if pkg.asset.size>0{ui.label(units(pkg.asset.size));}
                             if apps
                                 .iter()
                                 .any(|a| pkg.matches(a) || pkg.identity(&a.title))
                             {
                                 ui.colored_label(SKY, "Detected");
-                            } else if writable && ui.button("Install…").clicked() {
+                            } else if writable && pkg.enabled() && ui.button(if pkg.curated{"Install…"}else{"Review NRO…"}).clicked() {
                                 changes.push(Change {
                                     current: None,
                                     action: Action::Release(pkg.clone()),
                                 });
                             }
                             ui.hyperlink_to(
-                                "Release notes ↗",
-                                format!("https://github.com/{}/releases", pkg.repo),
+                                "Publisher ↗",pkg.website(),
                             );
                         });
-                        note(ui, format!("{} · Switch 2 NRO only", pkg.repo));
+                        note(ui,format!("{} · {}",pkg.repo,pkg.details()));
+                        ui.push_id(pkg.repo,|ui|{ui.collapsing("Details",|ui|{
+                            ui.label(&pkg.asset.description);
+                            note(ui,format!("Author · {}",pkg.asset.author));
+                            if pkg.enabled(){
+                                note(ui,format!("Target · {}",pkg.destination()));
+                                if pkg.archive(){
+                                    note(ui,format!("ZIP member · {}",pkg.member()));
+                                    if ui.add_enabled(!self.browser.fetching, Button::new("Save complete ZIP…")).on_hover_text("Save the verified archive on this computer for manual asset setup.").clicked()
+                                        && let Some(path)=FileDialog::new().set_file_name(&pkg.asset.asset).save_file(){
+                                        save_archive=Some((pkg.clone(),path));
+                                    }
+                                }
+                            }
+                            ui.label(format!("Release SHA-256 · {}",pkg.asset.sha256));
+                        });});
                     }
                 } else {
                     let mut rows = apps.iter().collect::<Vec<_>>();
@@ -963,10 +1011,12 @@ impl App {
                                         if let Some(pkg) = package {
                                             ui.hyperlink_to(
                                                 format!("{} ↗", pkg.version),
-                                                format!("https://github.com/{}/releases", pkg.repo),
+                                                pkg.website(),
                                             );
-                                            if writable
-                                                && pkg.identity(&app.title)
+                                            if pkg.enabled() && pkg.archive() && pkg.executable_sha256.is_none() &&
+                                                ui.add_enabled(!self.browser.fetching,Button::new("Check ZIP")).on_hover_text(format!("Download {} on this computer and compare the embedded executable.",units(pkg.asset.size))).clicked(){check_archive=Some(pkg.clone());}
+                                            if writable && pkg.enabled()
+                                                && (pkg.identity(&app.title)||!pkg.curated)
                                                 && status != "Up to date"
                                                 && ui
                                                     .button(if status == "Update available" {
@@ -991,7 +1041,7 @@ impl App {
                                     }
                                     if let Some(pkg) = package
                                         && writable
-                                        && pkg.identity(&app.title)
+                                        && pkg.enabled() && (pkg.identity(&app.title)||!pkg.curated)
                                         && ui.button("Install catalog release…").clicked()
                                     {
                                         ui.close();
@@ -1047,6 +1097,35 @@ impl App {
         }
         if files {
             self.run(Task::List(list.path.clone()));
+        }
+        if let Some((pkg, path)) = save_archive {
+            self.browser.fetching = true;
+            self.background(move || {
+                let cancel = Default::default();
+                let p = Progress {
+                    cancel: &cancel,
+                    update: &|_| {},
+                };
+                Message::SavedArchive(match pkg.save_archive(&path, &p) {
+                    Ok(()) => format!("Verified ZIP saved to {}", path.display()),
+                    Err(e) => format!("Could not save ZIP · {e:#}"),
+                })
+            });
+        }
+        if let Some(pkg) = check_archive {
+            self.browser.fetching = true;
+            self.background(move || {
+                let cancel = Default::default();
+                let p = Progress {
+                    cancel: &cancel,
+                    update: &|_| {},
+                };
+                let result = pkg
+                    .download(&p)
+                    .and_then(|file| manage::digest(file.path()))
+                    .map_err(|e| format!("{e:#}"));
+                Message::Archive(pkg.asset.sha256.clone(), pkg.member().to_owned(), result)
+            });
         }
         if check {
             self.browser.catalog = None;
@@ -1237,13 +1316,19 @@ impl App {
                 for c in changes.iter() {
                     ui.label(c.label());
                     if let Action::Release(pkg) = &c.action {
-                        ui.hyperlink_to(
-                            format!("{} · {} · Release notes ↗", pkg.repo, units(pkg.asset.size)),
-                            format!(
-                                "https://github.com/{}/releases/tag/{}",
-                                pkg.repo, pkg.version
-                            ),
-                        );
+                        ui.hyperlink_to(format!("{} · Publisher ↗", pkg.repo), pkg.website());
+                        if !pkg.curated {
+                            ui.colored_label(Color32::LIGHT_YELLOW,"Community release. Confirm compatibility and any extra requirements with the publisher.");
+                        }
+                        if pkg.archive() {
+                            note(
+                                ui,
+                                format!(
+                                    "Only {} will be installed. Other assets and plugins need separate setup.",
+                                    pkg.member()
+                                ),
+                            );
+                        }
                     }
                     if let Some(old) = &c.current {
                         note(
@@ -1299,14 +1384,27 @@ impl App {
                 {
                     note(
                         ui,
-                        "Orbit downloads the Switch 2 release from GitHub and checks the catalog SHA-256. Confirm your console and build are compatible.",
+                        "Orbit downloads the Switch 2 release from its publisher and checks the catalog SHA-256. Confirm your console and build are compatible.",
                     );
                 }
             } else {
-                note(
-                    ui,
-                    "Only new files are created. Orbit reads the copy back to check it.",
-                );
+                if let Task::Storage(ref op) = task {
+                    label = "Confirm";
+                    if let library::storage::Request::Quarantine(items) = op {
+                        note(
+                            ui,
+                            "Each selected file is backed up and checked before removal. Other hidden files stay untouched.",
+                        );
+                        for item in items {
+                            ui.label(&item.path);
+                        }
+                    }
+                } else {
+                    note(
+                        ui,
+                        "Only new files are created. Orbit reads the copy back to check it.",
+                    );
+                }
             }
             ui.horizontal(|ui| {
                 if primary(ui, label) {
@@ -1359,6 +1457,7 @@ impl App {
                 note(ui,format!("{}    ·    {space}    ·    {}",brief(d.name(),24),if d.writable{"Read & write"}else{"Read only"}));
             });
             if d.capacity>0{ui.add(ProgressBar::new(1.-(d.free as f32/d.capacity as f32).clamp(0.,1.)).fill(SKY).desired_height(4.));}
+            if panel==Panel::Storage{self.storage_panel(ui,&d);return;}
             if panel==Panel::Backups{note(ui,"Copy previously exported saves to this computer. Use JKSV or Checkpoint on the console to export them first.");}
             if panel==Panel::Apps {
                 if self.browser.listing.as_ref().is_some_and(|f|f.installed.is_some()){

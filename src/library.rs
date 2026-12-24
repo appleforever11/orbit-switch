@@ -3,6 +3,7 @@
 mod inventory;
 pub mod manage;
 pub mod queue;
+pub mod storage;
 use crate::transfer::{CHUNK, Upload, add_app, meter, upload_new, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageId};
@@ -153,6 +154,7 @@ pub struct Listing {
 }
 #[derive(Clone, Debug)]
 pub enum Task {
+    Storage(storage::Request),
     Queue(queue::Batch),
     Manage(Vec<manage::Change>, bool, manage::VerifiedCount),
     Inventory(Vec<crate::homebrew::Package>),
@@ -165,6 +167,9 @@ pub enum Task {
 }
 #[derive(Debug)]
 pub enum Output {
+    Storage(Drive, Box<storage::Report>),
+    StorageResult(String),
+    Ejected,
     Drives(Vec<Drive>),
     Folder(Listing),
     Saved(String),
@@ -187,7 +192,7 @@ enum Fs<'a> {
     Local(&'a Path),
     Remote(&'a Storage),
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Folder {
     local: PathBuf,
     parent: Option<ObjectHandle>,
@@ -381,6 +386,7 @@ async fn operation(
 ) -> Result<Output> {
     progress.check()?;
     match task {
+        Task::Storage(req) => storage::run(&fs, drive, req, progress).await,
         Task::Manage(changes, keep, verified) => {
             if keep {
                 manage::run(&fs, &drive, &changes, &manage::vault(), &verified, progress).await

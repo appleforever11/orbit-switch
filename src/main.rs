@@ -10,6 +10,7 @@ mod mount;
 mod panels;
 mod render;
 mod service;
+mod storage_ui;
 mod support;
 mod transfer;
 mod ui;
@@ -43,6 +44,7 @@ enum Panel {
     About,
     Model,
     Transfer,
+    Storage,
     Album,
     Apps,
     Backups,
@@ -59,6 +61,7 @@ impl Panel {
             Self::Welcome => "Getting started",
             Self::Support => "Help & feedback",
             Self::Model => "Choose a console",
+            Self::Storage => "Storage & maintenance",
             Self::Transfer => "File transfer",
             Self::Album => "Captures",
             Self::Apps => "Homebrew",
@@ -72,7 +75,7 @@ impl Panel {
     fn uses_files(self) -> bool {
         matches!(
             self,
-            Self::Transfer | Self::Album | Self::Apps | Self::Backups
+            Self::Storage | Self::Transfer | Self::Album | Self::Apps | Self::Backups
         )
     }
 }
@@ -134,6 +137,8 @@ impl Settings {
 }
 
 enum Message {
+    Archive(String, String, Result<String, String>),
+    SavedArchive(String),
     Backups(Result<Vec<library::manage::Snapshot>, String>),
     Catalog(Result<Vec<homebrew::Package>, String>),
     Report(bool),
@@ -154,6 +159,8 @@ struct Verification {
 }
 #[derive(Default)]
 struct Browser {
+    storage: storage_ui::View,
+    discover_filter: u8,
     worker: Option<thread::JoinHandle<()>>,
     close_blocked: bool,
     verification: Option<Verification>,
@@ -332,6 +339,7 @@ impl App {
                 app.apart = true;
                 app.gap = 28.;
             }
+            "storage" => app.open(Panel::Storage),
             "files" => app.open(Panel::Transfer),
             "homebrew" => app.open(Panel::Apps),
             "updates" if app.shot.is_some() && !offline => {
@@ -344,6 +352,12 @@ impl App {
             "colors" => app.open(Panel::Colors),
             "scene" => app.open(Panel::Scene),
             _ => {}
+        }
+        if offline
+            && view == "storage"
+            && let Some(root) = std::env::var_os("ORBIT_STORAGE_FIXTURE")
+        {
+            app.connect(Source::Local(root.into()));
         }
         if app.shot.is_none() && app.support.consent.is_none() {
             app.welcome_pending = true;
@@ -376,6 +390,7 @@ impl App {
             }
         }
         self.support.event(Diagnostic::Begin(match task {
+            Task::Storage(_) => "Storage diagnostics started",
             Task::Manage(..) => "Homebrew management started",
             Task::Inventory(_) => "Directory read started",
             Task::Probe => "Storage connection started",
@@ -388,7 +403,8 @@ impl App {
         self.browser.busy = true;
         self.browser.can_stop = matches!(
             task,
-            Task::Queue(_)
+            Task::Storage(_)
+                | Task::Queue(_)
                 | Task::Manage(..)
                 | Task::Inventory(_)
                 | Task::Export(..)
@@ -396,6 +412,7 @@ impl App {
                 | Task::Install(_)
         );
         self.browser.status = match task {
+            Task::Storage(_) => "Checking storage…",
             Task::Manage(..) => "Preparing homebrew changes…",
             Task::Inventory(_) => "Scanning homebrew…",
             Task::Probe => "Connecting…",
@@ -425,8 +442,11 @@ impl App {
     }
     fn run(&mut self, mut task: Task) {
         if let Task::Inventory(packages) = &mut task
-            && let Some(Ok(catalog)) = &self.browser.catalog
+            && let Some(Ok(catalog)) = &mut self.browser.catalog
         {
+            for pkg in catalog.iter_mut() {
+                pkg.recall_archive();
+            }
             packages.clone_from(catalog);
             self.browser.needs_check = false;
         }
@@ -438,6 +458,7 @@ impl App {
         if self.browser.busy {
             return;
         }
+        self.browser.storage = Default::default();
         self.browser.listing = None;
         self.browser.drives.clear();
         self.browser.active = 0;
@@ -456,6 +477,16 @@ impl App {
     }
     fn load_panel(&mut self) {
         self.browser.listing = None;
+        if self.panel == Some(Panel::Storage) {
+            self.browser.storage = Default::default();
+            if self.shot.is_some()
+                && std::env::var_os("ORBIT_LIVE_CAPTURE").is_none()
+                && std::env::var_os("ORBIT_STORAGE_FIXTURE").is_some()
+            {
+                self.run(Task::Storage(library::storage::Request::Scan(true)));
+            }
+            return;
+        }
         if self.panel == Some(Panel::Apps) {
             self.run(Task::Inventory(vec![]))
         } else {
@@ -584,6 +615,28 @@ impl App {
                     }
                 }
                 Message::Backups(result) => self.browser.history = Some(result),
+                Message::SavedArchive(message) => {
+                    self.browser.fetching = false;
+                    self.notice = message;
+                }
+                Message::Archive(sha, member, result) => {
+                    self.browser.fetching = false;
+                    match result {
+                        Ok(sum) => {
+                            if let Some(Ok(catalog)) = &mut self.browser.catalog {
+                                for pkg in catalog
+                                    .iter_mut()
+                                    .filter(|p| p.asset.sha256 == sha && p.member() == member)
+                                {
+                                    pkg.executable_sha256 = Some(sum.clone());
+                                }
+                                self.notice = "Archive checksum verified.".into();
+                                self.browser.needs_check = true;
+                            }
+                        }
+                        Err(err) => self.notice = err,
+                    }
+                }
                 Message::Catalog(result) => {
                     self.browser.fetching = false;
                     self.browser.needs_check = result.is_ok();
@@ -687,6 +740,36 @@ impl App {
                         }
                     }
                     match result {
+                        Ok(Output::Storage(d, r)) => {
+                            if self
+                                .browser
+                                .drives
+                                .get(self.browser.active)
+                                .is_some_and(|old| old.source == d.source && old.id == d.id)
+                            {
+                                self.browser.drives[self.browser.active] = d;
+                                self.browser.storage.set(*r);
+                            }
+                            if reload {
+                                self.load_panel();
+                            }
+                        }
+                        Ok(Output::StorageResult(msg)) => {
+                            if msg.starts_with("Moved ") {
+                                self.browser.storage = Default::default();
+                            }
+                            self.browser.storage.message = msg;
+                            self.browser.storage.selected.clear();
+                            if reload {
+                                self.load_panel();
+                            }
+                        }
+                        Ok(Output::Ejected) => {
+                            self.browser.storage = Default::default();
+                            self.browser.drives.clear();
+                            self.browser.listing = None;
+                            self.notice = "Volume ejected.".into();
+                        }
                         Ok(Output::Drives(mut v)) => {
                             self.browser.failed_probe = None;
                             v.sort_by_key(|drive| !drive.is_sd());
@@ -975,7 +1058,7 @@ impl App {
             true,
         );
         let top = side.top() + (side.height() * 0.236).clamp(146., 198.);
-        let step = ((side.bottom() - top - 68.) / 5.).clamp(65., 110.);
+        let step = ((side.bottom() - top - 68.) / 6.).clamp(49., 100.);
         let mut chosen = heading.clicked().then_some(Panel::Model);
         if help.clicked() {
             chosen = Some(Panel::Support);
@@ -1006,6 +1089,7 @@ impl App {
                 "Save backups",
                 "JKSV & Checkpoint",
             ),
+            (Panel::Storage, "gauge", "Storage", "Analyze & maintain"),
             (
                 Panel::Scene,
                 "file-text",

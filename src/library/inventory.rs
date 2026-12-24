@@ -2,7 +2,7 @@ use super::*;
 use crate::homebrew::{self, Installed};
 use std::io::{Seek, SeekFrom};
 
-async fn slice(
+pub(super) async fn slice(
     fs: &Fs<'_>,
     folder: &Folder,
     e: &Entry,
@@ -192,7 +192,10 @@ pub(super) async fn scan(
                     size: e.size,
                     path: format!("{path}/{}", e.name),
                 };
-                if catalog.iter().any(|pkg| pkg.matches(&app)) {
+                if catalog.iter().any(|pkg| {
+                    pkg.matches(&app)
+                        || (pkg.executable_sha256.is_some() && pkg.asset.size == app.size)
+                }) {
                     let update = |msg: String| (progress.update)(format!("{} · {msg}", app.title));
                     app.checksum = Some(
                         checksum(

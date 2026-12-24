@@ -111,13 +111,49 @@ struct Record {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Asset {
+    pub description: String,
+    pub author: String,
     pub asset: String,
     pub sha256: String,
     pub size: u64,
     pub release_tag: String,
 }
+// The feed cannot redirect a release to a different publisher, executable or SD path.
+#[derive(Debug, Deserialize)]
+struct Pin<'a> {
+    #[serde(default, borrow)]
+    hints: Vec<&'a str>,
+    id: &'a str,
+    title: &'a str,
+    url: &'a str,
+    tag: &'a str,
+    asset: &'a str,
+    sha: &'a str,
+    dest: &'a str,
+    member: &'a str,
+    files: usize,
+}
+pub fn asset_hints(app: &str) -> Vec<String> {
+    pins()
+        .iter()
+        .filter(|pin| pin.dest.trim_start_matches('/').eq_ignore_ascii_case(app))
+        .flat_map(|pin| {
+            let base = pin.dest.rsplit_once('/').unwrap().0.trim_start_matches('/');
+            pin.hints.iter().map(move |file| format!("{base}/{file}"))
+        })
+        .collect()
+}
+fn pins() -> &'static [Pin<'static>] {
+    static PINS: std::sync::OnceLock<Vec<Pin<'static>>> = std::sync::OnceLock::new();
+    PINS.get_or_init(|| {
+        serde_json::from_str(include_str!("../assets/homebrew-index.json"))
+            .expect("bundled catalog index")
+    })
+}
 #[derive(Clone, Debug)]
 pub struct Package {
+    pin: &'static Pin<'static>,
+    pub curated: bool,
     pub executable_sha256: Option<String>,
     pub asset: Asset,
     pub title: &'static str,
@@ -127,6 +163,24 @@ pub struct Package {
 }
 impl Package {
     pub fn matches(&self, app: &Installed) -> bool {
+        if !self.curated {
+            if self.pin.dest.is_empty() {
+                return false;
+            }
+            if self.executable_sha256.is_some() && app.checksum == self.executable_sha256 {
+                return true;
+            }
+            let file = app.path.rsplit('/').next().unwrap_or("");
+            return file.eq_ignore_ascii_case(self.pin.dest.rsplit('/').next().unwrap())
+                || (self.identity(&app.title)
+                    && self.pin.dest.rsplit_once('/').is_some_and(|(dir, _)| {
+                        dir != "/switch"
+                            && app
+                                .path
+                                .rsplit_once('/')
+                                .is_some_and(|(parent, _)| parent.eq_ignore_ascii_case(dir))
+                    }));
+        }
         let file = app
             .path
             .rsplit('/')
@@ -147,10 +201,17 @@ impl Package {
     }
 }
 fn select(feed: Feed) -> Vec<Package> {
-    PROJECTS
+    pins()
         .iter()
-        .filter_map(|&(id, title, repo, names)| {
-            let url = format!("https://github.com/{repo}");
+        .filter_map(|pin| {
+            let id = pin.id;
+            let url = pin.url;
+            let known = PROJECTS.iter().find(|row| row.0 == id);
+            let curated = known.is_some();
+            let (_, title, repo, names) =
+                known
+                    .copied()
+                    .unwrap_or((id, pin.title, url.splitn(4, '/').nth(3)?, &[]));
             let mut entries = feed
                 .packages
                 .iter()
@@ -159,14 +220,17 @@ fn select(feed: Feed) -> Vec<Package> {
             if entries.next().is_some()
                 || record.version.is_empty()
                 || record.version.len() > 48
-                || !record
-                    .version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+                || (record.version != pin.tag
+                    && !record
+                        .version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b)))
             {
                 return None;
             }
             Some(Package {
+                pin,
+                curated,
                 executable_sha256: if record.asset.asset.ends_with(".nro")
                     && record.asset.sha256.len() == 64
                     && record.asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -199,8 +263,14 @@ pub fn catalog() -> Result<Vec<Package>> {
         .limit(4_000_000)
         .read_json()?;
     let mut result = select(feed);
+    for pkg in &mut result {
+        pkg.recall_archive();
+    }
     // The feed hashes the whole ZIP. Only the Switch 2 NRO is installed.
-    for pkg in result.iter_mut().filter(|p| p.title == "Sphaira") {
+    for pkg in result
+        .iter_mut()
+        .filter(|p| p.title == "Sphaira" && p.executable_sha256.is_none())
+    {
         if pkg.asset.sha256 == "0d0ba4af8d279faf4719e17892692bb1a3e25ed85ab580638d05f0919d1af926" {
             pkg.executable_sha256 =
                 Some("a747e14563373d9ee1ee7fb356f68c3619a329ec61d995b593ef0ce43b993fab".into());
@@ -223,7 +293,66 @@ pub fn catalog() -> Result<Vec<Package>> {
     Ok(result)
 }
 
+// Only the digest of a publisher download is cached, never the installed inventory.
+type ArchiveCache = std::sync::Mutex<std::collections::HashMap<(String, &'static str), String>>;
+fn archives() -> &'static ArchiveCache {
+    static CACHE: std::sync::OnceLock<ArchiveCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
 impl Package {
+    pub fn recall_archive(&mut self) {
+        if self.archive()
+            && self.executable_sha256.is_none()
+            && let Ok(cache) = archives().lock()
+        {
+            self.executable_sha256 = cache
+                .get(&(self.asset.sha256.clone(), self.pin.member))
+                .cloned();
+        }
+    }
+    pub fn website(&self) -> &str {
+        self.pin.url
+    }
+    fn newer_release(&self) -> bool {
+        let parse = |s: &str| semver::Version::parse(s.trim_start_matches('v')).ok();
+        let a = &self.asset;
+        a.release_tag == self.version
+            && a.asset == self.pin.asset
+            && !self.pin.dest.is_empty()
+            && a.sha256.len() == 64
+            && a.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && a.size > 0
+            && matches!((parse(self.pin.tag),parse(&self.version)),(Some(old),Some(new)) if new.pre.is_empty() && new.build.is_empty() && new.cmp_precedence(&old).is_gt())
+    }
+    pub fn enabled(&self) -> bool {
+        self.curated
+            || self.newer_release()
+            || (!self.pin.dest.is_empty()
+                && self.pin.sha == self.asset.sha256
+                && self.pin.asset == self.asset.asset
+                && self.pin.tag == self.asset.release_tag)
+    }
+    pub fn details(&self) -> String {
+        if !self.enabled() {
+            return "Manual setup · Open the publisher’s installation guide".into();
+        }
+        if self.curated {
+            return "Curated · Switch 2 NRO".into();
+        }
+        if self.pin.member.is_empty() {
+            return "Community · Standalone NRO".into();
+        }
+        format!(
+            "Community ZIP · {} files · Primary NRO only",
+            self.pin.files
+        )
+    }
+    pub fn member(&self) -> &str {
+        self.pin.member
+    }
+    pub fn archive(&self) -> bool {
+        !self.pin.member.is_empty()
+    }
     pub fn file(&self) -> String {
         if self.title == "Sphaira" {
             "sphaira.nro".into()
@@ -232,6 +361,9 @@ impl Package {
         }
     }
     pub fn destination(&self) -> String {
+        if !self.curated {
+            return self.pin.dest.to_owned();
+        }
         format!("/switch/{}/{}", self.names[0], self.file())
     }
     pub fn identity(&self, title: &str) -> bool {
@@ -254,7 +386,7 @@ impl Package {
         if !local.pre.is_empty() || !remote.pre.is_empty() || !local.build.is_empty() {
             return "Review required";
         }
-        if self.newer(a) {
+        if self.newer(a) && self.enabled() {
             "Update available"
         } else if local == remote {
             "Different build"
@@ -264,6 +396,18 @@ impl Package {
     }
     fn url(&self) -> Result<String> {
         let a = &self.asset;
+        if !self.curated {
+            ensure!(
+                self.enabled() && self.pin.dest.starts_with("/switch/") && self.pin.sha.len() == 64,
+                "Manual setup required for this release"
+            );
+            let route = if self.pin.url.starts_with("https://gitlab.com/") {
+                format!("-/releases/{}/downloads", a.release_tag)
+            } else {
+                format!("releases/download/{}", a.release_tag)
+            };
+            return Ok(format!("{}/{}/{}", self.pin.url, route, self.pin.asset));
+        }
         ensure!(
             a.release_tag == self.version
                 && !matches!(a.release_tag.as_str(), "." | "..")
@@ -296,16 +440,13 @@ impl Package {
             self.repo, a.release_tag, name
         ))
     }
-    pub fn download(
-        &self,
-        progress: &crate::library::Progress<'_>,
-    ) -> Result<tempfile::NamedTempFile> {
+    fn fetch(&self, progress: &crate::library::Progress<'_>) -> Result<tempfile::NamedTempFile> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Seek, Write};
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .https_only(true)
-                .timeout_global(Some(Duration::from_secs(120)))
+                .timeout_global(Some(Duration::from_secs(600)))
                 .build(),
         );
         let mut response = agent
@@ -325,19 +466,53 @@ impl Package {
                 break;
             }
             count += n as u64;
-            ensure!(count <= self.asset.size, "Unexpected package length");
+            ensure!(
+                count <= 1024 * 1024 * 1024 && (self.asset.size == 0 || count <= self.asset.size),
+                "Unexpected package length"
+            );
             hash.update(&buf[..n]);
             out.write_all(&buf[..n])?;
             meter(count);
         }
         ensure!(
-            count == self.asset.size && format!("{:x}", hash.finalize()) == self.asset.sha256,
+            (self.asset.size == 0 || count == self.asset.size)
+                && format!("{:x}", hash.finalize()) == self.asset.sha256,
             "Package checksum or size mismatch"
         );
         out.rewind()?;
-        if self.title == "Sphaira" {
+        Ok(out)
+    }
+    pub fn save_archive(
+        &self,
+        to: &std::path::Path,
+        progress: &crate::library::Progress<'_>,
+    ) -> Result<()> {
+        ensure!(self.archive() && self.enabled(), "Manual setup required");
+        let mut source = self.fetch(progress)?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(to.parent().unwrap_or(std::path::Path::new(".")))?;
+        std::io::copy(&mut source, &mut staged)?;
+        staged.as_file().sync_all()?;
+        ensure!(
+            crate::library::manage::digest(staged.path())? == self.asset.sha256,
+            "Archive readback failed"
+        );
+        staged.persist_noclobber(to)?;
+        Ok(())
+    }
+    pub fn download(
+        &self,
+        progress: &crate::library::Progress<'_>,
+    ) -> Result<tempfile::NamedTempFile> {
+        use std::io::{Read, Seek};
+        let mut out = self.fetch(progress)?;
+        if self.archive() {
             let mut zip = zip::ZipArchive::new(out)?;
-            let nro = zip.by_name("nx2/switch/sphaira/sphaira.nro")?;
+            let nro = zip.by_name(self.pin.member)?;
+            ensure!(
+                nro.enclosed_name().is_some() && !nro.is_symlink() && nro.name().ends_with(".nro"),
+                "Unsafe archive member"
+            );
             let size = nro.size();
             ensure!(
                 nro.is_file() && size <= 256 * 1024 * 1024,
@@ -352,6 +527,14 @@ impl Package {
         out.as_file().sync_all()?;
         out.rewind()?;
         crate::transfer::Upload::homebrew(out.path())?;
+        if self.archive()
+            && let Ok(mut cache) = archives().lock()
+        {
+            cache.insert(
+                (self.asset.sha256.clone(), self.pin.member),
+                crate::library::manage::digest(out.path())?,
+            );
+        }
         Ok(out)
     }
 }
@@ -415,6 +598,40 @@ mod tests {
         let apps = catalog()?;
         println!("Matched {} projects", apps.len());
         assert!(apps.iter().any(|a| a.title == "JKSV-NS2"));
+        println!(
+            "{} active packages, {} executable routes",
+            apps.len(),
+            apps.iter().filter(|a| a.enabled()).count()
+        );
+        for app in apps.iter().filter(|a| a.enabled()) {
+            app.url()?;
+        }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn validate_catalog_index() {
+    let mut ids = std::collections::HashSet::new();
+    for pin in pins() {
+        assert!(ids.insert(pin.id));
+        if pin.dest.is_empty() {
+            continue;
+        }
+        assert!(
+            pin.dest.starts_with("/switch/")
+                && pin.dest.ends_with(".nro")
+                && pin.dest[1..].split('/').all(crate::library::allowed_name)
+        );
+        assert!(pin.sha.len() == 64 && pin.sha.bytes().all(|v| v.is_ascii_hexdigit()));
+        assert!(
+            pin.url.starts_with("https://github.com/")
+                || pin.url.starts_with("https://gitlab.com/")
+        );
+        assert!(pin.member.is_empty() || pin.member.split('/').all(crate::transfer::valid_name));
+    }
+    assert_eq!(ids.len(), 146);
+    assert_eq!(pins().iter().filter(|p| !p.dest.is_empty()).count(), 133);
+    assert_eq!(pins().iter().filter(|p| !p.member.is_empty()).count(), 52);
 }
