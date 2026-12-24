@@ -1204,6 +1204,9 @@ impl App {
                 });
             }
         }
+        if panel == Panel::Apps && self.browser.busy && self.browser.active_job.is_none() {
+            return;
+        }
         if !self.browser.recent.is_empty() {
             ui.collapsing(
                 format!("History · {}", brief(&self.browser.recent[0], 62)),

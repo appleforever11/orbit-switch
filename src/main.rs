@@ -154,6 +154,8 @@ struct Verification {
 }
 #[derive(Default)]
 struct Browser {
+    worker: Option<thread::JoinHandle<()>>,
+    close_blocked: bool,
     verification: Option<Verification>,
     needs_check: bool,
     icons: std::collections::HashMap<String, TextureHandle>,
@@ -406,7 +408,7 @@ impl App {
         let stop = self.browser.stop.clone();
         let tx = self.tx.clone();
         let ctx = self.ui_ctx.clone();
-        self.background(move || {
+        self.browser.worker = Some(thread::spawn(move || {
             let notify = |s: String| {
                 let _ = tx.send(Message::Progress(s));
                 ctx.request_repaint();
@@ -415,10 +417,11 @@ impl App {
                 cancel: &stop,
                 update: &notify,
             };
-            Message::Done(
-                library::perform(source, drive, task, &progress).map_err(|e| format!("{e:#}")),
-            )
-        });
+            let result =
+                library::perform(source, drive, task, &progress).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Message::Done(result));
+            ctx.request_repaint();
+        }));
     }
     fn run(&mut self, mut task: Task) {
         if let Task::Inventory(packages) = &mut task
@@ -589,6 +592,11 @@ impl App {
                 Message::Progress(s) => self.browser.status = s,
                 Message::Done(result) => {
                     self.support.event(Diagnostic::Complete(result.is_ok()));
+                    self.browser.worker.take();
+                    if self.browser.close_blocked {
+                        self.notice.clear();
+                        self.browser.close_blocked = false;
+                    }
                     self.browser.busy = false;
                     self.browser.status.clear();
                     let reload = std::mem::take(&mut self.browser.dirty);
@@ -1327,7 +1335,8 @@ impl eframe::App for App {
             self.support.active();
         }
         self.process();
-        if ctx.input(|i| i.viewport().close_requested()) && self.browser.active_job.is_some() {
+        if ctx.input(|i| i.viewport().close_requested()) && self.browser.busy {
+            self.browser.close_blocked = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.notice="A file operation is running. Wait for it to finish or stop it before closing Orbit.".into();
             if !self.panel.is_some_and(Panel::uses_files) {
@@ -1357,7 +1366,9 @@ impl eframe::App for App {
             self.overlay(ctx, panel);
         }
         if let Some(shot) = &self.shot {
-            if self.frames == self.capture_frame {
+            // A timed capture closes the app. Let the MTP session finish first.
+            if self.frames >= self.capture_frame && !self.browser.busy && !self.browser.fetching {
+                self.capture_frame = u32::MAX;
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
             if let Some(pic) = ctx.input(|i| {
@@ -1382,6 +1393,13 @@ impl eframe::App for App {
         }
     }
     fn on_exit(&mut self) {
+        // Native Quit can bypass window-close handling. Allow USB cleanup to finish.
+        if let Some(worker) = self.browser.worker.take() {
+            self.browser
+                .stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = worker.join();
+        }
         drop(self.browser.mount.take());
         if self.shot.is_none()
             && let Err(e) = self.prefs.save()
