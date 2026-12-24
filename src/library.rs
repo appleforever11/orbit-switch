@@ -217,6 +217,13 @@ pub(crate) fn allowed_name(name: &str) -> bool {
     valid_name(name) && !name.starts_with('.') && !name.to_lowercase().ends_with(".keys")
 }
 async fn list(fs: &Fs<'_>, at: &Folder) -> Result<Vec<Entry>> {
+    list_with_cancel(fs, at, None).await
+}
+async fn list_with_cancel(
+    fs: &Fs<'_>,
+    at: &Folder,
+    cancel: Option<&mtp_rs::CancelToken>,
+) -> Result<Vec<Entry>> {
     let mut v = vec![];
     match fs {
         Fs::Local(_) => {
@@ -239,7 +246,7 @@ async fn list(fs: &Fs<'_>, at: &Folder) -> Result<Vec<Entry>> {
             }
         }
         Fs::Remote(s) => {
-            for f in s.list_objects(at.parent).await? {
+            for f in s.list_objects_with_cancel(at.parent, cancel).await? {
                 if !allowed_name(&f.filename) {
                     continue;
                 }
@@ -592,6 +599,10 @@ pub fn perform(
                     if let Task::Manage(changes,..)=&task
                         && changes.iter().any(|c|c.current.is_some()&&!matches!(c.action,manage::Action::Backup|manage::Action::Remove)){
                         ensure!(device.supports_rename(),"This USB service cannot safely swap files. Use a card reader or local backup.");
+                    }
+                    if let Task::Package(package::Job::Apply(plan))=&task
+                        && plan.rows.iter().any(|row|row.selected && row.old.is_some() && row.new.is_some()){
+                        ensure!(device.supports_rename(),"USB replacement requires rename support. Choose a card reader or select only new files.");
                     }
                     let stores = device.storages().await?;
                     let drives: Vec<_> = stores

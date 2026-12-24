@@ -2783,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-switch"
-version = "1.0.0-dev.2"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "anyhow",

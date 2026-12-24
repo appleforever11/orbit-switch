@@ -474,6 +474,25 @@ impl App {
         );
     }
     fn volume_controls(&mut self, ui: &mut Ui) {
+        #[cfg(target_os = "macos")]
+        if let Some(Drive {
+            source: Source::Local(root),
+            ..
+        }) = self.browser.drives.get(self.browser.active)
+            && root.starts_with("/Volumes")
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(OK, "Mounted volume · Direct access");
+                if ui.button("Open in Finder").clicked()
+                    && let Err(e) = std::process::Command::new("/usr/bin/open")
+                        .arg(root)
+                        .spawn()
+                {
+                    self.notice = e.to_string();
+                }
+            });
+            return;
+        }
         if self.browser.mounting {
             ui.horizontal(|ui| {
                 ui.spinner();

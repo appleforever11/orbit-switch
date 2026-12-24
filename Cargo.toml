@@ -1,6 +1,6 @@
 [package]
 name = "orbit-switch"
-version = "1.0.0-dev.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "A desktop gallery and homebrew companion for Switch and Switch 2"

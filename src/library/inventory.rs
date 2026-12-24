@@ -265,3 +265,68 @@ fn connected_check(packages: Vec<homebrew::Package>) -> Result<()> {
     ensure!(known > 0, "No app metadata detected");
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "Reads the selected Switch 2 card and compares supported archive releases"]
+fn connected_diagnostics() -> Result<()> {
+    let mut packages = homebrew::catalog()?;
+    let cancel = Cancel::default();
+    let p = Progress {
+        cancel: &cancel,
+        update: &|_| {},
+    };
+    for pkg in packages.iter_mut().filter(|a| a.id() == "ns2xusbdirect") {
+        let file = pkg.download(&p)?;
+        pkg.executable_sha256 = Some(manage::digest(file.path())?);
+    }
+    connected_check(packages)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Read-only storage scan of a single connected Switch 2"]
+fn connected_storage() -> Result<()> {
+    let sources = discover()?
+        .into_iter()
+        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch 2"))
+        .collect::<Vec<_>>();
+    ensure!(sources.len() == 1, "Connect one console");
+    let source = sources[0].clone();
+    let cancel = Cancel::default();
+    let p = Progress {
+        cancel: &cancel,
+        update: &|_| {},
+    };
+    let Output::Drives(drives) = perform(source.clone(), None, Task::Probe, &p)? else {
+        bail!("No drives")
+    };
+    let drive = drives
+        .into_iter()
+        .find(Drive::is_sd)
+        .context("No microSD")?;
+    println!(
+        "microSD capacity {} free {} writable {}",
+        units(drive.capacity),
+        units(drive.free),
+        drive.writable
+    );
+    let Output::Storage(_, report) = perform(
+        source,
+        Some(drive),
+        Task::Storage(storage::Request::Scan(false)),
+        &p,
+    )?
+    else {
+        bail!("Missing report")
+    };
+    println!(
+        "{} files · {} folders · {} skipped",
+        report.files, report.folders, report.skipped
+    );
+    for (group, items) in &report.findings {
+        println!("{group} · {}", items.len());
+    }
+    Ok(())
+}

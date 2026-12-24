@@ -21,7 +21,7 @@ I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
 
 | Platform | Download | How to run |
 | --- | --- | --- |
-| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.3.1 is Developer ID signed, notarized by Apple and stapled. |
+| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Public releases are Developer ID signed, notarized by Apple and stapled. |
 | Ubuntu 24.04 on x86-64 | amd64 DEB | Install the local package with your software center. Open Orbit from the app launcher. |
 | Linux x86-64 with glibc 2.39 or later | Linux tar.gz | Extract the folder and run `./orbit-switch` from inside it. Install a Vulkan driver, libxkbcommon and libxkbcommon-x11. |
 
@@ -41,12 +41,12 @@ On first launch, choose **Don’t Share** or **Share** for optional usage counts
 
 [See the privacy choices](docs/screenshots/privacy.jpg) · [Install Orbit Link](companion/README.md)
 
-## Homebrew Manager in 1.0.x development
+## Homebrew Manager in 1.0
 
 Open **Homebrew** with a console in MTP mode, a mounted card, a local SD backup, or the `switch` folder itself. Orbit reads names, icons and versions from `/switch` and one directory below. Scans work offline. Choose **Rescan** after changing files outside Orbit.
 
 1. Select the Switch 2 model for local folders. Choose **Check for updates** to fetch public Brewstore metadata on the computer. The console can stay offline. Orbit streams matching NROs to check SHA-256 locally. An exact match counts as up to date even if the embedded version differs. Different builds with the same version need review.
-2. **Discover** searches the [Brewstore catalog](https://github.com/HerXayah/brewstore-repo). The development index recognizes 146 entries. The checked catalog includes 81 standalone NROs, 52 ZIP applications, seven menu, library or plugin packages and two compressed bundles. Chlorine, kaiHEN, kaiHEN Libraries and okaiHEN link to their publishers for manual setup. Live availability depends on matching publisher and release metadata. Catalog recognition and file verification cannot establish runtime compatibility.
+2. **Discover** searches the [Brewstore catalog](https://github.com/HerXayah/brewstore-repo). The bundled index recognizes 146 entries. The checked catalog includes 81 standalone NROs, 52 ZIP applications, seven menu, library or plugin packages and two compressed bundles. Chlorine, kaiHEN, kaiHEN Libraries and okaiHEN link to their publishers for manual setup. Live availability depends on matching publisher and release metadata. Catalog recognition and file verification cannot establish runtime compatibility.
 3. **Update all** includes unique, newer stable executable matches with recognized identities. Community apps need the expected installation path. Review ZIPs and shared components individually. Two menu options share the same destination. Choose one only after confirming compatibility.
 4. **Check ZIP** compares the executable inside a verified archive with the installed file. **Discover → Details → Save complete ZIP** exports the verified archive. **Up to date** refers to the executable. Use **Actions → Install catalog release** to review missing or altered resources even when the NRO matches.
 5. **Review package** stages Switch files on the computer. Orbit recognizes exact layouts and unambiguous wrapper folders. Files outside the selected layout appear under exclusions. Some software still needs external setup or user-provided data. **Components** covers shared libraries, plugins, menu alternatives and two compressed bundles. Use the card root for these. NX2Linux still needs a separately generated guest disk. Verify compatibility and network exposure before enabling plugins.
@@ -114,9 +114,11 @@ To get this look, open **Studio controls**, select **Twilight** and turn on **Sh
 
 Orbit automatically mounts a recognized microSD storage from a single Nintendo USB file service. Look for **Orbit microSD** in Finder or use **Open in Files** on a Linux desktop with GIO and GVfs. The Ubuntu packages are `libglib2.0-bin`, `gvfs-backends` and `gvfs-fuse`. Use **Eject** before disconnecting. The in-app browser works independently of a desktop mount.
 
-The volume uses a temporary WebDAV service bound to this computer’s loopback address. Keep Orbit open while copying. Finder and Files stage a temporary copy on your computer, so allow room for the file there too. Use **File Transfer** directly if local disk space is tight. The mount accepts new, non-empty files. Existing files cannot be replaced, renamed or deleted through the mount. Hidden files and key files are excluded. Other storages appear in Orbit only when the console exposes them. My Switch 2 homebrew menu exported the SD card alone.
+If macOS has already mounted a card, choose its volume in Orbit to use the filesystem directly. **Open in Finder** opens that volume. The Homebrew Menu on some Switch 2 setups provides MTP automatically. [NS2xUSBDirect](https://github.com/blueshockz47/NS2xUSBDirect) also exposes the card as an MTP device. Orbit can connect directly to either service for its own file operations.
 
-**Large transfers in 0.2.2.** Orbit streams uploads and verifies each file in chunks. There is no Orbit file-size or batch-size cap. Available space, the destination filesystem and the console’s USB service still determine what fits. A regular FAT32 file must be smaller than 4 GiB. For larger files use storage and a USB service that support them. Orbit does not silently split a file. Upgrade from 0.2.1 or earlier to remove the 128 MiB upload limit.
+For MTP devices the Finder volume uses a temporary WebDAV service bound to this computer’s loopback address. Keep Orbit open while copying. Finder and Files stage a temporary copy on your computer, so allow room for the file there too. Use **File Transfer** directly if local disk space is tight. The mount accepts new, non-empty files. Existing files cannot be replaced, renamed or deleted through the mount. Hidden files and key files are excluded. Other storages appear in Orbit only when the console exposes them. My Switch 2 homebrew menu exported the SD card alone.
+
+**Large transfers.** Orbit streams uploads and verifies each file in chunks. There is no Orbit file-size or batch-size cap. Available space, the destination filesystem and the console’s USB service still determine what fits. A regular FAT32 file must be smaller than 4 GiB. For larger files use storage and a USB service that support them. Orbit does not silently split a file. Upgrade from 0.2.1 or earlier to remove the 128 MiB upload limit.
 
 1. Connect a data cable directly to the computer. Open an MTP service on a homebrew-enabled console for SD access. Some homebrew menus start this service automatically. For the stock capture album, use the console’s **Copy to a Computer via USB** option in Data Management.
 2. Open **File Transfer** and select the available storage. You can also insert a card or open a folder on your computer. If USB is busy, quit other transfer apps and select the console again. On macOS, Photos and Image Capture can also take the USB connection.

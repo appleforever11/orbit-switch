@@ -1169,3 +1169,193 @@ fn live_components() -> Result<()> {
     assert_eq!(count, 9);
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "Explicit hardware QA only. Creates and removes a unique disposable folder on microSD."]
+fn physical_package_cycle() -> Result<()> {
+    ensure!(
+        std::env::var("ORBIT_QA_WRITE").as_deref() == Ok("isolated"),
+        "Explicit test opt-in required"
+    );
+    let devices = discover()?
+        .into_iter()
+        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch 2"))
+        .collect::<Vec<_>>();
+    let [Source::Usb { location, .. }] = devices.as_slice() else {
+        bail!("Select one Switch 2")
+    };
+    let scratch = tempfile::tempdir()?;
+    let cancel = Cancel::default();
+    let p = Progress {
+        cancel: &cancel,
+        update: &|_| {},
+    };
+    let folder = format!(
+        "OrbitQA-{:016x}",
+        getrandom::u64().map_err(|_| anyhow::anyhow!("No random token"))?
+    );
+    let path = format!("switch/{folder}");
+    let data = format!("{path}/asset.dat");
+    let config = format!("{path}/user.ini");
+    let large = format!("{path}/large.bin");
+    let fixture = scratch.path().join("large.bin");
+    let len = 128 * 1024 * 1024 + 12345;
+    crate::transfer::fixture(&fixture, len)?;
+    let mut first = Plan::new("Initial".into())?;
+    first.add(data.clone(), &b"original"[..], None, &p)?;
+    first.add(config.clone(), &b"preserved"[..], None, &p)?;
+    let mut next = Plan::new("Replacement".into())?;
+    next.add(data.clone(), &b"replacement"[..], None, &p)?;
+    next.add(config.clone(), &b"default"[..], None, &p)?;
+    next.primary = Some((data.clone(), first.rows[0].new.clone()));
+    let mut big = Plan::new("Large copy".into())?;
+    big.add(large.clone(), fs::File::open(&fixture)?, None, &p)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let device = MtpDevice::builder()
+                .timeout(Duration::from_secs(30))
+                .open_by_location(*location)
+                .await?;
+            let result = async {
+                let stores = device.storages().await?;
+                let mut matches = stores.iter().filter_map(|s| {
+                    let info = s.info();
+                    let drive = Drive {
+                        source: devices[0].clone(),
+                        id: s.id().0,
+                        title: info.description.clone(),
+                        capacity: info.total_capacity,
+                        free: info.free_space,
+                        writable: info.is_writable,
+                    };
+                    drive.is_sd().then_some((s, drive))
+                });
+                let (s, d) = matches.next().context("No microSD")?;
+                ensure!(
+                    matches.next().is_none() && d.writable && d.free > 4 * len,
+                    "Need one writable card and free space"
+                );
+                let fs = Fs::Remote(s);
+                let root = resolve(&fs, &["switch".into()]).await?;
+                ensure!(
+                    root.parent.is_some()
+                        && !s
+                            .list_objects(root.parent)
+                            .await?
+                            .iter()
+                            .any(|e| e.filename.eq_ignore_ascii_case(&folder)),
+                    "Unexpected existing folder"
+                );
+                let handle = s.create_folder(root.parent, &folder).await?;
+                println!(
+                    "Created {path} · rename advertised {}",
+                    device.supports_rename()
+                );
+                ensure!(
+                    s.list_objects(Some(handle)).await?.is_empty(),
+                    "Folder not empty"
+                );
+                let allowed = [&first.rows[0], &first.rows[1], &next.rows[0], &big.rows[0]]
+                    .map(|r| (r.path.clone(), r.new.clone()));
+                let work = async {
+                    let Output::Review(plan) =
+                        run(&fs, d.clone(), Job::Review(Box::new(first)), &p).await?
+                    else {
+                        bail!("No preview")
+                    };
+                    println!("{}", apply(&fs, &plan, scratch.path(), &p).await?);
+                    let Output::Review(plan) =
+                        run(&fs, d.clone(), Job::Review(Box::new(next)), &p).await?
+                    else {
+                        bail!("No update")
+                    };
+                    ensure!(
+                        plan.rows[1].locked && !plan.rows[1].selected,
+                        "Settings not protected"
+                    );
+                    if device.supports_rename() {
+                        println!("{}", apply(&fs, &plan, scratch.path(), &p).await?);
+                        let backup = fs::read_dir(scratch.path())?
+                            .flatten()
+                            .map(|e| e.path().join("files").join(&data))
+                            .find(|a| a.is_file())
+                            .context("No backup")?;
+                        ensure!(fs::read(&backup)? == b"original", "Backup differs");
+                        let mut restore = plan.rows[0].clone();
+                        std::mem::swap(&mut restore.old, &mut restore.new);
+                        let mut undo = Plan::new("Restore".into())?;
+                        undo.add(
+                            data.clone(),
+                            fs::File::open(backup)?,
+                            restore.new.as_deref(),
+                            &p,
+                        )?;
+                        undo.rows[0].old = restore.old;
+                        println!("{}", apply(&fs, &undo, scratch.path(), &p).await?);
+                    }
+                    ensure!(
+                        current(&fs, &config, &p).await? == allowed[1].1,
+                        "Settings changed"
+                    );
+                    println!("Starting {len} byte transfer");
+                    let start = std::time::Instant::now();
+                    println!("{}", apply(&fs, &big, scratch.path(), &p).await?);
+                    let (dir, e) = lookup(&fs, &large, false)
+                        .await?
+                        .context("Missing test folder")?;
+                    let out = tempfile::tempdir()?;
+                    export(
+                        &fs,
+                        &dir,
+                        e.context("Missing test file")?,
+                        out.path().into(),
+                        &p,
+                    )
+                    .await?;
+                    ensure!(
+                        digest(&out.path().join("large.bin"))? == digest(&fixture)?,
+                        "Round trip differs"
+                    );
+                    println!("Round trip including SHA-256 checks {:?}", start.elapsed());
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(e) = &work {
+                    println!("Work failed {e:#}");
+                }
+                let dir = resolve(&fs, &["switch".into(), folder.clone()]).await?;
+                ensure!(dir.parent == Some(handle), "Folder changed");
+                for entry in list(&fs, &dir).await? {
+                    let target = format!("{path}/{}", entry.name);
+                    let sum = inventory::checksum(&fs, &dir, &entry, &p).await?;
+                    ensure!(
+                        allowed.contains(&(target, Some(sum))),
+                        "Unknown file left untouched"
+                    );
+                    manage::remove(&fs, &dir, &entry).await?;
+                }
+                ensure!(
+                    s.list_objects(Some(handle)).await?.is_empty(),
+                    "Unexpected files"
+                );
+                s.delete(handle).await?;
+                ensure!(
+                    !s.list_objects(root.parent)
+                        .await?
+                        .iter()
+                        .any(|e| e.filename == folder),
+                    "Check cleanup"
+                );
+                println!("Verified removal of {path}");
+                work
+            }
+            .await;
+            let close = device.close().await;
+            result?;
+            close?;
+            Ok(())
+        })
+}

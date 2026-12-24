@@ -251,6 +251,7 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
     let mut large = vec![];
     let mut apps = vec![];
     let mut last = Instant::now();
+    let token = mtp_rs::CancelToken::from_arc(p.cancel.clone());
     while let Some((dir, rel, depth)) = todo.pop() {
         p.check()?;
         if last.elapsed() >= Duration::from_millis(150) {
@@ -260,9 +261,19 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             ));
             last = Instant::now();
         }
-        let entries = match list(fs, &dir).await {
+        #[cfg(test)]
+        if std::env::var_os("ORBIT_TRACE_SCAN").is_some() {
+            eprintln!("directory {rel}");
+        }
+        let entries = match list_with_cancel(fs, &dir, Some(&token)).await {
             Ok(e) => e,
             Err(err) if depth > 0 => {
+                p.check()?;
+                if matches!(fs, Fs::Remote(_)) {
+                    return Err(err.context(format!(
+                        "Incomplete USB scan at {rel}. Reconnect the console and try again."
+                    )));
+                }
                 r.skipped += 1;
                 r.add("Unreadable", format!("{rel} · {err}"));
                 continue;
