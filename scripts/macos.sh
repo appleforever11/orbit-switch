@@ -61,6 +61,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist"
 embed_sparkle
+source scripts/orbitfs.sh
+embed_orbitfs
 codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 "$app/Contents/MacOS/Orbit" --verify-updater

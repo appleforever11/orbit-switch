@@ -1103,3 +1103,76 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "Creates and verifies a new disposable file on a connected Switch 2 via FSKit"]
+fn connected_native_copy() -> Result<()> {
+    ensure!(
+        std::env::var("ORBIT_QA_WRITE").as_deref() == Ok("isolated"),
+        "Hardware write opt-in required"
+    );
+    let devices = discover()?
+        .into_iter()
+        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch 2"))
+        .collect::<Vec<_>>();
+    let [source] = devices.as_slice() else {
+        bail!("Connect exactly one Switch 2")
+    };
+    let lease = FinderLease::acquire(source)?;
+    let flag = Cancel::default();
+    let p = Progress {
+        cancel: &flag,
+        update: &|_| {},
+    };
+    let Output::Drives(drives) = perform(source.clone(), None, Task::Probe, &p)? else {
+        bail!("No drives")
+    };
+    let sd = drives
+        .into_iter()
+        .find(|d| d.is_sd() && d.writable)
+        .context("No writable SD")?;
+    let mut mount = crate::mount::Mount::with_lease(sd.clone(), lease)?;
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("test.bin");
+    let size = 128 * 1024 * 1024 + 12345;
+    crate::transfer::fixture(&input, size)?;
+    let sum = manage::digest(&input)?;
+    let name = format!(
+        "OrbitFSQA-{:016x}.bin",
+        getrandom::u64().map_err(|_| anyhow::anyhow!("No randomness"))?
+    );
+    let path = mount.path.join("switch").join(&name);
+    println!("Isolated test file {name}");
+    {
+        let mut dest = fs::File::create_new(&path)?;
+        ensure!(std::io::copy(&mut fs::File::open(&input)?, &mut dest)? == size);
+    }
+    let state = USB.lock().unwrap();
+    let session = state.session.as_ref().context("No USB session")?;
+    session.rt.block_on(async {
+        let stores = session.device.storages().await?;
+        let store = stores
+            .iter()
+            .find(|s| s.id().0 == sd.id)
+            .context("Storage disconnected")?;
+        let fs = Fs::Remote(store);
+        let dir = resolve(&fs, &["switch".to_string()]).await?;
+        let entry = list(&fs, &dir)
+            .await?
+            .into_iter()
+            .find(|e| e.name == name)
+            .context("No file on card")?;
+        ensure!(
+            entry.size == size && inventory::checksum(&fs, &dir, &entry, &p).await? == sum,
+            "Unexpected contents, left untouched"
+        );
+        println!("Verified {size} bytes via direct USB SHA-256");
+        manage::remove(&fs, &dir, &entry).await?;
+        ensure!(!list(&fs, &dir).await?.iter().any(|e| e.name == name));
+        println!("Verified cleanup");
+        Ok::<_, anyhow::Error>(())
+    })?;
+    drop(state);
+    mount.unmount()
+}

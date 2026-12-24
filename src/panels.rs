@@ -503,9 +503,8 @@ impl App {
         if let Some(mount) = self.browser.mount.as_mut() {
             let mut eject = false;
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(OK, "microSD  ·  USB").on_hover_text(
-                    "The Switch shares files over MTP. Orbit mounts them locally using WebDAV.",
-                );
+                ui.colored_label(OK, "microSD  ·  USB")
+                    .on_hover_text(mount::EXPLANATION);
                 if ui.button(format!("Open in {}", mount::MANAGER)).clicked() {
                     self.browser.mount_error = mount
                         .show()
@@ -630,10 +629,7 @@ impl App {
         }
         self.volume_controls(ui);
         if self.browser.mount.is_some() {
-            note(
-                ui,
-                "The console shares the microSD over USB using MTP. Orbit uses local WebDAV so the file manager can browse it. Keep Orbit open while copying.",
-            );
+            note(ui, mount::EXPLANATION);
         }
         if ui.button("Open File Transfer").clicked() {
             self.open(Panel::Transfer);

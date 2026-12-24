@@ -4,3 +4,4 @@
 .DS_Store
 
 /companion/target
+/native/OrbitFS.xcodeproj/

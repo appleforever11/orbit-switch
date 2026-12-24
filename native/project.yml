@@ -1,0 +1,17 @@
+name: OrbitFS
+targets:
+  OrbitFS:
+    platform: macOS
+    type: extensionkit-extension
+    deploymentTarget: "26.0"
+    sources: [OrbitFS]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.appleforever11.orbit-switch.filesystem
+      INFOPLIST_FILE: Info.plist
+      CODE_SIGN_ENTITLEMENTS: OrbitFS.entitlements
+      CODE_SIGN_STYLE: Automatic
+      MARKETING_VERSION: "1.0.0"
+      SWIFT_VERSION: "5.0"
+      APPLICATION_EXTENSION_API_ONLY: YES
+      ENABLE_HARDENED_RUNTIME: YES
+      SKIP_INSTALL: YES
