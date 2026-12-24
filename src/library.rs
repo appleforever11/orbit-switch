@@ -2,6 +2,7 @@
 //! device and resolve the path again since handles can change on reconnect.
 mod inventory;
 pub mod manage;
+pub mod package;
 pub mod queue;
 pub mod storage;
 use crate::transfer::{CHUNK, Upload, add_app, meter, upload_new, valid_name};
@@ -154,6 +155,7 @@ pub struct Listing {
 }
 #[derive(Clone, Debug)]
 pub enum Task {
+    Package(package::Job),
     Storage(storage::Request),
     Queue(queue::Batch),
     Manage(Vec<manage::Change>, bool, manage::VerifiedCount),
@@ -167,6 +169,7 @@ pub enum Task {
 }
 #[derive(Debug)]
 pub enum Output {
+    Review(Box<package::Plan>),
     Storage(Drive, Box<storage::Report>),
     StorageResult(String),
     Ejected,
@@ -386,6 +389,7 @@ async fn operation(
 ) -> Result<Output> {
     progress.check()?;
     match task {
+        Task::Package(job) => package::run(&fs, drive, job, progress).await,
         Task::Storage(req) => storage::run(&fs, drive, req, progress).await,
         Task::Manage(changes, keep, verified) => {
             if keep {
@@ -538,6 +542,9 @@ pub fn perform(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    if let Task::Package(job) = &mut task {
+        rt.block_on(package::prepare(job, &source, progress))?;
+    }
     if let Task::Manage(changes, ..) = &mut task {
         rt.block_on(manage::prepare(changes, progress))?;
     }

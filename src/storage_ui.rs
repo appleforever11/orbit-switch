@@ -26,12 +26,18 @@ impl App {
             );
             return;
         }
+        if d.writable
+            && let Some(job) = package_ui::utilities(ui)
+        {
+            self.run(Task::Package(job));
+            return;
+        }
         let mut run = None;
         let mut confirm = None;
         let v = &mut self.browser.storage;
         ui.horizontal_wrapped(|ui|{
             if panels::primary(ui,"Scan storage"){run=Some(Request::Scan(false))}
-            if ui.button("Find duplicates").on_hover_text("Reads matching-size files and compares SHA-256. This may take several minutes over USB.").clicked(){run=Some(Request::Scan(true))}
+            if ui.button("Duplicates & dependencies").on_hover_text("Compares SHA-256 and checks NRO shared-library references at the card root. This may take several minutes over USB.").clicked(){run=Some(Request::Scan(true))}
             if ui.button("Speed test…").clicked(){
                 confirm=Some((Request::Benchmark,if matches!(d.source,Source::Local(_))&&d.writable{"Write, read and remove a temporary 32 MiB sample on this volume?"}else{"Measure read and hash speed using an existing NRO? No data is written."}.to_owned()));
             }
@@ -112,7 +118,7 @@ impl App {
                     if !report.deep {
                         note(
                             ui,
-                            "Choose Find duplicates to compare matching-size files by SHA-256.",
+                            "Choose Duplicates & dependencies to compare file hashes and inspect library references.",
                         );
                     }
                     note(

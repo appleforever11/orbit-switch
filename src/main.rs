@@ -7,6 +7,7 @@ mod library;
 mod link;
 mod model;
 mod mount;
+mod package_ui;
 mod panels;
 mod render;
 mod service;
@@ -84,6 +85,8 @@ impl Panel {
 struct Settings {
     folders: Vec<PathBuf>,
     notifications: bool,
+    daily: bool,
+    checked: u64,
     model: Generation,
     colors: [[Rgb; 2]; 2],
     lighting: u8,
@@ -97,6 +100,8 @@ impl Default for Settings {
         Self {
             folders: vec![],
             notifications: false,
+            daily: false,
+            checked: 0,
             model: Generation::Two,
             colors: DEFAULT_COLORS,
             lighting: 3,
@@ -106,6 +111,13 @@ impl Default for Settings {
         }
     }
 }
+#[cfg(test)]
+fn config() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| tempfile::tempdir().unwrap().keep())
+        .join("prefs.json")
+}
+#[cfg(not(test))]
 fn config() -> PathBuf {
     #[cfg(target_os = "macos")]
     let base = std::env::home_dir()
@@ -161,6 +173,7 @@ struct Verification {
 struct Browser {
     storage: storage_ui::View,
     discover_filter: u8,
+    confirm_clear: bool,
     worker: Option<thread::JoinHandle<()>>,
     close_blocked: bool,
     verification: Option<Verification>,
@@ -390,6 +403,7 @@ impl App {
             }
         }
         self.support.event(Diagnostic::Begin(match task {
+            Task::Package(_) => "Package management started",
             Task::Storage(_) => "Storage diagnostics started",
             Task::Manage(..) => "Homebrew management started",
             Task::Inventory(_) => "Directory read started",
@@ -403,7 +417,8 @@ impl App {
         self.browser.busy = true;
         self.browser.can_stop = matches!(
             task,
-            Task::Storage(_)
+            Task::Package(_)
+                | Task::Storage(_)
                 | Task::Queue(_)
                 | Task::Manage(..)
                 | Task::Inventory(_)
@@ -412,6 +427,7 @@ impl App {
                 | Task::Install(_)
         );
         self.browser.status = match task {
+            Task::Package(_) => "Preparing files…",
             Task::Storage(_) => "Checking storage…",
             Task::Manage(..) => "Preparing homebrew changes…",
             Task::Inventory(_) => "Scanning homebrew…",
@@ -483,7 +499,11 @@ impl App {
                 && std::env::var_os("ORBIT_LIVE_CAPTURE").is_none()
                 && std::env::var_os("ORBIT_STORAGE_FIXTURE").is_some()
             {
-                self.run(Task::Storage(library::storage::Request::Scan(true)));
+                if let Some(from) = std::env::var_os("ORBIT_MIGRATION_FIXTURE") {
+                    self.run(Task::Package(library::package::Job::Migration(from.into())));
+                } else {
+                    self.run(Task::Storage(library::storage::Request::Scan(true)));
+                }
             }
             return;
         }
@@ -639,6 +659,37 @@ impl App {
                 }
                 Message::Catalog(result) => {
                     self.browser.fetching = false;
+                    if let Ok(entries) = &result
+                        && self.prefs.daily
+                    {
+                        let count = self
+                            .browser
+                            .listing
+                            .as_ref()
+                            .and_then(|l| l.installed.as_ref())
+                            .map_or(0, |apps| {
+                                apps.iter()
+                                    .filter(|a| {
+                                        entries.iter().any(|p| {
+                                            p.enabled()
+                                                && p.matches(a)
+                                                && p.identity(&a.title)
+                                                && p.newer(a)
+                                        })
+                                    })
+                                    .count()
+                            });
+                        if count > 0 {
+                            self.notice =
+                                format!("{count} possible homebrew updates. Review in Homebrew.");
+                            #[cfg(target_os = "macos")]
+                            if self.prefs.notifications {
+                                thread::spawn(|| {
+                                    let _=std::process::Command::new("/usr/bin/osascript").args(["-e",r#"display notification "Homebrew updates available" with title "Orbit""#]).status();
+                                });
+                            }
+                        }
+                    }
                     self.browser.needs_check = result.is_ok();
                     self.browser.catalog = Some(result);
                 }
@@ -740,6 +791,15 @@ impl App {
                         }
                     }
                     match result {
+                        Ok(Output::Review(plan)) => {
+                            if !reload && matches!(self.panel, Some(Panel::Apps | Panel::Storage)) {
+                                let label = plan.label.clone();
+                                self.browser.waiting = Some((
+                                    Task::Package(library::package::Job::Apply(plan)),
+                                    label,
+                                ));
+                            }
+                        }
                         Ok(Output::Storage(d, r)) => {
                             if self
                                 .browser
@@ -841,6 +901,10 @@ impl App {
                             self.browser.query.clear();
                         }
                         Ok(Output::Saved(s)) => {
+                            if self.panel == Some(Panel::Storage) {
+                                self.browser.storage = Default::default();
+                                self.browser.storage.message = s.clone();
+                            }
                             self.browser.recent.insert(0, s);
                             self.browser.recent.truncate(20);
                             if self.panel == Some(Panel::Apps) {
@@ -1419,6 +1483,26 @@ impl eframe::App for App {
             self.support.active();
         }
         self.process();
+        if self.prefs.daily
+            && self.shot.is_none()
+            && !self.browser.fetching
+            && !self.browser.busy
+            && self.browser.waiting.is_none()
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if now.saturating_sub(self.prefs.checked) >= 86400 {
+                self.prefs.checked = now;
+                let _ = self.prefs.save();
+                self.browser.fetching = true;
+                self.background(|| {
+                    Message::Catalog(homebrew::load_catalog(false).map_err(|e| e.to_string()))
+                });
+            }
+            ctx.request_repaint_after(Duration::from_secs(60));
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.browser.busy {
             self.browser.close_blocked = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);

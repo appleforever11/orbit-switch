@@ -139,7 +139,28 @@ pub fn asset_hints(app: &str) -> Vec<String> {
         .filter(|pin| pin.dest.trim_start_matches('/').eq_ignore_ascii_case(app))
         .flat_map(|pin| {
             let base = pin.dest.rsplit_once('/').unwrap().0.trim_start_matches('/');
-            pin.hints.iter().map(move |file| format!("{base}/{file}"))
+            let data: &[&str] = match pin.id {
+                "fnvounce" => &[
+                    "switch/fnv/FalloutNV.exe",
+                    "switch/fnv/Fallout_default.ini",
+                    "switch/fnv/Data",
+                ],
+                "fo3ounce" => &[
+                    "switch/fo3/Fallout3.exe",
+                    "switch/fo3/Fallout_default.ini",
+                    "switch/fo3/Data",
+                ],
+                "balatro-switch2" => &["switch/balatro/game"],
+                "halflife-switch2" => &["switch/xash3d/valve"],
+                "perfectdark-switch2" => &["switch/pd/data"],
+                "reblue" => &["switch/reblue/game"],
+                "recharged-nx2" => &["switch/recharged/game"],
+                _ => &[],
+            };
+            pin.hints
+                .iter()
+                .map(move |file| format!("{base}/{file}"))
+                .chain(data.iter().map(|s| s.to_string()))
         })
         .collect()
 }
@@ -155,6 +176,7 @@ pub struct Package {
     pin: &'static Pin<'static>,
     pub curated: bool,
     pub executable_sha256: Option<String>,
+    offline_only: bool,
     pub asset: Asset,
     pub title: &'static str,
     pub repo: &'static str,
@@ -239,6 +261,7 @@ fn select(feed: Feed) -> Vec<Package> {
                 } else {
                     None
                 },
+                offline_only: false,
                 asset: record.asset.clone(),
                 title,
                 repo,
@@ -248,7 +271,43 @@ fn select(feed: Feed) -> Vec<Package> {
         })
         .collect()
 }
+pub fn cache() -> std::path::PathBuf {
+    crate::config().with_file_name("Verified Packages")
+}
+pub fn clear_cache() -> Result<String> {
+    let mut freed = 0;
+    for f in std::fs::read_dir(cache())? {
+        let f = f?;
+        let name = f.file_name();
+        let Some(key) = name.to_str() else { continue };
+        if f.file_type()?.is_file() && key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let size = f.metadata()?.len();
+            std::fs::remove_file(f.path())?;
+            freed += size;
+        }
+    }
+    Ok(format!(
+        "Cleared {} of cached downloads",
+        crate::library::units(freed)
+    ))
+}
+pub fn offline() -> Result<Vec<Package>> {
+    let mut entries = select(serde_json::from_reader(std::fs::File::open(
+        cache().join("catalog.json"),
+    )?)?);
+    entries.retain(|a| a.available() && a.cached());
+    for pkg in &mut entries {
+        pkg.offline_only = true;
+        pkg.recall_archive();
+    }
+    ensure!(!entries.is_empty(), "No cached releases available");
+    Ok(entries)
+}
 pub fn catalog() -> Result<Vec<Package>> {
+    load_catalog(true)
+}
+pub fn load_catalog(inspect_zip: bool) -> Result<Vec<Package>> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
@@ -261,15 +320,24 @@ pub fn catalog() -> Result<Vec<Package>> {
         .body_mut()
         .with_config()
         .limit(4_000_000)
-        .read_json()?;
-    let mut result = select(feed);
+        .read_to_vec()?;
+    let mut result = select(serde_json::from_slice(&feed)?);
+    if !result.is_empty() {
+        let _ = (|| -> Result<()> {
+            std::fs::create_dir_all(cache())?;
+            let file = tempfile::NamedTempFile::new_in(cache())?;
+            std::fs::write(file.path(), feed)?;
+            file.persist(cache().join("catalog.json"))?;
+            Ok(())
+        })();
+    }
     for pkg in &mut result {
         pkg.recall_archive();
     }
     // The feed hashes the whole ZIP. Only the Switch 2 NRO is installed.
     for pkg in result
         .iter_mut()
-        .filter(|p| p.title == "Sphaira" && p.executable_sha256.is_none())
+        .filter(|p| inspect_zip && p.title == "Sphaira" && p.executable_sha256.is_none())
     {
         if pkg.asset.sha256 == "0d0ba4af8d279faf4719e17892692bb1a3e25ed85ab580638d05f0919d1af926" {
             pkg.executable_sha256 =
@@ -332,7 +400,49 @@ impl Package {
                 && self.pin.asset == self.asset.asset
                 && self.pin.tag == self.asset.release_tag)
     }
+    pub fn components(&self) -> &'static [(&'static str, &'static str)] {
+        match self.id() {
+            "nx2linux" => &[(
+                "NX2Linux-0.5.1-Beta/NX2Linux.nro",
+                "switch/NX2Linux/NX2Linux.nro",
+            )],
+            "revc" => &[("reVC-oal-switch/reVC.nro", "switch/reVC/reVC.nro")],
+            "drako3d" => &[("", "kaihen/lib/libdrako3d.so.1")],
+            "sdl3" => &[("", "kaihen/lib/libSDL3.so.0")],
+            "ftpd-plugin" => &[("kaihen/plugins/ftpd.nso", "kaihen/plugins/ftpd.nso")],
+            "ouncerpc" => &[(
+                "ouncerpc/SD Card/kaihen/plugins/ouncerpc.nso",
+                "kaihen/plugins/ouncerpc.nso",
+            )],
+            "kai-menu-music" => &[
+                (
+                    "kaihen/plugins/kai-menu-music.nso",
+                    "kaihen/plugins/kai-menu-music.nso",
+                ),
+                (
+                    "switch/kai-menu-music-selector/kai-menu-music-selector.nro",
+                    "switch/kai-menu-music-selector/kai-menu-music-selector.nro",
+                ),
+            ],
+            "hbmenu" => &[("", "hbmenu.nro")],
+            "hbmenu-official" => &[("sdcard/hbmenu.nro", "hbmenu.nro")],
+            _ => &[],
+        }
+    }
+    pub fn available(&self) -> bool {
+        self.enabled()
+            || (!self.components().is_empty()
+                && self.pin.sha == self.asset.sha256
+                && self.pin.asset == self.asset.asset
+                && self.pin.tag == self.asset.release_tag)
+    }
     pub fn details(&self) -> String {
+        if matches!(self.id(), "nx2linux" | "revc") && self.available() {
+            return "Compressed bundle · Requires additional user files".into();
+        }
+        if self.available() && !self.components().is_empty() {
+            return "Component · Review each file · Requires card root".into();
+        }
         if !self.enabled() {
             return "Manual setup · Open the publisher’s installation guide".into();
         }
@@ -343,7 +453,7 @@ impl Package {
             return "Community · Standalone NRO".into();
         }
         format!(
-            "Community ZIP · {} files · Primary NRO only",
+            "Community ZIP · {} files · Review package files",
             self.pin.files
         )
     }
@@ -398,7 +508,9 @@ impl Package {
         let a = &self.asset;
         if !self.curated {
             ensure!(
-                self.enabled() && self.pin.dest.starts_with("/switch/") && self.pin.sha.len() == 64,
+                self.available()
+                    && (self.pin.dest.starts_with("/switch/") || !self.components().is_empty())
+                    && self.pin.sha.len() == 64,
                 "Manual setup required for this release"
             );
             let route = if self.pin.url.starts_with("https://gitlab.com/") {
@@ -440,19 +552,60 @@ impl Package {
             self.repo, a.release_tag, name
         ))
     }
-    fn fetch(&self, progress: &crate::library::Progress<'_>) -> Result<tempfile::NamedTempFile> {
+    pub fn id(&self) -> &'static str {
+        self.pin.id
+    }
+    pub fn cached(&self) -> bool {
+        self.asset.sha256.len() == 64
+            && self.asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && cache()
+                .join(&self.asset.sha256)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    }
+    pub fn locate(&self, zip: &mut zip::ZipArchive<tempfile::NamedTempFile>) -> Result<String> {
+        let names = zip.file_names().collect::<Vec<_>>();
+        if names.contains(&self.pin.member) {
+            return Ok(self.pin.member.into());
+        }
+        let suffix = format!("/{}", self.pin.member);
+        let matches = names
+            .into_iter()
+            .filter(|s| s.ends_with(&suffix))
+            .collect::<Vec<_>>();
+        ensure!(
+            matches.len() == 1,
+            "Archive layout changed or ambiguous. Review publisher instructions."
+        );
+        Ok(matches[0].into())
+    }
+    pub fn fetch(
+        &self,
+        progress: &crate::library::Progress<'_>,
+    ) -> Result<tempfile::NamedTempFile> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Seek, Write};
+        let url = self.url()?;
+        let path = cache().join(&self.asset.sha256);
+        if self.cached() {
+            (progress.update)(format!("Checking cached {}", self.title));
+            let mut tmp = tempfile::NamedTempFile::new()?;
+            std::io::copy(&mut std::fs::File::open(&path)?, &mut tmp)?;
+            ensure!(
+                crate::library::manage::digest(tmp.path())? == self.asset.sha256,
+                "Cached package changed. Clear the cache and retry."
+            );
+            tmp.rewind()?;
+            return Ok(tmp);
+        }
+        ensure!(!self.offline_only, "Cached package no longer available");
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .https_only(true)
                 .timeout_global(Some(Duration::from_secs(600)))
                 .build(),
         );
-        let mut response = agent
-            .get(self.url()?)
-            .header("User-Agent", "Orbit-Switch")
-            .call()?;
+        let mut response = agent.get(url).header("User-Agent", "Orbit-Switch").call()?;
         let mut input = response.body_mut().as_reader();
         let mut out = tempfile::NamedTempFile::new()?;
         let mut hash = Sha256::new();
@@ -479,6 +632,13 @@ impl Package {
                 && format!("{:x}", hash.finalize()) == self.asset.sha256,
             "Package checksum or size mismatch"
         );
+        let _ = (|| -> Result<()> {
+            std::fs::create_dir_all(cache())?;
+            let tmp = tempfile::NamedTempFile::new_in(cache())?;
+            std::fs::copy(out.path(), tmp.path())?;
+            tmp.persist_noclobber(path)?;
+            Ok(())
+        })();
         out.rewind()?;
         Ok(out)
     }
@@ -508,7 +668,8 @@ impl Package {
         let mut out = self.fetch(progress)?;
         if self.archive() {
             let mut zip = zip::ZipArchive::new(out)?;
-            let nro = zip.by_name(self.pin.member)?;
+            let member = self.locate(&mut zip)?;
+            let nro = zip.by_name(&member)?;
             ensure!(
                 nro.enclosed_name().is_some() && !nro.is_symlink() && nro.name().ends_with(".nro"),
                 "Unsafe archive member"
@@ -599,11 +760,11 @@ mod tests {
         println!("Matched {} projects", apps.len());
         assert!(apps.iter().any(|a| a.title == "JKSV-NS2"));
         println!(
-            "{} active packages, {} executable routes",
+            "{} active projects, {} mapped packages",
             apps.len(),
-            apps.iter().filter(|a| a.enabled()).count()
+            apps.iter().filter(|a| a.available()).count()
         );
-        for app in apps.iter().filter(|a| a.enabled()) {
+        for app in apps.iter().filter(|a| a.available()) {
             app.url()?;
         }
         Ok(())
@@ -634,4 +795,46 @@ fn validate_catalog_index() {
     assert_eq!(ids.len(), 146);
     assert_eq!(pins().iter().filter(|p| !p.dest.is_empty()).count(), 133);
     assert_eq!(pins().iter().filter(|p| !p.member.is_empty()).count(), 52);
+}
+
+impl Package {
+    pub fn compatibility(&self) -> String {
+        let kind = if !self.available() {
+            "Manual installation"
+        } else if self.curated {
+            "Curated Switch 2 release"
+        } else {
+            "Community Switch 2 release · runtime unconfirmed"
+        };
+        let desc = self.asset.description.to_lowercase();
+        let extra = if [
+            "require",
+            "needs ",
+            "your own",
+            "bring ",
+            "bios",
+            "depends",
+            "game files",
+        ]
+        .iter()
+        .any(|s| desc.contains(s))
+        {
+            " · Check publisher prerequisites before launching"
+        } else {
+            ""
+        };
+        let specific = match self.id() {
+            "nx2linux" => " · Guest disk setup requires a separate Linux PC",
+            "revc" => " · Provide your own PC game files",
+            "hbmenu" | "hbmenu-official" => " · Replaces the root menu. Choose one build",
+            "ftpd-plugin" => " · FTP network service. Use only on an isolated trusted network",
+            "ouncerpc" => " · Requires a separate desktop companion",
+            "kai-menu-music" => " · User-provided audio required",
+            "okaihen" => " · Requires kaiHEN libraries, SDL3 and drako3d",
+            "drako3d" | "sdl3" => " · Shared library. Verify compatibility with installed apps",
+            "papercut-ounce" => " · US build only. Other regions require manual setup",
+            _ => extra,
+        };
+        format!("{kind}{specific}")
+    }
 }

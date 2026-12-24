@@ -84,7 +84,7 @@ fn filesystem(fs: &Fs<'_>) -> String {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
     result.unwrap_or_else(|| "Local filesystem · type unavailable".into())
 }
-fn category(path: &str) -> &'static str {
+pub(super) fn category(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or_default();
     if path.starts_with("jksv/")
         || path.starts_with("switch/checkpoint/saves/")
@@ -188,6 +188,52 @@ fn hidden(dir: &Folder, rel: &str, r: &mut Report) -> Result<()> {
     }
     Ok(())
 }
+// Scan declared NRO image data in chunks. Literal references are advisory, not proof of linkage.
+const LIBS: [&str; 10] = [
+    "libdrako3d.so.1",
+    "libSDL3.so.0",
+    "libounce.so.1",
+    "libstdc++.so.6",
+    "libouncevk.so.1",
+    "libouncevk-gl.so.1",
+    "libvulkan.so.1",
+    "libEGL.so.1",
+    "libGLESv2.so.2",
+    "libGL.so.1",
+];
+async fn references(
+    fs: &Fs<'_>,
+    folder: &Folder,
+    file: &Entry,
+    p: &Progress<'_>,
+) -> Result<HashSet<&'static str>> {
+    let header = inventory::slice(fs, folder, file, 0, 128).await?;
+    let limit = u32::from_le_bytes(header[24..28].try_into()?) as u64;
+    ensure!(
+        &header[16..20] == b"NRO0" && (128..=file.size).contains(&limit),
+        "Invalid image"
+    );
+    let mut found = HashSet::new();
+    let mut offset = 0;
+    while offset < limit {
+        p.check()?;
+        let n = (limit - offset).min(CHUNK as u64) as usize;
+        let bytes = inventory::slice(fs, folder, file, offset, n).await?;
+        for token in bytes
+            .split(|b| *b == 0)
+            .filter(|v| v.starts_with(b"lib") && v.len() < 32)
+        {
+            if let Some(name) = LIBS.iter().find(|name| name.as_bytes() == token) {
+                found.insert(*name);
+            }
+        }
+        if offset + n as u64 == limit {
+            break;
+        }
+        offset += n as u64 - 32;
+    }
+    Ok(found)
+}
 async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Result<Report> {
     let mut r = Report {
         capacity: drive.capacity,
@@ -201,6 +247,7 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
     let mut seen = HashSet::new();
     let mut sizes: HashMap<u64, Vec<(Folder, Entry, String)>> = HashMap::new();
     let mut paths = HashSet::new();
+    let mut libs = vec![];
     let mut large = vec![];
     let mut apps = vec![];
     let mut last = Instant::now();
@@ -265,6 +312,9 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
                     r.add("Excluded folders", path);
                     continue;
                 }
+                if lower.starts_with("switch/") {
+                    paths.insert(lower.clone());
+                }
                 r.folders += 1;
                 todo.push((
                     Folder {
@@ -282,7 +332,7 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             if group == "Configuration" {
                 r.config.push(path.clone());
             }
-            if lower.starts_with("switch/") {
+            if lower.starts_with("switch/") || lower.starts_with("kaihen/lib/") {
                 paths.insert(lower.clone());
             }
             if entry.is_app() {
@@ -296,6 +346,20 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
                                     &(u32::from_le_bytes(buf[24..28].try_into().unwrap()) as u64),
                                 )
                         });
+                if ok && deep && !direct {
+                    (p.update)(format!("Checking libraries · {path}"));
+                    match references(fs, &dir, &entry, p).await {
+                        Ok(names) => {
+                            for name in names {
+                                libs.push((path.clone(), name));
+                            }
+                        }
+                        Err(_) => {
+                            p.check()?;
+                            r.add("Library check unavailable", path.clone());
+                        }
+                    }
+                }
                 if !ok {
                     r.add("Invalid or unreadable NRO headers", path.clone());
                 }
@@ -324,6 +388,16 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
     large.sort_by(|a, b| b.cmp(a));
     for (size, path) in large {
         r.add("Large files · 100 MB+", format!("{} · {path}", units(size)));
+    }
+    libs.sort();
+    for (file, name) in libs {
+        let lib = format!("kaihen/lib/{name}");
+        if !paths.contains(&lib.to_lowercase()) {
+            r.add(
+                "Possible missing shared libraries",
+                format!("{file} · {lib}"),
+            );
+        }
     }
     for app in apps {
         for expected in crate::homebrew::asset_hints(&app) {
@@ -453,10 +527,20 @@ async fn config(fs: &Fs<'_>, drive: &Drive, dest: &Path, p: &Progress<'_>) -> Re
         fs::File::create_new(temp.path().join("SHA256.json"))?,
         &hashes,
     )?;
+    let dir = temp.keep();
+    let _ = (|| -> Result<()> {
+        let index = crate::config().with_file_name("Configuration Backups");
+        fs::create_dir_all(&index)?;
+        serde_json::to_writer(
+            fs::File::create_new(index.join(dir.file_name().unwrap()))?,
+            &dir,
+        )?;
+        Ok(())
+    })();
     Ok(format!(
         "Verified {} settings files · {}",
         files.len(),
-        temp.keep().display()
+        dir.display()
     ))
 }
 fn speed(bytes: u64, t: Instant) -> String {
@@ -610,6 +694,7 @@ mod tests {
         let mut nro = [0; 128];
         nro[16..20].copy_from_slice(b"NRO0");
         nro[24] = 128;
+        nro[40..52].copy_from_slice(b"libSDL3.so.0");
         fs::write(root.join("switch/test/test.nro"), nro)?;
         fs::write(root.join("test.part"), b"abc")?;
         fs::File::create(root.join("big.bin"))?.set_len(100_000_001)?;
@@ -625,6 +710,10 @@ mod tests {
             panic!()
         };
         assert_eq!(report.duplicates, 3);
+        assert_eq!(
+            report.findings["Possible missing shared libraries"].len(),
+            1
+        );
         assert_eq!(report.categories["Save exports"], 4);
         assert_eq!(
             report.findings["Invalid or unreadable NRO headers"],

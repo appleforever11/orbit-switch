@@ -35,7 +35,7 @@ pub(super) fn primary(ui: &mut Ui, label: &str) -> bool {
     )
     .clicked()
 }
-fn brief(s: &str, limit: usize) -> String {
+pub(super) fn brief(s: &str, limit: usize) -> String {
     if s.chars().count() <= limit {
         s.to_owned()
     } else {
@@ -756,6 +756,9 @@ impl App {
         let mut check = false;
         let mut history = false;
         let mut changes = vec![];
+        let mut job = None;
+        let mut offline = false;
+        let mut clear_cache = false;
         let mut install = None;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.browser.section, 0, "Installed");
@@ -794,8 +797,8 @@ impl App {
         };
         let automatic = |app: &homebrew::Installed| {
             matching(app).filter(|pkg| {
-                (pkg.curated
-                    || (!pkg.archive() && pkg.destination().eq_ignore_ascii_case(&app.path)))
+                !pkg.archive()
+                    && (pkg.curated || pkg.destination().eq_ignore_ascii_case(&app.path))
                     && pkg.status(app) == "Update available"
                     && apps.iter().filter(|other| pkg.matches(other)).count() == 1
             })
@@ -849,9 +852,16 @@ impl App {
         let section = self.browser.section;
         if section == 1 && !catalog.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                for (i, label) in ["All", "Curated", "Standalone NRO", "ZIP", "Manual"]
-                    .iter()
-                    .enumerate()
+                for (i, label) in [
+                    "All",
+                    "Curated",
+                    "Standalone NRO",
+                    "ZIP",
+                    "Manual",
+                    "Components",
+                ]
+                .iter()
+                .enumerate()
                 {
                     ui.selectable_value(&mut self.browser.discover_filter, i as u8, *label);
                 }
@@ -859,12 +869,40 @@ impl App {
             note(
                 ui,
                 format!(
-                    "{} catalog entries · {} executable routes · {} manual. ZIP installs copy only the primary NRO.",
+                    "{} catalog entries · {} mapped packages · {} manual. Review ZIP contents before installation.",
                     catalog.len(),
-                    catalog.iter().filter(|p| p.enabled()).count(),
-                    catalog.iter().filter(|p| !p.enabled()).count()
+                    catalog.iter().filter(|p| p.available()).count(),
+                    catalog.iter().filter(|p| !p.available()).count()
                 ),
             );
+        }
+        if switch2 {
+            ui.horizontal_wrapped(|ui| {
+                if self.browser.confirm_clear {
+                    clear_cache = ui
+                        .add_enabled(
+                            !self.browser.fetching,
+                            Button::new("Remove cached downloads"),
+                        )
+                        .clicked();
+                    if clear_cache || ui.button("Cancel").clicked() {
+                        self.browser.confirm_clear = false;
+                    }
+                } else if ui.button("Clear cache…").clicked() {
+                    self.browser.confirm_clear = true;
+                }
+                offline = ui
+                    .add_enabled(!self.browser.fetching, Button::new("Cached releases"))
+                    .on_hover_text("Load the last saved catalog and downloaded packages locally.")
+                    .clicked();
+                if ui
+                    .checkbox(&mut self.prefs.daily, "Check daily while Orbit is open")
+                    .changed()
+                    && let Err(e) = self.prefs.save()
+                {
+                    self.notice = e.to_string();
+                }
+            });
         }
         let filter = self.browser.discover_filter;
         let mut shown = 0;
@@ -873,6 +911,33 @@ impl App {
             .max_height((ui.ctx().content_rect().height() - 495.).clamp(170., 380.))
             .show(ui, |ui| {
                 if section == 3 {
+                    if writable{
+                        job=package_ui::utilities(ui);
+                        ui.collapsing("Settings backups",|ui|{
+                            note(ui,"Settings are stored in the folders you selected. Use Restore settings to locate a moved backup.");
+                            let index=config().with_file_name("Configuration Backups");
+                            for entry in fs::read_dir(index).into_iter().flatten().flatten(){
+                                if let Ok(bytes)=fs::read(entry.path()) && let Ok(path)=serde_json::from_slice::<PathBuf>(&bytes){
+                                    ui.horizontal_wrapped(|ui|{
+                                        if ui.button("Review restore…").clicked(){job=Some(library::package::Job::Settings(path.clone()));}
+                                        note(ui,path.display().to_string());
+                                    });
+                                }
+                            }
+                        });
+                        ui.collapsing("Package and migration recovery",|ui|{
+                            note(ui,"Undo restores verified originals and removes newly added files only if they still match the applied version.");
+                            let records=library::package::records();
+                            if records.is_empty(){ui.label("No retained packages.");}
+                            for path in records{
+                                let title=fs::read_to_string(path.join("title.txt")).unwrap_or_default();
+                                ui.horizontal_wrapped(|ui|{
+                                    if ui.button("Review undo…").clicked(){job=Some(library::package::Job::Undo(path.clone()));}
+                                    ui.label(title);note(ui,path.file_name().unwrap().to_string_lossy());
+                                });
+                            }
+                        });
+                    }
                     note(
                         ui,
                         format!(
@@ -911,7 +976,7 @@ impl App {
                 } else if section == 1 {
                     for pkg in catalog
                         .iter()
-                        .filter(|pkg|match filter{1=>pkg.curated,2=>pkg.enabled()&&!pkg.archive(),3=>pkg.enabled()&&pkg.archive(),4=>!pkg.enabled(),_=>true})
+                        .filter(|pkg|match filter{1=>pkg.curated,2=>pkg.enabled()&&!pkg.archive(),3=>pkg.enabled()&&pkg.archive(),4=>!pkg.available(),5=>pkg.available()&&!pkg.components().is_empty(),_=>true})
                         .filter(|pkg|[pkg.title,pkg.repo,pkg.asset.author.as_str(),pkg.asset.asset.as_str(),pkg.asset.description.as_str()].iter().any(|s|s.to_lowercase().contains(&query)))
                     {
                         shown += 1;
@@ -920,12 +985,14 @@ impl App {
                             ui.strong(pkg.title);
                             ui.label(&pkg.version);
                             if pkg.asset.size>0{ui.label(units(pkg.asset.size));}
-                            if apps
+                            if !pkg.components().is_empty() && pkg.available(){
+                                if writable&&ui.button("Review component…").clicked(){job=Some(library::package::Job::Component(Box::new(pkg.clone())));}
+                            }else if apps
                                 .iter()
                                 .any(|a| pkg.matches(a) || pkg.identity(&a.title))
                             {
                                 ui.colored_label(SKY, "Detected");
-                            } else if writable && pkg.enabled() && ui.button(if pkg.curated{"Install…"}else{"Review NRO…"}).clicked() {
+                            } else if writable && pkg.enabled() && ui.button(if pkg.archive(){"Review package…"}else if pkg.curated{"Install…"}else{"Review NRO…"}).clicked() {
                                 changes.push(Change {
                                     current: None,
                                     action: Action::Release(pkg.clone()),
@@ -938,6 +1005,9 @@ impl App {
                         note(ui,format!("{} · {}",pkg.repo,pkg.details()));
                         ui.push_id(pkg.repo,|ui|{ui.collapsing("Details",|ui|{
                             ui.label(&pkg.asset.description);
+                            note(ui,pkg.compatibility());
+                            for (_,path) in pkg.components(){note(ui,format!("Shared target · /{path}"));}
+                            if pkg.cached(){ui.label("Available in local cache");}
                             note(ui,format!("Author · {}",pkg.asset.author));
                             if pkg.enabled(){
                                 note(ui,format!("Target · {}",pkg.destination()));
@@ -1056,7 +1126,10 @@ impl App {
                                             pick(Action::Replace(path));
                                         }
                                     }
-                                    if writable && ui.button("Uninstall…").clicked() {
+                                    if writable && library::package::managed(&list.drive,&app.path) && ui.button("Remove managed files…").clicked(){
+                                        ui.close();job=Some(library::package::Job::Uninstall(app.path.clone()));
+                                    }
+                                    if writable && ui.button("Remove NRO only…").clicked() {
                                         ui.close();
                                         pick(Action::Remove);
                                     }
@@ -1079,6 +1152,27 @@ impl App {
                     );
                 }
             });
+        if clear_cache {
+            self.browser.fetching = true;
+            self.background(|| {
+                Message::SavedArchive(homebrew::clear_cache().unwrap_or_else(|e| e.to_string()))
+            });
+            return;
+        }
+        if offline {
+            self.browser.fetching = true;
+            self.browser.section = 1;
+            self.background(|| Message::Catalog(homebrew::offline().map_err(|e| e.to_string())));
+            return;
+        }
+        if changes.len() == 1 && matches!(&changes[0].action, Action::Release(pkg) if pkg.archive())
+        {
+            job = Some(library::package::Job::Release(Box::new(changes.remove(0))));
+        }
+        if let Some(job) = job {
+            self.run(Task::Package(job));
+            return;
+        }
         if !changes.is_empty() {
             let destination = match &list.drive.source {
                 Source::Local(p) => p.display().to_string(),
@@ -1298,6 +1392,20 @@ impl App {
         }
         if let Some((mut task, msg)) = self.browser.waiting.take() {
             ui.strong(&msg);
+            if let Task::Package(library::package::Job::Apply(plan)) = &mut task {
+                let enabled = package_ui::review(ui, plan);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(enabled, Button::new("Apply and verify"))
+                        .clicked()
+                    {
+                        self.run(task);
+                    } else if !ui.button("Cancel").clicked() {
+                        self.browser.waiting = Some((task, msg));
+                    }
+                });
+                return;
+            }
             let mut label = "Send and verify";
             if let Task::Manage(changes, keep, ..) = &mut task {
                 use library::manage::Action;

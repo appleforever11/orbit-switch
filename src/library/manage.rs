@@ -1,4 +1,4 @@
-//! Only single NROs are managed. Never unpack a release over an SD tree.
+//! Single NRO actions and the verified file swap shared with package transactions.
 use super::*;
 use crate::homebrew::{Installed, Package};
 use sha2::{Digest, Sha256};
@@ -110,7 +110,7 @@ async fn rename(fs: &Fs<'_>, dir: &Folder, e: &Entry, to: &str) -> Result<()> {
     }
     Ok(())
 }
-async fn remove(fs: &Fs<'_>, dir: &Folder, e: &Entry) -> Result<()> {
+pub(super) async fn remove(fs: &Fs<'_>, dir: &Folder, e: &Entry) -> Result<()> {
     ensure!(!e.folder, "Refusing to remove a folder");
     match fs {
         Fs::Local(_) => fs::remove_file(dir.local.join(&e.name))?,
@@ -236,23 +236,32 @@ async fn apply(
     }
     let source = source.context("Missing replacement")?;
     let upload = Upload::homebrew(source)?;
+    swap(fs, &dir, name, old, original_hash, upload, p).await
+}
+pub(super) async fn swap(
+    fs: &Fs<'_>,
+    dir: &Folder,
+    name: &str,
+    old: Option<&Entry>,
+    original_hash: Option<String>,
+    upload: Upload,
+    p: &Progress<'_>,
+) -> Result<()> {
     p.check()?;
     if let Fs::Local(_) = fs {
+        let dst = dir.local.join(name);
+        if old.is_none() {
+            return upload.write_new(&dst, p);
+        }
         let stage = tempfile::tempdir_in(&dir.local)?;
         let file = stage.path().join("verified");
         upload.write_new(&file, p)?;
         p.check()?;
-        let dst = dir.local.join(name);
-        if old.is_some() {
-            ensure!(
-                Some(digest(&dst)?) == original_hash,
-                "Original changed during verification"
-            );
-            fs::rename(file, dst)?;
-        } else {
-            ensure!(!dst.try_exists()?, "Destination now exists");
-            fs::rename(file, dst)?;
-        }
+        ensure!(
+            Some(digest(&dst)?) == original_hash,
+            "Original changed during verification"
+        );
+        fs::rename(file, dst)?;
         return Ok(());
     }
     let Fs::Remote(storage) = fs else {
@@ -265,7 +274,7 @@ async fn apply(
     let stage = format!("orbit-{token:x}.part");
     let previous = format!("orbit-{token:x}.old");
     upload_new(storage, dir.parent, &stage, upload, p).await?;
-    let fresh = list(fs, &dir).await?;
+    let fresh = list(fs, dir).await?;
     let staged = fresh
         .iter()
         .find(|e| e.name == stage && !e.folder)
@@ -278,11 +287,11 @@ async fn apply(
         "Original changed during verification"
     );
     if let Err(err) = p.check() {
-        let _ = remove(fs, &dir, staged).await;
+        let _ = remove(fs, dir, staged).await;
         return Err(err);
     }
-    if let Err(err) = rename(fs, &dir, original, &previous).await {
-        let _ = remove(fs, &dir, staged).await;
+    if let Err(err) = rename(fs, dir, original, &previous).await {
+        let _ = remove(fs, dir, staged).await;
         return Err(err);
     }
     // Finish the swap even if Stop was pressed after the original moved.
@@ -290,14 +299,14 @@ async fn apply(
         name: previous.clone(),
         ..original.clone()
     };
-    if let Err(err) = rename(fs, &dir, staged, name).await {
-        rename(fs, &dir, &saved, name).await.with_context(|| {
+    if let Err(err) = rename(fs, dir, staged, name).await {
+        rename(fs, dir, &saved, name).await.with_context(|| {
             format!("Restore from Homebrew Backups. Original retained as {previous}")
         })?;
-        let _ = remove(fs, &dir, staged).await;
+        let _ = remove(fs, dir, staged).await;
         return Err(err.context("Original restored"));
     }
-    let final_list = list(fs, &dir).await?;
+    let final_list = list(fs, dir).await?;
     ensure!(
         final_list
             .iter()
@@ -307,7 +316,7 @@ async fn apply(
                 .any(|e| e.name == previous && e.id == saved.id),
         "Check the destination. Backup retained."
     );
-    remove(fs, &dir, &saved)
+    remove(fs, dir, &saved)
         .await
         .context("Updated. Could not remove previous staging file")
 }
