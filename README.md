@@ -21,7 +21,7 @@ I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
 
 | Platform | Download | How to run |
 | --- | --- | --- |
-| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.2.2 is Developer ID signed, notarized by Apple and stapled. |
+| macOS 13 or later on Apple silicon | macOS arm64 ZIP | Unzip and copy Orbit to Applications. Version 0.3.1 is Developer ID signed, notarized by Apple and stapled. |
 | Ubuntu 24.04 on x86-64 | amd64 DEB | Install the local package with your software center. Open Orbit from the app launcher. |
 | Linux x86-64 with glibc 2.39 or later | Linux tar.gz | Extract the folder and run `./orbit-switch` from inside it. Install a Vulkan driver, libxkbcommon and libxkbcommon-x11. |
 
@@ -40,6 +40,19 @@ On first launch, choose **Don’t Share** or **Share** for optional usage counts
 [![Getting started in Orbit](docs/screenshots/welcome.jpg)](docs/screenshots/welcome.jpg)
 
 [See the privacy choices](docs/screenshots/privacy.jpg) · [Install Orbit Link](companion/README.md)
+
+## Homebrew Manager in 0.3.1
+
+Open **Homebrew** with a console in MTP mode, a mounted card, a local SD backup, or the `switch` folder itself. Orbit reads names, icons and versions from `/switch` and one directory below. Scans work offline. Choose **Rescan** after changing files outside Orbit.
+
+1. Select the Switch 2 model for local folders. Choose **Check for updates** to fetch public Brewstore metadata on the computer. The console can stay offline. Orbit streams matching NROs to check SHA-256 locally. An exact match counts as up to date even if the embedded version differs. Different builds with the same version need review.
+2. Choose **Update** on an app or **Update all** for unambiguous newer versions. Review the paths and releases. Custom versions and ambiguous matches need manual review. **Discover** offers eleven curated Switch 2 projects. Only the NRO is installed, including the Switch 2 NRO inside Sphaira’s archive. Install additional assets separately if needed.
+3. **Keep a backup** starts checked. Leave it checked to restore the previous NRO from **Backups**. Clear it to discard temporary copies after successful completion. After an error, inspect the recovery location in the message and rescan. Completed updates in a batch stay installed.
+4. Orbit checks download sizes and SHA-256 against the catalog, stages replacements and verifies copies before switching filenames. USB replacements require rename support. Use a card reader if the USB service cannot rename files. Avoid editing the same files in Finder while updating.
+5. The verification summary shows which final files matched their installation source, any unverified items and how many verified changes retained a backup. A checksum confirms file contents. It cannot confirm runtime compatibility.
+6. **Actions** supports manual replacement, backup, reinstall for matched releases and uninstall. Uninstall backs up and removes only the NRO. Settings, saves and plugins stay in place. Backups are local to the computer. Check the selected destination before restoring.
+
+**File Transfer** accepts files and folders. A folder upload skips hidden entries and refuses links and protected names. Pause takes effect between files. Retry checks existing uploads byte for byte and stops at conflicts. If a USB disconnect leaves a partial file, inspect it before retrying. File counts, speed and time estimates are for the current queue and phase. History and pending retries last for the session. Completion notifications are optional.
 
 ## Updates
 

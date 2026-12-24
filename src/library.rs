@@ -1,5 +1,8 @@
 //! An MTP session is scoped to one operation. Always reopen the selected
 //! device and resolve the path again since handles can change on reconnect.
+mod inventory;
+pub mod manage;
+pub mod queue;
 use crate::transfer::{CHUNK, Upload, add_app, meter, upload_new, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageId};
@@ -143,12 +146,16 @@ impl Entry {
 }
 #[derive(Debug, Clone)]
 pub struct Listing {
+    pub installed: Option<Vec<crate::homebrew::Installed>>,
     pub drive: Drive,
     pub path: Vec<String>,
     pub entries: Vec<Entry>,
 }
 #[derive(Clone, Debug)]
 pub enum Task {
+    Queue(queue::Batch),
+    Manage(Vec<manage::Change>, bool, manage::VerifiedCount),
+    Inventory(Vec<crate::homebrew::Package>),
     Probe,
     List(Vec<String>),
     Export(Vec<String>, Entry, PathBuf),
@@ -374,11 +381,39 @@ async fn operation(
 ) -> Result<Output> {
     progress.check()?;
     match task {
+        Task::Manage(changes, keep, verified) => {
+            if keep {
+                manage::run(&fs, &drive, &changes, &manage::vault(), &verified, progress).await
+            } else {
+                let tmp = tempfile::tempdir()?;
+                let result =
+                    manage::run(&fs, &drive, &changes, tmp.path(), &verified, progress).await;
+                if result.is_err() && fs::read_dir(tmp.path())?.next().is_some() {
+                    let path = tmp.keep();
+                    return result.with_context(|| {
+                        format!("Temporary recovery files kept at {}", path.display())
+                    });
+                }
+                result
+            }
+        }
         Task::Probe => Ok(Output::Drives(vec![drive])),
+        Task::Inventory(catalog) => {
+            let path = manage::app_root(&fs);
+            let root = resolve(&fs, &path).await?;
+            let installed = inventory::scan(&fs, root, &catalog, progress).await?;
+            Ok(Output::Folder(Listing {
+                drive,
+                path,
+                entries: vec![],
+                installed: Some(installed),
+            }))
+        }
         Task::List(path) => {
             let here = resolve(&fs, &path).await?;
             let entries = list(&fs, &here).await?;
             Ok(Output::Folder(Listing {
+                installed: None,
                 drive,
                 path,
                 entries,
@@ -391,7 +426,28 @@ async fn operation(
                 .into_iter()
                 .find(|e| e.name == entry.name && e.folder == entry.folder && e.size == entry.size)
                 .context("File changed. Refresh this folder.")?;
-            export(&fs, &here, current, dest, progress).await
+            if current.folder {
+                let name = current.name.clone();
+                ensure!(
+                    !dest.join(&name).try_exists()?,
+                    "Destination already exists"
+                );
+                let stage = tempfile::tempdir_in(&dest)?;
+                let output = export(&fs, &here, current, stage.path().into(), progress).await?;
+                progress.check()?;
+                ensure!(
+                    !dest.join(&name).try_exists()?,
+                    "Destination already exists"
+                );
+                fs::rename(stage.path().join(&name), dest.join(name))?;
+                Ok(output)
+            } else {
+                ensure!(
+                    fs2::available_space(&dest)? >= current.size,
+                    "Not enough space on this computer"
+                );
+                export(&fs, &here, current, dest, progress).await
+            }
         }
         Task::Install(file) => {
             ensure!(drive.writable, "Read-only storage");
@@ -412,7 +468,7 @@ async fn operation(
             match fs {
                 Fs::Remote(s) => add_app(s, app, data, progress).await?,
                 Fs::Local(root) => {
-                    let dir = local_folder(root, &["switch".to_owned()])?.join(app);
+                    let dir = local_folder(root, &manage::app_root(&fs))?.join(app);
                     ensure!(
                         !dir.with_extension("nro").try_exists()?,
                         "Homebrew already exists"
@@ -450,73 +506,19 @@ async fn operation(
             Ok(Output::Saved("Folder created".into()))
         }
         Task::Upload(path, files) => {
-            ensure!(drive.writable, "This storage is read-only");
-            ensure!(!files.is_empty(), "Select at least one file");
-            let folder = resolve(&fs, &path).await?;
-            let count = files.len();
-            let mut names = std::collections::HashSet::new();
-            if count > 1 {
-                // Fail before sending the first file if the batch has a known conflict.
-                for entry in list(&fs, &folder).await? {
-                    names.insert(entry.name.to_lowercase());
-                }
-            }
-            let mut total = 0u64;
-            let mut batch = Vec::with_capacity(count);
-            for file in &files {
-                progress.check()?;
-                let name = file
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .context("Missing name")?;
-                ensure!(allowed_name(name), "Unsupported name: {name}");
-                ensure!(
-                    names.insert(name.to_lowercase()),
-                    "Duplicate or existing name: {name}"
-                );
-                let meta = file.metadata()?;
-                ensure!(meta.is_file(), "Choose a regular file: {name}");
-                total = total
-                    .checked_add(meta.len())
-                    .context("Invalid total size")?;
-                batch.push((name, file));
-            }
-            if drive.free > 0 {
-                ensure!(
-                    total <= drive.free,
-                    "The selection needs {} and {} is available.",
-                    units(total),
-                    units(drive.free)
-                );
-            }
-            for (index, &(name, file)) in batch.iter().enumerate() {
-                progress.check()?;
-                let update = |status: String| {
-                    (progress.update)(if count == 1 {
-                        status
-                    } else {
-                        format!("{} of {count}  ·  {status}", index + 1)
-                    })
-                };
-                let part = Progress {
-                    cancel: progress.cancel,
-                    update: &update,
-                };
-                let data = Upload::open(file)?;
-                let result = match &fs {
-                    Fs::Remote(s) => upload_new(s, folder.parent, name, data, &part).await,
-                    Fs::Local(_) => data.write_new(&folder.local.join(name), &part),
-                };
-                result.with_context(|| {
-                    format!("Could not finish {name}. {index} of {count} files verified.")
-                })?;
-            }
-            Ok(Output::Saved(if count == 1 {
-                format!("Sent and verified {}", batch[0].0)
-            } else {
-                format!("Sent and verified {count} files  ·  {}", units(total))
-            }))
+            queue::send(
+                &fs,
+                &drive,
+                queue::Batch {
+                    path,
+                    files,
+                    ..Default::default()
+                },
+                progress,
+            )
+            .await
         }
+        Task::Queue(batch) => queue::send(&fs, &drive, batch, progress).await,
     }
 }
 
@@ -526,15 +528,19 @@ pub fn perform(
     task: Task,
     progress: &Progress<'_>,
 ) -> Result<Output> {
+    let mut task = task;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    if let Task::Manage(changes, ..) = &mut task {
+        rt.block_on(manage::prepare(changes, progress))?;
+    }
     // Most MTP responders allow one session at a time. Share that session
     // boundary between Orbit's browser and all file-manager requests.
     static USB: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _usb =
         matches!(source, Source::Usb { .. }).then(|| USB.lock().unwrap_or_else(|e| e.into_inner()));
     progress.check()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     rt.block_on(async {
         match &source {
             Source::Local(p) => {
@@ -570,6 +576,10 @@ pub fn perform(
                         anyhow::Error::new(err).context("Cannot open USB. Check the data cable and USB file mode, then retry.")
                     })?;
                 let result = async {
+                    if let Task::Manage(changes,..)=&task
+                        && changes.iter().any(|c|c.current.is_some()&&!matches!(c.action,manage::Action::Backup|manage::Action::Remove)){
+                        ensure!(device.supports_rename(),"This USB service cannot safely swap files. Use a card reader or local backup.");
+                    }
                     let stores = device.storages().await?;
                     let drives: Vec<_> = stores
                         .iter()
@@ -758,6 +768,33 @@ mod tests {
         perform_local(&src, task)?;
         assert_eq!(fs::read(card.path().join("one.txt"))?, b"one");
         assert_eq!(fs::read(card.path().join("two.txt"))?, b"two");
+        Ok(())
+    }
+    #[test]
+    fn inventory_reads_flat_and_nested_without_following_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("switch");
+        fs::create_dir_all(root.join("Test"))?;
+        fs::write(root.join("no-metadata.NRO"), b"short")?;
+        let mut image = vec![0u8; 128 + 56 + 16384];
+        image[16..20].copy_from_slice(b"NRO0");
+        image[24..28].copy_from_slice(&128u32.to_le_bytes());
+        image[128..132].copy_from_slice(b"ASET");
+        image[152..160].copy_from_slice(&56u64.to_le_bytes());
+        image[160..168].copy_from_slice(&16384u64.to_le_bytes());
+        image[184..188].copy_from_slice(b"Test");
+        image[184 + 0x3060..184 + 0x3065].copy_from_slice(b"1.2.3");
+        fs::write(root.join("Test/app.nro"), image)?;
+        std::os::unix::fs::symlink(&root, root.join("loop"))?;
+        let Output::Folder(f) = perform_local(&local(&temp), Task::Inventory(vec![]))? else {
+            panic!()
+        };
+        let apps = f.installed.unwrap();
+        assert_eq!(apps.len(), 2);
+        assert!(
+            apps.iter()
+                .any(|a| a.title == "Test" && a.version == "1.2.3")
+        );
         Ok(())
     }
     #[test]

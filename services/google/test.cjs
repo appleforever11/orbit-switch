@@ -63,3 +63,8 @@ test('single private daily summary, bounded retention, public issue links only',
   assert.match(out[1].body,/active +7/);
   assert.equal(data.has('usage-2001-01-01'),false);
 });
+test('preview versions accepted, multiline versions rejected',()=>{
+ const {post}=mock();
+ assert.equal(post({...ticket,version:'0.3.1-dev.1'}),'accepted');
+ assert.equal(post({...ticket,version:'0.3.1-dev.1\ninvalid'}),'rejected');
+});

@@ -1,6 +1,6 @@
 [package]
 name = "orbit-switch"
-version = "0.2.2"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.90"
 description = "A desktop gallery and homebrew companion for Switch and Switch 2"
@@ -8,6 +8,9 @@ repository = "https://github.com/appleforever11/orbit-switch"
 default-run = "orbit-switch"
 
 [dependencies]
+semver = "1"
+sha2 = "0.10"
+zip = { version="4", default-features=false, features=["deflate"] }
 anyhow = "1"
 ab_glyph = "0.2"
 tiny-skia = "0.11"

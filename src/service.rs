@@ -83,7 +83,13 @@ impl Report {
     }
     pub fn send(&self) -> Result<()> {
         ensure!(!self.title.trim().is_empty() && !self.message.trim().is_empty());
-        send(self)
+        // Older deployments accept only numeric versions. Preserve the build in the report.
+        let mut wire = self.clone();
+        if let Some((stable, _)) = self.version.split_once('-') {
+            wire.version = stable;
+            wire.message = format!("Build {}\n{}", self.version, self.message);
+        }
+        send(&wire)
     }
 }
 #[derive(Serialize)]

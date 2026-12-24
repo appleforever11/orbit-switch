@@ -1,6 +1,7 @@
 mod colors;
 mod decals;
 mod glass;
+mod homebrew;
 mod icons;
 mod library;
 mod link;
@@ -78,6 +79,8 @@ impl Panel {
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
+    folders: Vec<PathBuf>,
+    notifications: bool,
     model: Generation,
     colors: [[Rgb; 2]; 2],
     lighting: u8,
@@ -89,6 +92,8 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            folders: vec![],
+            notifications: false,
             model: Generation::Two,
             colors: DEFAULT_COLORS,
             lighting: 3,
@@ -129,6 +134,8 @@ impl Settings {
 }
 
 enum Message {
+    Backups(Result<Vec<library::manage::Snapshot>, String>),
+    Catalog(Result<Vec<homebrew::Package>, String>),
     Report(bool),
     Devices(Result<Vec<Source>, String>),
     Mounted(Result<mount::Mount, String>),
@@ -138,8 +145,25 @@ enum Message {
     Sample(Result<[Rgb; 2], String>),
     Release(usize, Result<String, String>),
 }
+struct Verification {
+    rows: Vec<String>,
+    verified: usize,
+    retained: usize,
+    problem: Option<String>,
+    destination: String,
+}
 #[derive(Default)]
 struct Browser {
+    verification: Option<Verification>,
+    needs_check: bool,
+    icons: std::collections::HashMap<String, TextureHandle>,
+    active_job: Option<(Drive, Task)>,
+    retry: Option<(Drive, Task)>,
+    failed_probe: Option<Source>,
+    history: Option<Result<Vec<library::manage::Snapshot>, String>>,
+    catalog: Option<Result<Vec<homebrew::Package>, String>>,
+    fetching: bool,
+    section: usize,
     mount: Option<mount::Mount>,
     mounting: bool,
     mount_error: String,
@@ -307,6 +331,13 @@ impl App {
                 app.gap = 28.;
             }
             "files" => app.open(Panel::Transfer),
+            "homebrew" => app.open(Panel::Apps),
+            "updates" if app.shot.is_some() && !offline => {
+                app.open(Panel::Apps);
+                app.browser.section = 2;
+                app.browser.fetching = true;
+                app.background(|| Message::Catalog(homebrew::catalog().map_err(|e| e.to_string())));
+            }
             "studio" => app.open(Panel::Studio),
             "colors" => app.open(Panel::Colors),
             "scene" => app.open(Panel::Scene),
@@ -330,18 +361,41 @@ impl App {
         if self.browser.busy {
             return;
         }
+        if matches!(task, Task::Probe) {
+            self.browser.failed_probe = Some(source.clone());
+        }
+        if matches!(
+            task,
+            Task::Queue(_) | Task::Export(..) | Task::Manage(..) | Task::Install(_)
+        ) {
+            self.browser.active_job = drive.clone().map(|d| (d, task.clone()));
+            if matches!(task, Task::Queue(_) | Task::Export(..)) {
+                self.browser.retry = None;
+            }
+        }
         self.support.event(Diagnostic::Begin(match task {
+            Task::Manage(..) => "Homebrew management started",
+            Task::Inventory(_) => "Directory read started",
             Task::Probe => "Storage connection started",
             Task::List(_) => "Directory read started",
             Task::Export(..) => "Export started",
-            Task::Upload(..) => "Upload started",
+            Task::Queue(_) | Task::Upload(..) => "Upload started",
             Task::Install(_) => "Homebrew copy started",
             Task::CreateDir(..) => "Folder creation started",
         }));
         self.browser.busy = true;
-        self.browser.can_stop =
-            matches!(task, Task::Export(..) | Task::Upload(..) | Task::Install(_));
+        self.browser.can_stop = matches!(
+            task,
+            Task::Queue(_)
+                | Task::Manage(..)
+                | Task::Inventory(_)
+                | Task::Export(..)
+                | Task::Upload(..)
+                | Task::Install(_)
+        );
         self.browser.status = match task {
+            Task::Manage(..) => "Preparing homebrew changes…",
+            Task::Inventory(_) => "Scanning homebrew…",
             Task::Probe => "Connecting…",
             Task::List(_) => "Reading folder…",
             Task::Export(..) => "Preparing copy…",
@@ -366,7 +420,13 @@ impl App {
             )
         });
     }
-    fn run(&mut self, task: Task) {
+    fn run(&mut self, mut task: Task) {
+        if let Task::Inventory(packages) = &mut task
+            && let Some(Ok(catalog)) = &self.browser.catalog
+        {
+            packages.clone_from(catalog);
+            self.browser.needs_check = false;
+        }
         if let Some(d) = self.browser.drives.get(self.browser.active).cloned() {
             self.start(d.source.clone(), Some(d), task);
         }
@@ -393,11 +453,11 @@ impl App {
     }
     fn load_panel(&mut self) {
         self.browser.listing = None;
-        let path = match self.panel {
-            Some(Panel::Apps) => vec!["switch".to_owned()],
-            _ => vec![],
-        };
-        self.run(Task::List(path));
+        if self.panel == Some(Panel::Apps) {
+            self.run(Task::Inventory(vec![]))
+        } else {
+            self.run(Task::List(vec![]))
+        }
     }
     fn finish_privacy(&mut self) {
         if std::mem::take(&mut self.welcome_pending) {
@@ -464,6 +524,9 @@ impl App {
                         && old.contains(&d.source)
                         && !self.browser.sources.contains(&d.source)
                     {
+                        self.browser
+                            .stop
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         self.browser.drives.clear();
                         self.browser.listing = None;
                         self.browser.waiting = None;
@@ -517,14 +580,107 @@ impl App {
                         Err(e) => self.browser.mount_error = e,
                     }
                 }
+                Message::Backups(result) => self.browser.history = Some(result),
+                Message::Catalog(result) => {
+                    self.browser.fetching = false;
+                    self.browser.needs_check = result.is_ok();
+                    self.browser.catalog = Some(result);
+                }
                 Message::Progress(s) => self.browser.status = s,
                 Message::Done(result) => {
                     self.support.event(Diagnostic::Complete(result.is_ok()));
                     self.browser.busy = false;
                     self.browser.status.clear();
                     let reload = std::mem::take(&mut self.browser.dirty);
+                    if let Some((drive, mut task)) = self.browser.active_job.take() {
+                        if let Task::Manage(changes, keep, count) = &task
+                            && changes.iter().all(|c| {
+                                !matches!(
+                                    c.action,
+                                    library::manage::Action::Backup
+                                        | library::manage::Action::Remove
+                                )
+                            })
+                        {
+                            let verified = count.load(std::sync::atomic::Ordering::Acquire);
+                            let rows = changes
+                                .iter()
+                                .map(|c| {
+                                    let before = c
+                                        .current
+                                        .as_ref()
+                                        .map(|a| {
+                                            if a.version.is_empty() {
+                                                "Unknown"
+                                            } else {
+                                                a.version.as_str()
+                                            }
+                                        })
+                                        .unwrap_or("New");
+                                    match &c.action {
+                                        library::manage::Action::Release(pkg) => {
+                                            format!("{}   {before} → {}", pkg.title, pkg.version)
+                                        }
+                                        library::manage::Action::Restore(s) => {
+                                            format!("{}   {before} → {}", s.path, s.version)
+                                        }
+                                        _ => c.label(),
+                                    }
+                                })
+                                .collect();
+                            self.browser.verification = Some(Verification {
+                                rows,
+                                verified,
+                                retained: if *keep {
+                                    changes
+                                        .iter()
+                                        .take(verified)
+                                        .filter(|c| c.current.is_some())
+                                        .count()
+                                } else {
+                                    0
+                                },
+                                problem: result.as_ref().err().cloned(),
+                                destination: drive.source.label(),
+                            });
+                        }
+                        if let Err(err) = &result {
+                            self.browser.recent.insert(0, format!("Incomplete · {err}"));
+                            self.browser.recent.truncate(20);
+                            if let Task::Queue(batch) = &mut task {
+                                batch.retry = true;
+                                batch
+                                    .pause
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if matches!(task, Task::Queue(_) | Task::Export(..)) {
+                                self.browser.retry = Some((drive, task));
+                            } else if matches!(task, Task::Manage(..)) {
+                                self.refresh_backups();
+                            }
+                        }
+                        if self.prefs.notifications {
+                            let success = result.is_ok();
+                            thread::spawn(move || {
+                                #[cfg(target_os="macos")]
+                                let _=std::process::Command::new("/usr/bin/osascript").arg("-e").arg(if success{r#"display notification "Operation complete" with title "Orbit""#}else{r#"display notification "Check transfer history" with title "Orbit""#}).status();
+                                #[cfg(target_os = "linux")]
+                                let _ = std::process::Command::new("notify-send")
+                                    .args([
+                                        "Orbit",
+                                        if success {
+                                            "Operation complete"
+                                        } else {
+                                            "Check transfer history"
+                                        },
+                                    ])
+                                    .status();
+                            });
+                        }
+                    }
                     match result {
                         Ok(Output::Drives(mut v)) => {
+                            self.browser.failed_probe = None;
                             v.sort_by_key(|drive| !drive.is_sd());
                             self.browser.active = 0;
                             if let Some(sd) = v.first()
@@ -570,13 +726,38 @@ impl App {
                             if let Some(d) = self.browser.drives.get_mut(self.browser.active) {
                                 *d = listing.drive.clone();
                             }
+                            if self.browser.drives.is_empty() {
+                                continue;
+                            }
+                            self.browser.icons.clear();
+                            if let Some(apps) = &listing.installed {
+                                for app in apps {
+                                    if let Some(pixels) = &app.icon {
+                                        let image =
+                                            ColorImage::from_rgba_unmultiplied([72, 72], pixels);
+                                        self.browser.icons.insert(
+                                            app.path.clone(),
+                                            self.ui_ctx.load_texture(
+                                                "nro",
+                                                image,
+                                                TextureOptions::LINEAR,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             self.browser.listing = Some(listing);
                             self.browser.query.clear();
                         }
                         Ok(Output::Saved(s)) => {
                             self.browser.recent.insert(0, s);
-                            self.browser.recent.truncate(10);
-                            if let Some(list) = &self.browser.listing {
+                            self.browser.recent.truncate(20);
+                            if self.panel == Some(Panel::Apps) {
+                                self.refresh_backups();
+                                self.run(Task::Inventory(vec![]));
+                            } else if reload {
+                                self.load_panel();
+                            } else if let Some(list) = &self.browser.listing {
                                 self.run(Task::List(list.path.clone()));
                             }
                         }
@@ -608,6 +789,14 @@ impl App {
                     self.releases[i] = v.unwrap_or_else(|_| "Unavailable".into())
                 }
             }
+        }
+        if self.browser.needs_check
+            && !self.browser.busy
+            && self.panel == Some(Panel::Apps)
+            && !self.browser.drives.is_empty()
+            && self.browser.waiting.is_none()
+        {
+            self.run(Task::Inventory(vec![]));
         }
     }
     fn reset(&mut self) {
@@ -725,8 +914,20 @@ impl App {
                 },
                 OK,
             )
+        } else if matches!(
+            self.browser
+                .drives
+                .get(self.browser.active)
+                .map(|d| &d.source),
+            Some(Source::Local(_))
+        ) {
+            ("Local folder or card".into(), OK)
+        } else if self.browser.status.contains("USB is busy") {
+            ("USB busy · Retry".into(), Color32::LIGHT_YELLOW)
         } else if self.browser.mount.is_some() {
             (format!("microSD in {}", mount::MANAGER), OK)
+        } else if online && self.browser.drives.is_empty() {
+            ("USB detected · Check mode".into(), SKY)
         } else if online {
             ("USB storage connected".into(), OK)
         } else if !self.browser.sources.is_empty() {
@@ -1126,6 +1327,13 @@ impl eframe::App for App {
             self.support.active();
         }
         self.process();
+        if ctx.input(|i| i.viewport().close_requested()) && self.browser.active_job.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.notice="A file operation is running. Wait for it to finish or stop it before closing Orbit.".into();
+            if !self.panel.is_some_and(Panel::uses_files) {
+                self.panel = Some(Panel::Transfer);
+            }
+        }
         self.shortcuts(ctx);
         CentralPanel::default()
             .frame(egui::Frame::NONE)

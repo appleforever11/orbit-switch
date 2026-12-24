@@ -40,7 +40,7 @@ function inbox_(subject, body) {
 function report_(v) {
   if (!fields_(v, 'kind,log,message,platform,title,type,version')
       || !Object.prototype.hasOwnProperty.call(kinds, v.kind)
-      || !/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v.version)
+      || !/^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[A-Za-z0-9.-]{1,40})?$/.test(v.version)
       || !v.title.trim() || v.title.length > 200 || /[\u0000-\u001f\u007f]/.test(v.title)
       || !v.message.trim() || v.message.length > 6000 || v.log.length > 8192) return false;
   const reserved = locked_(db => {

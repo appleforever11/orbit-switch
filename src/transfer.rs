@@ -112,7 +112,7 @@ impl Upload {
         Ok(())
     }
 
-    fn verifier<'a>(&'a mut self, progress: &'a Progress<'_>) -> Result<Verifier<'a>> {
+    pub(crate) fn verifier<'a>(&'a mut self, progress: &'a Progress<'_>) -> Result<Verifier<'a>> {
         self.unchanged()?;
         self.file.rewind()?;
         Ok(Verifier {
@@ -129,19 +129,37 @@ pub fn meter<'a>(
     phase: &'static str,
     total: u64,
 ) -> impl FnMut(u64) + 'a {
-    let mut last = Instant::now();
+    let start = Instant::now();
+    let mut last = start;
     let update = progress.update;
     let mut report = move |done: u64| {
         if done == 0 || done == total || last.elapsed() >= Duration::from_millis(150) {
             last = Instant::now();
-            (update)(format!("{phase}  ·  {} / {}", units(done), units(total)));
+            let speed = done as f64 / start.elapsed().as_secs_f64().max(0.001);
+            let eta = if speed > 0. && done < total {
+                let seconds = (total.saturating_sub(done) as f64 / speed).ceil() as u64;
+                format!(" · {}:{:02} remaining", seconds / 60, seconds % 60)
+            } else {
+                String::new()
+            };
+            let rate = if done > 0 {
+                format!(" · {}/s{eta}", units(speed as u64))
+            } else {
+                String::new()
+            };
+            let pct = 100. * done as f64 / total.max(1) as f64;
+            (update)(format!(
+                "{phase} {pct:.0}% · {} / {}{rate}",
+                units(done),
+                units(total)
+            ));
         }
     };
     report(0);
     report
 }
 
-struct Verifier<'a> {
+pub(crate) struct Verifier<'a> {
     source: &'a mut Upload,
     scratch: Vec<u8>,
     compared: u64,
@@ -149,7 +167,7 @@ struct Verifier<'a> {
 }
 
 impl Verifier<'_> {
-    fn compare(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn compare(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(
             bytes.len() as u64 <= self.source.size - self.compared,
             "Readback is longer than the original"
@@ -163,7 +181,7 @@ impl Verifier<'_> {
         (self.report)(self.compared);
         Ok(())
     }
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         ensure!(self.compared == self.source.size, "Incomplete readback");
         self.source.unchanged()
     }

@@ -591,6 +591,14 @@ impl App {
             ui,
             "Use a data cable and start MTP in the homebrew menu. For the stock album, choose System Settings → Data Management → Manage Screenshots and Videos → Copy to a Computer via USB.",
         );
+        if !self.browser.busy
+            && let Some(source) = self.browser.failed_probe.clone()
+        {
+            ui.label(&self.browser.status);
+            if ui.button("Retry USB connection").clicked() {
+                self.connect(source);
+            }
+        }
         if self.browser.sources.is_empty() {
             note(
                 ui,
@@ -727,31 +735,581 @@ impl App {
             }
         }
     }
+    fn manager(&mut self, ui: &mut Ui) {
+        use crate::library::manage::{self, Action, Change};
+        let Some(list) = self.browser.listing.as_ref() else {
+            return;
+        };
+        let Some(apps) = list.installed.as_ref() else {
+            return;
+        };
+        let writable = list.drive.writable;
+        let switch2 = match &list.drive.source {
+            Source::Usb { product, .. } => product.contains("Switch 2"),
+            Source::Local(_) => self.prefs.model == Generation::Two,
+        };
+        if !switch2 && matches!(self.browser.section, 1 | 2) {
+            self.browser.section = 0
+        }
+        let mut files = false;
+        let mut rescan = false;
+        let mut check = false;
+        let mut history = false;
+        let mut changes = vec![];
+        let mut install = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.browser.section, 0, "Installed");
+            if switch2 {
+                ui.selectable_value(&mut self.browser.section, 2, "Updates");
+                ui.selectable_value(&mut self.browser.section, 1, "Discover");
+            }
+            if ui
+                .selectable_value(&mut self.browser.section, 3, "Backups")
+                .clicked()
+            {
+                history = true
+            }
+            files = ui.button("Browse files").clicked();
+            rescan = ui.button("Rescan").clicked();
+        });
+        let catalog = self
+            .browser
+            .catalog
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .filter(|_| switch2)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let matching = |app: &homebrew::Installed| catalog.iter().find(|pkg| pkg.matches(app));
+        let automatic = |app: &homebrew::Installed| {
+            matching(app).filter(|pkg| {
+                pkg.status(app) == "Update available"
+                    && apps.iter().filter(|other| pkg.matches(other)).count() == 1
+            })
+        };
+        let count = apps.iter().filter(|a| automatic(a).is_some()).count();
+        ui.horizontal_wrapped(|ui|{
+            if switch2{
+                check=ui.add_enabled(!self.browser.fetching,Button::new("Check for updates")).on_hover_text("Fetch Brewstore metadata on this computer. Your installed list stays local.").clicked();
+                if self.browser.fetching{ui.spinner();}
+                if count>0 && writable && ui.button(format!("Update all ({count})…")).clicked(){
+                    changes.extend(apps.iter().filter_map(|a|automatic(a).map(|p|Change{current:Some(a.clone()),action:Action::Release(p.clone())})));
+                }
+            }
+            if writable && ui.button("Add NRO…").clicked(){install=FileDialog::new().add_filter("Homebrew",&["nro"]).pick_file();}
+            if writable && let Some(path)=companion(self.prefs.model) && ui.button("Add Orbit Link…").clicked(){install=Some(path);}
+        });
+        if let Some(Err(err)) = &self.browser.catalog {
+            note(ui, format!("Catalog unavailable. {err}"));
+        }
+        let compared = apps
+            .iter()
+            .filter(|a| {
+                matching(a)
+                    .is_some_and(|p| matches!(p.status(a), "Up to date" | "Update available"))
+            })
+            .count();
+        if catalog.is_empty() {
+            note(
+                ui,
+                format!(
+                    "{} installed · Offline inventory · /switch and one level below",
+                    apps.len()
+                ),
+            );
+        } else {
+            note(
+                ui,
+                format!(
+                    "{} installed · {compared} comparable · {count} ready to update · {} supported projects",
+                    apps.len(),
+                    catalog.len()
+                ),
+            );
+        }
+        ui.add(
+            TextEdit::singleline(&mut self.browser.query)
+                .hint_text("Search by title or path")
+                .desired_width(ui.available_width()),
+        );
+        let query = self.browser.query.trim().to_lowercase();
+        let section = self.browser.section;
+        let mut shown = 0;
+        ScrollArea::vertical()
+            .id_salt(("manager", section))
+            .max_height((ui.ctx().content_rect().height() - 495.).clamp(170., 380.))
+            .show(ui, |ui| {
+                if section == 3 {
+                    note(
+                        ui,
+                        format!(
+                            "NRO backups on this computer · {}",
+                            manage::vault().display()
+                        ),
+                    );
+                    if let Some(Err(err)) = &self.browser.history {
+                        note(ui, err);
+                    }
+                    if let Some(Ok(items)) = &self.browser.history {
+                        for item in items
+                            .iter()
+                            .filter(|s| s.path.to_lowercase().contains(&query))
+                        {
+                            shown += 1;
+                            let current = apps.iter().find(|a| a.path == item.path);
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&item.path);
+                                let ago = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs()
+                                    .saturating_sub(item.date);
+                                ui.label(format!("{} · {} min ago", item.version, ago / 60));
+                                if writable && ui.button("Restore here…").clicked() {
+                                    changes.push(Change {
+                                        current: current.cloned(),
+                                        action: Action::Restore(item.clone()),
+                                    });
+                                }
+                            });
+                        }
+                    }
+                } else if section == 1 {
+                    for pkg in catalog
+                        .iter()
+                        .filter(|pkg| pkg.title.to_lowercase().contains(&query))
+                    {
+                        shown += 1;
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(pkg.title);
+                            ui.label(&pkg.version);
+                            ui.label(units(pkg.asset.size));
+                            if apps
+                                .iter()
+                                .any(|a| pkg.matches(a) || pkg.identity(&a.title))
+                            {
+                                ui.colored_label(SKY, "Detected");
+                            } else if writable && ui.button("Install…").clicked() {
+                                changes.push(Change {
+                                    current: None,
+                                    action: Action::Release(pkg.clone()),
+                                });
+                            }
+                            ui.hyperlink_to(
+                                "Release notes ↗",
+                                format!("https://github.com/{}/releases", pkg.repo),
+                            );
+                        });
+                        note(ui, format!("{} · Switch 2 NRO only", pkg.repo));
+                    }
+                } else {
+                    let mut rows = apps.iter().collect::<Vec<_>>();
+                    if section == 2 {
+                        rows.sort_by_key(|app| automatic(app).is_none());
+                    }
+                    for app in rows {
+                        if !app.title.to_lowercase().contains(&query)
+                            && !app.path.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        let package = matching(app);
+                        let status = package.map_or(
+                            if catalog.is_empty() {
+                                "Unchecked"
+                            } else {
+                                "Unknown application"
+                            },
+                            |p| p.status(app),
+                        );
+                        if section == 2 && (package.is_none() || status == "Up to date") {
+                            continue;
+                        }
+                        shown += 1;
+                        ui.separator();
+                        let mut pick = |action| {
+                            changes.push(Change {
+                                current: Some(app.clone()),
+                                action,
+                            })
+                        };
+                        ui.horizontal(|ui| {
+                            if let Some(icon) = self.browser.icons.get(&app.path) {
+                                ui.add(
+                                    egui::Image::new((icon.id(), vec2(40., 40.))).corner_radius(8),
+                                );
+                            }
+                            let width = (ui.available_width() - 93.).max(140.);
+                            ui.allocate_ui_with_layout(
+                                vec2(width, 0.),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(brief(&app.title, 32)).on_hover_text(&app.title);
+                                        ui.label(if app.version.is_empty() {
+                                            "Unknown version"
+                                        } else {
+                                            &app.version
+                                        });
+                                        if !catalog.is_empty() {
+                                            ui.colored_label(
+                                                if status == "Up to date" { OK } else { SKY },
+                                                status,
+                                            );
+                                        }
+                                        if let Some(pkg) = package {
+                                            ui.hyperlink_to(
+                                                format!("{} ↗", pkg.version),
+                                                format!("https://github.com/{}/releases", pkg.repo),
+                                            );
+                                            if writable
+                                                && pkg.identity(&app.title)
+                                                && status != "Up to date"
+                                                && ui
+                                                    .button(if status == "Update available" {
+                                                        "Update…"
+                                                    } else {
+                                                        "Review…"
+                                                    })
+                                                    .clicked()
+                                            {
+                                                pick(Action::Release(pkg.clone()));
+                                            }
+                                        }
+                                    });
+                                    note(ui, format!("{} · {}", app.path, units(app.size)));
+                                },
+                            );
+                            ui.push_id(&app.path, |ui| {
+                                ui.menu_button("Actions", |ui| {
+                                    if ui.button("Back up NRO").clicked() {
+                                        ui.close();
+                                        pick(Action::Backup);
+                                    }
+                                    if let Some(pkg) = package
+                                        && writable
+                                        && pkg.identity(&app.title)
+                                        && ui.button("Install catalog release…").clicked()
+                                    {
+                                        ui.close();
+                                        pick(Action::Release(pkg.clone()));
+                                    }
+                                    if writable && ui.button("Replace NRO…").clicked() {
+                                        ui.close();
+                                        if let Some(path) = FileDialog::new()
+                                            .add_filter("Homebrew", &["nro"])
+                                            .pick_file()
+                                        {
+                                            pick(Action::Replace(path));
+                                        }
+                                    }
+                                    if writable && ui.button("Uninstall…").clicked() {
+                                        ui.close();
+                                        pick(Action::Remove);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+                if shown == 0 {
+                    note(
+                        ui,
+                        match section {
+                            3 => "No matching backups on this computer.",
+                            1 | 2 if catalog.is_empty() => {
+                                "Choose Check for updates to load the Switch 2 catalog."
+                            }
+                            2 => "No matching updates. Unrecognized applications are excluded.",
+                            _ => "No matching homebrew found.",
+                        },
+                    );
+                }
+            });
+        if !changes.is_empty() {
+            let destination = match &list.drive.source {
+                Source::Local(p) => p.display().to_string(),
+                _ => list.drive.title.clone(),
+            };
+            self.browser.waiting = Some((
+                Task::Manage(changes, true, Default::default()),
+                format!("Review changes · {destination}"),
+            ));
+        }
+        if let Some(p) = install {
+            self.browser.waiting = Some((
+                Task::Install(p.clone()),
+                format!("Install {} in /switch?", p.display()),
+            ));
+        }
+        if files {
+            self.run(Task::List(list.path.clone()));
+        }
+        if check {
+            self.browser.catalog = None;
+            self.browser.fetching = true;
+            self.browser.section = 2;
+            self.background(|| Message::Catalog(homebrew::catalog().map_err(|e| e.to_string())));
+        }
+        if rescan {
+            self.run(Task::Inventory(vec![]));
+        }
+        if history {
+            self.refresh_backups();
+        }
+    }
+
+    pub(super) fn refresh_backups(&self) {
+        self.background(|| {
+            Message::Backups(
+                library::manage::history(&library::manage::vault()).map_err(|e| e.to_string()),
+            )
+        });
+    }
+
     fn files(&mut self, ui: &mut Ui, panel: Panel) {
+        if panel == Panel::Apps
+            && let Some(report) = &self.browser.verification
+        {
+            let complete = report.problem.is_none() && report.rows.len() == report.verified;
+            let warning = Color32::from_rgb(255, 183, 132);
+            ui.heading(if complete {
+                "Installation verified"
+            } else {
+                "Installation needs attention"
+            });
+            note(
+                ui,
+                format!(
+                    "{} · {} of {} verified · {} unverified",
+                    report.destination,
+                    report.verified,
+                    report.rows.len(),
+                    report.rows.len() - report.verified
+                ),
+            );
+            note(
+                ui,
+                "Orbit read each verified NRO from its final location and matched its SHA-256 to the installation file.",
+            );
+            for (index, row) in report.rows.iter().enumerate() {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if index < report.verified {
+                        ui.colored_label(OK, "Verified");
+                    } else {
+                        ui.colored_label(warning, "Not verified");
+                    }
+                    ui.strong(row);
+                });
+            }
+            ui.separator();
+            note(
+                ui,
+                format!(
+                    "Backups retained for verified changes · {}",
+                    report.retained
+                ),
+            );
+            if let Some(err) = &report.problem {
+                ui.colored_label(warning, err);
+            }
+            let mut done = false;
+            let mut backups = false;
+            ui.horizontal_wrapped(|ui| {
+                done = primary(ui, "Done");
+                backups = ui.button("View backups").clicked();
+            });
+            if done || backups {
+                self.browser.verification = None;
+                if backups {
+                    self.browser.section = 3;
+                    self.browser.query.clear();
+                    self.refresh_backups();
+                    if !self.browser.busy {
+                        self.run(Task::Inventory(vec![]));
+                    }
+                }
+            }
+            return;
+        }
         if self.browser.busy {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spinner();
-                note(ui, brief(&self.browser.status, 49));
-                if self.browser.can_stop && ui.button("Stop copy").clicked() {
+                if let Some((_, Task::Queue(batch))) = &self.browser.active_job {
+                    let paused = batch.pause.load(Ordering::Relaxed);
+                    if ui
+                        .button(if paused {
+                            "Resume queue"
+                        } else {
+                            "Pause after file"
+                        })
+                        .clicked()
+                    {
+                        batch.pause.store(!paused, Ordering::Relaxed);
+                    }
+                }
+                if self.browser.can_stop && ui.button("Stop").clicked() {
                     self.browser.stop.store(true, Ordering::Relaxed);
                 }
             });
-        } else if !self.browser.status.is_empty() {
-            ui.colored_label(Color32::from_rgb(255, 183, 132), &self.browser.status);
-        }
-        if let Some((task, msg)) = self.browser.waiting.clone() {
-            ui.label(msg);
-            note(
-                ui,
-                "Only new files are created. Orbit reads the copy back to check it.",
-            );
-            ui.horizontal(|ui| {
-                if primary(ui, "Send and verify") {
-                    self.browser.waiting = None;
-                    self.run(task);
+            ui.label(&self.browser.status);
+            if let Some(percent) = self
+                .browser
+                .status
+                .split_whitespace()
+                .find_map(|t| t.strip_suffix('%')?.parse::<u8>().ok())
+            {
+                ui.add(
+                    ProgressBar::new(percent as f32 / 100.)
+                        .desired_height(5.)
+                        .fill(SKY),
+                );
+            }
+            if let Some((_, Task::Queue(batch))) = &self.browser.active_job {
+                ui.collapsing("Transfer queue", |ui| {
+                    for file in &batch.files {
+                        note(ui, file.display().to_string());
+                    }
+                });
+            }
+        } else {
+            if !self.browser.status.is_empty() {
+                ui.colored_label(Color32::from_rgb(255, 183, 132), &self.browser.status);
+                if let Some(source) = self.browser.failed_probe.clone()
+                    && ui.button("Retry connection").clicked()
+                {
+                    self.connect(source);
                 }
-                if ui.button("Cancel").clicked() {
-                    self.browser.waiting = None;
+            }
+            if self.browser.waiting.is_none()
+                && let Some((drive, task)) = self.browser.retry.clone()
+                && self
+                    .browser
+                    .drives
+                    .get(self.browser.active)
+                    .is_some_and(|d| {
+                        d.source == drive.source
+                            && d.id == drive.id
+                            && d.capacity == drive.capacity
+                            && d.title == drive.title
+                    })
+            {
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("Retry transfer").on_hover_text("Existing uploads are compared byte for byte. Conflicting files stay untouched.").clicked(){self.run(task);}
+                    if ui.button("Dismiss retry").clicked(){self.browser.retry=None;}
+                });
+            }
+        }
+        if !self.browser.recent.is_empty() {
+            ui.collapsing(
+                format!("History · {}", brief(&self.browser.recent[0], 62)),
+                |ui| {
+                    for entry in &self.browser.recent {
+                        note(ui, entry);
+                    }
+                },
+            );
+        }
+        if let Some((mut task, msg)) = self.browser.waiting.take() {
+            ui.strong(&msg);
+            let mut label = "Send and verify";
+            if let Task::Manage(changes, keep, ..) = &mut task {
+                use library::manage::Action;
+                label = if changes
+                    .iter()
+                    .all(|c| matches!(c.action, Action::Release(_)) && c.current.is_some())
+                {
+                    if changes.len() > 1 {
+                        "Update selected apps"
+                    } else {
+                        "Install release"
+                    }
+                } else {
+                    "Confirm changes"
+                };
+                for c in changes.iter() {
+                    ui.label(c.label());
+                    if let Action::Release(pkg) = &c.action {
+                        ui.hyperlink_to(
+                            format!("{} · {} · Release notes ↗", pkg.repo, units(pkg.asset.size)),
+                            format!(
+                                "https://github.com/{}/releases/tag/{}",
+                                pkg.repo, pkg.version
+                            ),
+                        );
+                    }
+                    if let Some(old) = &c.current {
+                        note(
+                            ui,
+                            format!(
+                                "Installed version · {}",
+                                if old.version.is_empty() {
+                                    "Unknown"
+                                } else {
+                                    &old.version
+                                }
+                            ),
+                        );
+                        if let Action::Release(pkg) = &c.action
+                            && pkg.status(old) != "Update available"
+                        {
+                            ui.colored_label(Color32::LIGHT_YELLOW,"Review this release. It may replace a custom build or downgrade the installed version.");
+                        }
+                    }
+                }
+                note(
+                    ui,
+                    "Only the selected NRO files change. Settings, plugins and saves are left alone.",
+                );
+                if changes.iter().any(|c| {
+                    c.current.is_some() && !matches!(c.action, Action::Remove | Action::Backup)
+                }) {
+                    ui.separator();
+                    ui.checkbox(
+                        keep,
+                        if changes.len() == 1 {
+                            "Keep a backup of the previous version on this computer"
+                        } else {
+                            "Keep a backup of each previous version on this computer"
+                        },
+                    );
+                    if !*keep {
+                        note(
+                            ui,
+                            "Temporary recovery copies are discarded after success. You will not be able to undo this update from Backups.",
+                        );
+                    }
+                }
+                if *keep && changes.iter().any(|c| c.current.is_some()) {
+                    note(
+                        ui,
+                        format!("Backup location · {}", library::manage::vault().display()),
+                    );
+                }
+                if changes
+                    .iter()
+                    .any(|c| matches!(c.action, Action::Release(_)))
+                {
+                    note(
+                        ui,
+                        "Orbit downloads the Switch 2 release from GitHub and checks the catalog SHA-256. Confirm your console and build are compatible.",
+                    );
+                }
+            } else {
+                note(
+                    ui,
+                    "Only new files are created. Orbit reads the copy back to check it.",
+                );
+            }
+            ui.horizontal(|ui| {
+                if primary(ui, label) {
+                    self.run(task);
+                } else if !ui.button("Cancel").clicked() {
+                    self.browser.waiting = Some((task, msg));
                 }
             });
             return;
@@ -762,7 +1320,16 @@ impl App {
                     let selected=self.browser.drives.first().is_some_and(|d|d.source==source);
                     if ui.selectable_label(selected,brief(&source.label(),31)).clicked(){self.connect(source);}
                 }
-                if ui.button("Open folder…").clicked()&&let Some(p)=FileDialog::new().pick_folder(){self.connect(Source::Local(p));}
+                if ui.button("Open folder…").clicked()&&let Some(p)=FileDialog::new().pick_folder(){
+                    self.prefs.folders.retain(|v|v!=&p);
+                    self.prefs.folders.insert(0,p.clone());
+                    self.prefs.folders.truncate(5);
+                    self.connect(Source::Local(p));}
+                if !self.prefs.folders.is_empty(){ui.menu_button("Recent folders",|ui|{
+                    for path in self.prefs.folders.clone(){if ui.button(path.display().to_string()).clicked(){self.connect(Source::Local(path));ui.close();}}
+                    if ui.button("Clear recent folders").clicked(){self.prefs.folders.clear();ui.close();}
+                });}
+                if panel==Panel::Transfer{ui.checkbox(&mut self.prefs.notifications,"Completion notifications");}
                 if image_button(ui,"cable","Connection help"){self.open(Panel::Link);}
             });
             self.volume_controls(ui);
@@ -783,13 +1350,26 @@ impl App {
                 });
             }
             let d=self.browser.drives[self.browser.active].clone();
+            if let Source::Local(path)=&d.source{note(ui,format!("Local · {}",path.display()));}
             ui.horizontal(|ui|{
                 let space=if d.capacity>0{format!("{} free of {}",units(d.free),units(d.capacity))}else{"Capacity unavailable".into()};
                 note(ui,format!("{}    ·    {space}    ·    {}",brief(d.name(),24),if d.writable{"Read & write"}else{"Read only"}));
             });
             if d.capacity>0{ui.add(ProgressBar::new(1.-(d.free as f32/d.capacity as f32).clamp(0.,1.)).fill(SKY).desired_height(4.));}
             if panel==Panel::Backups{note(ui,"Copy previously exported saves to this computer. Use JKSV or Checkpoint on the console to export them first.");}
-            if panel==Panel::Apps{note(ui,"Choose an NRO built for this console. A new app gets its own folder under /switch.");}
+            if panel==Panel::Apps {
+                if self.browser.listing.as_ref().is_some_and(|f|f.installed.is_some()){
+                    self.manager(ui);
+                    return;
+                }
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("Scan installed apps").clicked(){ self.browser.section=0;self.run(Task::Inventory(vec![])); }
+                    if self.browser.listing.is_none() && d.writable && ui.button("Create /switch…").clicked(){
+                        self.browser.waiting=Some((Task::CreateDir(vec![],"switch".into()),format!("Create /switch in {}?",d.title)));
+                    }
+                    note(ui,"Scan the card root or choose a switch folder directly.");
+                });
+            }
             if panel==Panel::Album{note(ui,"Open an album folder and choose the download arrow to save a screenshot, video or folder to this computer.");}
             let Some(current)=&self.browser.listing else{
                 if !self.browser.busy&&ui.button("Open root folder").clicked(){self.run(Task::List(vec![]));}
@@ -824,7 +1404,11 @@ impl App {
                         } else {
                             format!("{} files",files.len())
                         };
-                        ask=Some((Task::Upload(path.clone(),files),format!("Send {label} to /{} on {}?",path.join("/"),d.title)));
+                        ask=Some((Task::Queue(library::queue::Batch{path:path.clone(),files,..Default::default()}),format!("Send {label} to /{} on {}?",path.join("/"),d.title)));
+                    }
+                    if panel==Panel::Transfer && ui.button("Send folder…").clicked() && let Some(folder)=FileDialog::new().pick_folder(){
+                        let msg=format!("Send {} to /{} on {}? Hidden files will be skipped.",folder.display(),path.join("/"),d.title);
+                        ask=Some((Task::Queue(library::queue::Batch{path:path.clone(),files:vec![folder],..Default::default()}),msg));
                     }
                     note(ui,"Verified after copying");
                 });
