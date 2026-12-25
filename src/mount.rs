@@ -7,6 +7,8 @@ use std::{path::PathBuf, process::Command};
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
+pub(crate) mod sidebar;
+#[cfg(target_os = "macos")]
 use native::Bridge;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -27,6 +29,8 @@ pub struct Mount {
     lease: Option<library::FinderLease>,
     pub(crate) path: PathBuf,
     active: bool,
+    #[cfg(target_os = "macos")]
+    sidebar: Option<sidebar::Item>,
 }
 impl Mount {
     #[cfg(test)]
@@ -64,7 +68,8 @@ impl Mount {
                 }
                 _ => "Orbit microSD",
             };
-            let path = base.path().join(label);
+            // getfsstat reports the resolved mount path (e.g. /private/var for /var).
+            let path = base.path().canonicalize()?.join(label);
             std::fs::create_dir(&path)?;
             // Never allow TempDir's recursive cleanup to cross a live mount.
             let base = base.keep();
@@ -108,6 +113,12 @@ impl Mount {
             PathBuf::from(uri)
         };
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            sidebar: if matches!(drive.source, library::Source::Usb { .. }) {
+                sidebar::Item::add(&path)
+            } else {
+                None
+            },
             drive,
             _bridge: bridge,
             lease,
@@ -152,6 +163,7 @@ impl Mount {
                     "Close open files on the card and try ejecting again."
                 );
             }
+            self.sidebar.take();
             let _ = std::fs::remove_dir(&self.path);
             let _ = std::fs::remove_dir(parent);
         }
@@ -254,6 +266,10 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             ensure!(std::fs::read(m.path.join(read))? == b"from card");
+            ensure!(
+                sidebar::present(&m.path),
+                "Mounted volume missing from kernel mount table"
+            );
             ensure!(std::fs::write(m.path.join(read), b"overwrite").is_err());
             ensure!(std::fs::read(tmp.path().join(read))? == b"from card");
             std::fs::create_dir(m.path.join("New Folder"))?;

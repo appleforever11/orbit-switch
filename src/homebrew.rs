@@ -3,9 +3,10 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct Installed {
     pub checksum: Option<String>,
+    #[serde(skip)]
     pub icon: Option<std::sync::Arc<[u8]>>,
     pub path: String,
     pub size: u64,
@@ -111,6 +112,11 @@ struct Record {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Asset {
+    pub icon: String,
+    pub banner_url: String,
+    pub published: u64,
+    pub category: String,
+    pub changelog: String,
     pub description: String,
     pub author: String,
     pub asset: String,
@@ -270,6 +276,30 @@ fn select(feed: Feed) -> Vec<Package> {
             })
         })
         .collect()
+}
+// First launch must work even with no network or previously mounted card.
+pub fn bundled() -> Vec<Package> {
+    select(
+        serde_json::from_str(include_str!("../assets/store.json")).expect("bundled store metadata"),
+    )
+}
+pub fn browsing_catalog() -> Vec<Package> {
+    let saved = std::fs::read(cache().join("catalog.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .map(select)
+        .unwrap_or_default();
+    merge(saved)
+}
+pub fn merge(mut latest: Vec<Package>) -> Vec<Package> {
+    for mut pkg in bundled() {
+        if !latest.iter().any(|p| p.id() == pkg.id()) {
+            pkg.recall_archive();
+            latest.push(pkg);
+        }
+    }
+    latest.sort_by_cached_key(|pkg| pkg.title.to_lowercase());
+    latest
 }
 pub fn cache() -> std::path::PathBuf {
     crate::config().with_file_name("Verified Packages")
@@ -554,6 +584,9 @@ impl Package {
     }
     pub fn id(&self) -> &'static str {
         self.pin.id
+    }
+    pub fn downloadable(&self) -> bool {
+        self.url().is_ok()
     }
     pub fn cached(&self) -> bool {
         self.asset.sha256.len() == 64

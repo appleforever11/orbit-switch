@@ -98,13 +98,18 @@ impl App {
             .backdrop_color(Color32::from_black_alpha(106))
             .show(ctx, |ui| {
                 let w: f32 = match panel {
+                    Panel::Apps => 960.,
                     Panel::Welcome | Panel::Link => 570.,
                     _ if panel.uses_files() => 680.,
                     _ => 511.,
                 };
                 ui.set_width(w.min(ctx.content_rect().width() - 86.));
                 ui.horizontal(|ui| {
-                    ui.heading(panel.name());
+                    if panel == Panel::Apps {
+                        self.store_nav(ui);
+                    } else {
+                        ui.heading(panel.name());
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if image_button(ui, "x", "Close") {
                             dismiss = true;
@@ -113,7 +118,15 @@ impl App {
                 });
                 ui.separator();
                 ScrollArea::vertical()
-                    .id_salt(("sheet", panel.name()))
+                    .id_salt((
+                        "sheet",
+                        panel.name(),
+                        if panel == Panel::Apps {
+                            self.store.scroll_key()
+                        } else {
+                            String::new()
+                        },
+                    ))
                     .max_height(ctx.content_rect().height() - 175.)
                     .min_scrolled_height(if panel.uses_files() {
                         (ctx.content_rect().height() - 180.).min(555.)
@@ -128,6 +141,13 @@ impl App {
                             ui.set_min_height((ctx.content_rect().height() - 190.).min(540.));
                         }
                         match panel {
+                            Panel::Apps
+                                if !self.store.manage
+                                    && self.browser.waiting.is_none()
+                                    && self.browser.verification.is_none() =>
+                            {
+                                self.store_page(ui)
+                            }
                             Panel::Welcome => self.welcome(ui),
                             Panel::Privacy => self.privacy(ui),
                             Panel::Support => self.help(ui),
@@ -798,11 +818,14 @@ impl App {
             files = ui.button("Browse files").clicked();
             rescan = ui.button("Rescan").clicked();
         });
+        if self.store.cached.is_some() && ui.button("Show all releases").clicked() {
+            self.store.cached = None;
+        }
         let catalog = self
-            .browser
-            .catalog
+            .store
+            .cached
             .as_ref()
-            .and_then(|r| r.as_ref().ok())
+            .or_else(|| self.browser.catalog.as_ref().and_then(|r| r.as_ref().ok()))
             .filter(|_| switch2)
             .map(Vec::as_slice)
             .unwrap_or_default();
@@ -1185,7 +1208,7 @@ impl App {
         if offline {
             self.browser.fetching = true;
             self.browser.section = 1;
-            self.background(|| Message::Catalog(homebrew::offline().map_err(|e| e.to_string())));
+            self.background(|| Message::Cached(homebrew::offline().map_err(|e| e.to_string())));
             return;
         }
         if changes.len() == 1 && matches!(&changes[0].action, Action::Release(pkg) if pkg.archive())
@@ -1245,7 +1268,6 @@ impl App {
             });
         }
         if check {
-            self.browser.catalog = None;
             self.browser.fetching = true;
             self.browser.section = 2;
             self.background(|| Message::Catalog(homebrew::catalog().map_err(|e| e.to_string())));

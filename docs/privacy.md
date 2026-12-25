@@ -30,7 +30,11 @@ Orbit Link sends battery and controller status and color fields over the USB cab
 
 The experimental online edition only contacts GitHub after **X** and an explicit confirmation. It requests a public file for the selected console generation, then a signed release’s NRO only if you choose to install it. GitHub receives ordinary request information such as your IP address, the model-specific path and an Orbit Link user agent. No controller readings, captures, account details, logs or serial numbers are included. Orbit Link does not enable networking or run background update checks.
 
-## Homebrew Manager
+## Homebrew Store and Manager
+
+Opening Homebrew loads the bundled catalog and periodically refreshes public release metadata from Brewstore. As you browse, Orbit can request publisher artwork from GitHub or GitLab. Opening an app can request release notes and a README from GitHub and load preview images. Hosts receive the requested URLs and ordinary connection information. **Get** and **Queue for install** download the selected release on the computer.
+
+Orbit saves favorites, queued release hashes, download records, first-seen dates and library scans in Store.json beside its preferences. Scans include app names, paths, versions, sizes and checksums. Use **Library → Edit saved library → Forget scan** while disconnected to remove a scan. Artwork and downloaded files are cached separately. On macOS, Orbit requests a temporary Finder Locations entry for its mounted card and removes its own entry on eject.
 
 Orbit reads installed app metadata and icons locally. **Check for updates** requests the [public Brewstore catalog](https://github.com/HerXayah/brewstore-repo) and may fetch Sphaira’s ZIP to calculate its Switch 2 executable checksum. **Check ZIP**, saving an archive and confirming a catalog installation contact the selected publisher’s release host on GitHub or GitLab. These services and their download providers receive ordinary request information including your IP address and the requested asset. Orbit compares installed checksums locally. Your inventory, local paths and installed versions stay on your computer.
 

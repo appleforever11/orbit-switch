@@ -195,9 +195,9 @@ impl App {
                 ui.colored_label(
                     OK,
                     if self.browser.mount.is_some() {
-                        "Connected to Finder"
+                        "microSD ready in Finder → Locations"
                     } else {
-                        "Finder extension enabled"
+                        "Extension enabled · Waiting for the microSD"
                     },
                 );
                 note(
@@ -222,7 +222,7 @@ impl App {
                 );
                 note(
                     ui,
-                    "2. Turn on Orbit and approve the prompt. Leave Orbit open and start USB file sharing on your Switch.",
+                    "2. Turn on OrbitFS (or Orbit) and approve the prompt. Leave Orbit open and start USB file sharing on your Switch.",
                 );
                 if self.finder.until.is_some_and(|end| end > Instant::now()) {
                     ui.horizontal(|ui| {

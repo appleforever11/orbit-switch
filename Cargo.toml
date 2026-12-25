@@ -1,6 +1,6 @@
 [package]
 name = "orbit-switch"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.90"
 description = "A desktop gallery and homebrew companion for Switch and Switch 2"
@@ -59,3 +59,6 @@ objc2-foundation = { version="0.3.2", features=["NSArray"] }
 objc2-core-foundation = {version="0.3.2",features=["CFCGTypes"]}
 objc2-core-graphics = {version="0.3.2", default-features=false,features=["CGColor"]}
 objc2-quartz-core = {version="0.3.2",default-features=false,features=["CAGradientLayer","CALayer","CATransaction","objc2-core-foundation","objc2-core-graphics"]}
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

@@ -2783,13 +2783,14 @@ dependencies = [
 
 [[package]]
 name = "orbit-switch"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "block2 0.6.2",
  "bytemuck",
  "bytes",
+ "cc",
  "dav-server",
  "eframe",
  "egui-wgpu",

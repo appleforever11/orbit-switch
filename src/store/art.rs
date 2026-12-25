@@ -1,0 +1,182 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+#[derive(Default)]
+pub(super) struct Art {
+    cache: HashMap<String, Option<TextureHandle>>,
+    active: usize,
+    pub details: HashMap<String, Details>,
+}
+#[derive(Default)]
+pub(crate) struct Details {
+    pub notes: String,
+    pub images: Vec<String>,
+    pub loading: bool,
+}
+
+fn trusted(url: &str) -> bool {
+    [
+        "https://raw.githubusercontent.com/",
+        "https://github.com/",
+        "https://gitlab.com/",
+        "https://user-images.githubusercontent.com/",
+    ]
+    .iter()
+    .any(|base| url.starts_with(base))
+        && url.len() < 1500
+        && !url.contains("..")
+}
+fn get(url: &str, limit: u64) -> Option<Vec<u8>> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .https_only(true)
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build(),
+    );
+    agent
+        .get(url)
+        .header("User-Agent", "Orbit-Switch")
+        .call()
+        .ok()?
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .ok()
+}
+fn load(url: &str, large: bool, local: bool) -> Option<ColorImage> {
+    if !trusted(url) {
+        return None;
+    }
+    let root = homebrew::cache().join("Artwork");
+    let path = root.join(format!("{:x}", Sha256::digest(url.as_bytes())));
+    let saved = fs::read(&path).ok().filter(|b| b.len() <= 6_000_000);
+    let save = saved.is_none();
+    let bytes = saved.or_else(|| if local { None } else { get(url, 6_000_000) })?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64000000);
+    reader.limits(limits);
+    let size = if large { 1000 } else { 160 };
+    let image = reader.decode().ok()?.thumbnail(size, size).into_rgba8();
+    if save && fs::create_dir_all(root).is_ok() {
+        let _ = fs::write(path, bytes);
+    }
+    Some(ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    ))
+}
+impl Art {
+    pub fn received(&mut self, ctx: &Context, url: String, pixels: Option<ColorImage>) {
+        self.active = self.active.saturating_sub(1);
+        self.cache.insert(
+            url,
+            pixels.map(|img| ctx.load_texture("Publisher artwork", img, TextureOptions::LINEAR)),
+        );
+    }
+}
+impl App {
+    pub(super) fn artwork(&mut self, url: &str, large: bool) -> Option<TextureHandle> {
+        if url.is_empty() {
+            return None;
+        }
+        if let Some(t) = self.store.art.cache.get(url) {
+            return t.clone();
+        }
+        if self.store.art.active >= 5 {
+            return None;
+        }
+        self.store.art.cache.insert(url.into(), None);
+        self.store.art.active += 1;
+        let url = url.to_owned();
+        let local = self.shot.is_some() && std::env::var_os("ORBIT_STORE_ART").is_none();
+        self.background(move || {
+            let img = load(&url, large, local);
+            Message::Store(Event::Art(url, img))
+        });
+        None
+    }
+    pub(super) fn publisher_details(&mut self, p: &Package) {
+        if self.store.art.details.contains_key(p.id()) || self.shot.is_some() {
+            return;
+        }
+        let id = p.id().to_string();
+        let url = p.website().to_owned();
+        let tag = p.asset.release_tag.clone();
+        self.store.art.details.insert(
+            id.clone(),
+            Details {
+                loading: true,
+                ..Default::default()
+            },
+        );
+        self.background(move || {
+            let mut result = Details::default();
+            if let Some(repo) = url.strip_prefix("https://github.com/") {
+                if tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+                    && let Some(bytes) = get(
+                        &format!("https://api.github.com/repos/{repo}/releases/tags/{tag}"),
+                        1_000_000,
+                    )
+                    && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                {
+                    result.notes = json["body"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(8000)
+                        .collect();
+                }
+                let root = format!("https://raw.githubusercontent.com/{repo}/HEAD");
+                if let Some(bytes) = get(&format!("{root}/README.md"), 512000) {
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        let Some(path) = line
+                            .split_once("![")
+                            .and_then(|(_, t)| t.split_once("]("))
+                            .and_then(|(_, t)| t.split_once(')'))
+                            .map(|(path, _)| path)
+                            .or_else(|| {
+                                line.split_once("src=\"")
+                                    .and_then(|(_, t)| t.split_once('"'))
+                                    .map(|(path, _)| path)
+                            })
+                        else {
+                            continue;
+                        };
+                        let lower = path.to_lowercase();
+                        if ["badge", "logo", "icon", "shield"]
+                            .iter()
+                            .any(|s| lower.contains(s))
+                        {
+                            continue;
+                        }
+                        if ![".jpg", ".jpeg", ".png"].iter().any(|s| lower.ends_with(s))
+                            && !lower.contains("user-attachments/assets/")
+                        {
+                            continue;
+                        }
+                        let image = if path.starts_with("https://") {
+                            path.to_owned()
+                        } else {
+                            format!("{root}/{}", path.trim_start_matches("./"))
+                        };
+                        if trusted(&image) && !result.images.contains(&image) {
+                            result.images.push(image);
+                        }
+                        if result.images.len() == 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Message::Store(Event::Details(id, result))
+        })
+    }
+}

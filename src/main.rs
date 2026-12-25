@@ -14,6 +14,7 @@ mod panels;
 mod render;
 mod service;
 mod storage_ui;
+mod store;
 mod support;
 mod transfer;
 mod ui;
@@ -153,12 +154,14 @@ impl Settings {
 }
 
 enum Message {
+    Store(store::Event),
     #[cfg(target_os = "macos")]
     Finder(finder::Status),
     Archive(String, String, Result<String, String>),
     SavedArchive(String),
     Backups(Result<Vec<library::manage::Snapshot>, String>),
     Catalog(Result<Vec<homebrew::Package>, String>),
+    Cached(Result<Vec<homebrew::Package>, String>),
     Report(bool),
     Devices(Result<Vec<Source>, String>),
     Mounted(Result<mount::Mount, String>),
@@ -212,6 +215,7 @@ struct Browser {
 }
 
 struct App {
+    store: store::Store,
     #[cfg(target_os = "macos")]
     finder: finder::Setup,
     support: support::Support,
@@ -241,6 +245,8 @@ struct App {
     releases: Vec<String>,
     shot: Option<PathBuf>,
     capture_frame: u32,
+    #[cfg(target_os = "macos")]
+    mount_checked: Instant,
     frames: u32,
 }
 impl App {
@@ -302,6 +308,11 @@ impl App {
             prefs.lighting = 1;
         }
         let mut app = Self {
+            store: if shot.is_some() {
+                Default::default()
+            } else {
+                store::Store::load()
+            },
             #[cfg(target_os = "macos")]
             finder: Default::default(),
             support: support::Support::new(shot.is_some()),
@@ -350,6 +361,8 @@ impl App {
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(38_u32)
                 .clamp(5, 600),
+            #[cfg(target_os = "macos")]
+            mount_checked: Instant::now(),
             frames: 0,
         };
         match view.as_str() {
@@ -365,9 +378,14 @@ impl App {
             "storage" => app.open(Panel::Storage),
             "files" => app.open(Panel::Transfer),
             "homebrew" => app.open(Panel::Apps),
+            "store-detail" if app.shot.is_some() => {
+                app.open(Panel::Apps);
+                app.store.detail = Some("sphaira".into());
+            }
             "updates" if app.shot.is_some() && !offline => {
                 app.open(Panel::Apps);
                 app.browser.section = 2;
+                app.store.manage = true;
                 app.browser.fetching = true;
                 app.background(|| Message::Catalog(homebrew::catalog().map_err(|e| e.to_string())));
             }
@@ -400,6 +418,7 @@ impl App {
         if self.browser.busy {
             return;
         }
+        self.store.applying(&task);
         if matches!(task, Task::Probe) {
             self.browser.failed_probe = Some(source.clone());
         }
@@ -548,6 +567,9 @@ impl App {
     fn open(&mut self, p: Panel) {
         self.support.opening(p);
         self.panel = Some(p);
+        if p == Panel::Apps {
+            self.open_store();
+        }
         self.notice.clear();
         self.browser.query.clear();
         self.browser.waiting = None;
@@ -577,6 +599,7 @@ impl App {
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Message::Store(event) => self.store_event(event),
                 #[cfg(target_os = "macos")]
                 Message::Finder(status) => self.finder_result(status),
                 Message::Report(accepted) => self.support.finished(accepted),
@@ -684,7 +707,15 @@ impl App {
                         Err(err) => self.notice = err,
                     }
                 }
+                Message::Cached(result) => {
+                    self.browser.fetching = false;
+                    match result {
+                        Ok(items) => self.store.cached = Some(items),
+                        Err(err) => self.notice = err,
+                    }
+                }
                 Message::Catalog(result) => {
+                    self.store.cached = None;
                     self.browser.fetching = false;
                     if let Ok(entries) = &result
                         && self.prefs.daily
@@ -717,11 +748,31 @@ impl App {
                             }
                         }
                     }
-                    self.browser.needs_check = result.is_ok();
-                    self.browser.catalog = Some(result);
+                    match result {
+                        Ok(entries) => {
+                            let entries = homebrew::merge(entries);
+                            if self.shot.is_none() {
+                                self.store.catalog_seen(&entries);
+                            }
+                            self.store.status = "Catalog refreshed".into();
+                            self.browser.needs_check = true;
+                            self.browser.catalog = Some(Ok(entries));
+                        }
+                        Err(err) => {
+                            self.store.status = "Offline catalog".into();
+                            self.store.message = format!("Refresh unavailable · {err}");
+                            if self.browser.catalog.as_ref().is_none_or(Result::is_err) {
+                                self.browser.catalog = Some(Ok(homebrew::browsing_catalog()));
+                            }
+                        }
+                    }
                 }
                 Message::Progress(s) => self.browser.status = s,
                 Message::Done(result, lease) => {
+                    self.store.installed(matches!(
+                        &result,
+                        Ok(Output::Saved(_) | Output::StorageResult(_))
+                    ));
                     self.support.event(Diagnostic::Complete(result.is_ok()));
                     self.browser.worker.take();
                     if self.browser.close_blocked {
@@ -869,6 +920,11 @@ impl App {
                             {
                                 self.mount_card(sd.clone(), lease);
                             }
+                            if v.iter().any(|d| d.is_sd() && d.writable) && self.store.has_queue() {
+                                self.store.connected();
+                                self.notice =
+                                    "Queued homebrew ready for review · Open Homebrew".into();
+                            }
                             self.browser.drives = v;
                             if self.browser.drives.is_empty() {
                                 self.browser.status =
@@ -909,6 +965,9 @@ impl App {
                             }
                             self.browser.icons.clear();
                             if let Some(apps) = &listing.installed {
+                                if self.shot.is_none() {
+                                    self.store.remember(&listing.drive, apps);
+                                }
                                 for app in apps {
                                     if let Some(pixels) = &app.icon {
                                         let image =
@@ -1521,6 +1580,18 @@ impl eframe::App for App {
             self.support.active();
         }
         self.process();
+        #[cfg(target_os = "macos")]
+        if let Some(m) = &self.browser.mount {
+            ctx.request_repaint_after(Duration::from_secs(2));
+            if self.mount_checked.elapsed() >= Duration::from_secs(1) {
+                self.mount_checked = Instant::now();
+                if !mount::sidebar::present(&m.path) {
+                    self.browser.ejected = true;
+                    let previous = self.browser.mount.take();
+                    thread::spawn(move || drop(previous));
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         self.finder_tick();
         if self.prefs.daily
