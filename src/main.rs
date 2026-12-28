@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+mod dockless;
+#[cfg(target_os = "macos")]
+mod orbit_mcp;
 mod colors;
 mod decals;
 #[cfg(target_os = "macos")]
@@ -215,6 +219,8 @@ struct Browser {
 }
 
 struct App {
+    #[cfg(target_os = "macos")]
+    dockless: dockless::PanelState,
     store: store::Store,
     #[cfg(target_os = "macos")]
     finder: finder::Setup,
@@ -335,6 +341,8 @@ impl App {
             ui_ctx: ctx,
             tx,
             rx,
+            #[cfg(target_os = "macos")]
+            dockless: Default::default(),
             browser: Browser::default(),
             panel: None,
             welcome_pending: false,
@@ -1573,6 +1581,8 @@ impl eframe::App for App {
         [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if self.panel != Some(Panel::Link) { self.dockless = Default::default(); }
         let dt = self.tick.elapsed().as_secs_f32().min(0.065);
         self.tick = Instant::now();
         self.frames += 1;
@@ -1688,6 +1698,11 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        if let Err(e) = orbit_mcp::run() { eprintln!("Orbit MCP: {e}"); }
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if std::env::args_os()
         .nth(1)

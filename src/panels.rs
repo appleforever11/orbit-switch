@@ -632,6 +632,13 @@ impl App {
         );
     }
     fn connect_help(&mut self, ui: &mut Ui) {
+        #[cfg(target_os = "macos")]
+        {
+            ui.heading("Agent control · Dockless USB-C");
+            self.dockless.show(ui);
+            ui.separator();
+            if self.dockless.connected() { return; }
+        }
         ui.label(RichText::new("USB file transfer").font(bold(16.)));
         note(
             ui,

@@ -1,0 +1,397 @@
+use anyhow::{Context, Result, bail, ensure};
+use nusb::{
+    Endpoint, MaybeFuture,
+    transfer::{Bulk, In, Out},
+};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+const SIZE: usize = 262144;
+const DATA: usize = 2048;
+const CHUNK: usize = SIZE - DATA;
+pub fn key() -> Result<[u8; 32]> {
+    let p = PathBuf::from(std::env::var_os("HOME").context("Missing home")?)
+        .join(".orbit-usb/orbit-drive.key");
+    let b = std::fs::read(p).context("Missing this Mac's Orbit pairing key")?;
+    b.try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid pairing key"))
+}
+fn num(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+fn word(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+fn valid(s: &str) -> bool {
+    s == "/"
+        || (s.starts_with('/')
+            && s.len() < 769
+            && s[1..].split('/').all(|n| {
+                !n.is_empty()
+                    && !n.ends_with([' ', '.'])
+                    && !n
+                        .chars()
+                        .any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
+            }))
+}
+pub fn join(parent: &str, name: &str) -> Result<String> {
+    let path = format!("{}/{}", parent.trim_end_matches('/'), name);
+    ensure!(
+        !name.contains('/') && !name.is_empty() && valid(&path),
+        "Invalid file name"
+    );
+    Ok(path)
+}
+fn tag(key: &[u8; 32], sid: &str, p: &[u8]) -> [u8; 32] {
+    unsafe extern "C" {
+        fn CCHmac(alg: u32, key: *const u8, n: usize, data: *const u8, len: usize, out: *mut u8);
+    }
+    let b = [sid.as_bytes(), p].concat();
+    let mut out = [0; 32];
+    unsafe { CCHmac(2, key.as_ptr(), 32, b.as_ptr(), b.len(), out.as_mut_ptr()) };
+    out
+}
+#[derive(Clone)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+}
+pub fn exchange_path(path: &str) -> bool {
+    path == "/Orbit"
+        || path.strip_prefix("/Orbit/").is_some_and(|name| {
+            !name.is_empty()
+                && !name.contains('/')
+                && name.len() < 224
+                && !name.starts_with('.')
+                && !name.to_ascii_lowercase().starts_with("orbitdrive")
+                && valid(path)
+        })
+}
+pub struct Drive {
+    exchange: bool,
+    input: Endpoint<Bulk, In>,
+    output: Endpoint<Bulk, Out>,
+    seq: u32,
+    key: [u8; 32],
+    extended: bool,
+    check: Option<Box<dyn Fn() -> bool + Send>>,
+    sid: Option<String>,
+}
+impl Drive {
+    pub fn authorize(&mut self, extended: bool, check: impl Fn() -> bool + Send + 'static) {
+        self.extended = extended;
+        self.check = Some(Box::new(check));
+    }
+    pub fn archive(&mut self, path: &str, to: &str, hash: &[u8; 32]) -> Result<()> {
+        self.call(8, path, to, 0, 0, hash)?;
+        Ok(())
+    }
+    pub fn open_for(id: Option<nusb::DeviceId>, prefer_exchange: bool) -> Result<Self> {
+        let list: Vec<_> = nusb::list_devices()
+            .wait()?
+            .filter(|d| {
+                (d.vendor_id(), d.product_id()) == (0x1209, 0xbeeb)
+                    && id.is_none_or(|x| d.id() == x)
+                    && matches!(d.product_string(), Some("Orbit Combo 1" | "Orbit Combo 2"))
+            })
+            .collect();
+        let [d] = list.as_slice() else {
+            bail!("Connect one Orbit Combo console")
+        };
+        ensure!(
+            d.interfaces().any(
+                |i| (i.interface_number(), i.class(), i.subclass(), i.protocol())
+                    == (1, 255, 82, 70)
+            ),
+            "Missing file interface"
+        );
+        let i = d.open().wait()?.claim_interface(1).wait()?;
+        let exchange = prefer_exchange && d.product_string() == Some("Orbit Combo 1");
+        let mut s = Self {
+            exchange,
+            input: i.endpoint(0x82)?,
+            output: i.endpoint(2)?,
+            seq: getrandom::u32().map_err(|_| anyhow::anyhow!("No sequence"))?,
+            key: if exchange { [0; 32] } else { key()? },
+            extended: false,
+            check: None,
+            sid: None,
+        };
+        if !exchange && d.product_string() == Some("Orbit Combo 1") {
+            let sid = String::from_utf8(
+                s.old(2, "OrbitDrive.session", 16, 0, &[])
+                    .context("Launch Orbit SD Live in hbmenu under /Orbit")?,
+            )?;
+            ensure!(
+                sid.len() == 16 && sid.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid session"
+            );
+            s.sid = Some(sid);
+        }
+        Ok(s)
+    }
+    fn transfer(&mut self, p: &[u8]) -> Result<Vec<u8>> {
+        let mut b = self.output.allocate(SIZE);
+        b.extend_from_slice(p);
+        self.output.submit(b);
+        let timeout = Duration::from_secs(10);
+        let w = self
+            .output
+            .wait_next_complete(timeout)
+            .context("USB write timed out")?;
+        w.status?;
+        ensure!(w.actual_len == SIZE, "Short write");
+        self.input.submit(self.input.allocate(SIZE));
+        let r = self
+            .input
+            .wait_next_complete(timeout)
+            .context("USB reply timed out")?;
+        r.status?;
+        ensure!(r.actual_len == SIZE, "Short reply");
+        Ok(r.buffer[..SIZE].to_vec())
+    }
+    fn base(&mut self, op: u32, len: usize, total: u64, offset: u64) -> Vec<u8> {
+        self.seq = self.seq.wrapping_add(1);
+        let mut p = vec![0; SIZE];
+        p[4..8].copy_from_slice(&op.to_le_bytes());
+        p[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        p[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+        p[16..24].copy_from_slice(&offset.to_le_bytes());
+        p[24..32].copy_from_slice(&total.to_le_bytes());
+        p
+    }
+    fn old(
+        &mut self,
+        op: u32,
+        name: &str,
+        total: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut p = self.base(op, data.len(), total, offset);
+        p[..4].copy_from_slice(b"ORBF");
+        p[32..32 + name.len()].copy_from_slice(name.as_bytes());
+        p[256..256 + data.len()].copy_from_slice(data);
+        let r = self.transfer(&p)?;
+        let n = word(&r, 12) as usize;
+        ensure!(
+            &r[..4] == b"ORBF" && word(&r, 8) == self.seq && word(&r, 4) == 0 && n <= SIZE - 256,
+            "Temporary exchange unavailable"
+        );
+        Ok(r[256..256 + n].to_vec())
+    }
+    fn relay(&mut self, sid: &str, p: &mut [u8]) -> Result<Vec<u8>> {
+        let mac = tag(&self.key, sid, p);
+        p[32..64].copy_from_slice(&mac);
+        let name = format!("OrbitDrive-{sid}.req");
+        for (i, part) in p.chunks(SIZE - 256).enumerate() {
+            self.old(3, &name, SIZE as u64, (i * (SIZE - 256)) as u64, part)?;
+        }
+        let name = format!("OrbitDrive-{sid}.res");
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(70));
+            let list = self.old(1, "", 0, 0, &[])?;
+            if list
+                .as_chunks::<232>()
+                .0
+                .iter()
+                .any(|e| e[8..].starts_with(name.as_bytes()))
+            {
+                let Ok(mut r) = self.old(2, &name, SIZE as u64, 0, &[]) else {
+                    continue;
+                };
+                if r.len() != SIZE - 256 || r[8..12] != p[8..12] {
+                    continue;
+                }
+                r.extend(self.old(2, &name, SIZE as u64, (SIZE - 256) as u64, &[])?);
+                let m = r[32..64].to_vec();
+                r[32..64].fill(0);
+                ensure!(
+                    r.len() == SIZE && m == tag(&self.key, sid, &r),
+                    "Invalid helper reply"
+                );
+                return Ok(r);
+            }
+        }
+        bail!("Orbit SD Live timed out. Check the console before retrying.")
+    }
+    fn call(
+        &mut self,
+        op: u32,
+        path: &str,
+        other: &str,
+        total: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(u64, Vec<u8>)> {
+        ensure!(
+            valid(path) && (other.is_empty() || valid(other)) && data.len() <= CHUNK,
+            "Invalid SD path or size"
+        );
+        ensure!(
+            self.check.as_ref().is_none_or(|check| check()),
+            "File permission revoked"
+        );
+        ensure!(!self.exchange, "Unsupported exchange operation");
+        let mut p = self.base(op, data.len(), total, offset);
+        p[1602] = self.extended as u8;
+        p[..4].copy_from_slice(b"ORB2");
+        p[64..64 + path.len()].copy_from_slice(path.as_bytes());
+        p[833..833 + other.len()].copy_from_slice(other.as_bytes());
+        p[DATA..DATA + data.len()].copy_from_slice(data);
+        let r = if let Some(sid) = self.sid.clone() {
+            self.relay(&sid, &mut p)?
+        } else {
+            p[32..64].copy_from_slice(&self.key);
+            self.transfer(&p)?
+        };
+        let n = word(&r, 12) as usize;
+        ensure!(
+            r[..4] == p[..4] && r[8..12] == p[8..12] && n <= CHUNK,
+            "Unexpected reply"
+        );
+        ensure!(word(&r, 4) != 2, "Check pairing key and card");
+        ensure!(
+            word(&r, 4) == 0,
+            "Card refused request. Check path, protected folders, duplicates and free space."
+        );
+        Ok((num(&r, 24), r[DATA..DATA + n].to_vec()))
+    }
+    fn legacy(
+        &mut self,
+        op: u32,
+        path: &str,
+        total: u64,
+        pos: u64,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            self.check.as_ref().is_none_or(|f| f()),
+            "File permission revoked"
+        );
+        ensure!(
+            exchange_path(path) && (op == 1) == (path == "/Orbit") && total <= u32::MAX as u64,
+            "Use a direct /Orbit file under 4 GiB"
+        );
+        self.old(
+            op,
+            path.strip_prefix("/Orbit/").unwrap_or(""),
+            total,
+            pos,
+            data,
+        )
+    }
+    pub fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        if self.exchange {
+            let data = self.legacy(1, path, 0, 0, &[])?;
+            ensure!(data.len().is_multiple_of(232), "Invalid USB listing");
+            let mut entries = vec![];
+            for r in data.as_chunks::<232>().0 {
+                let name = std::str::from_utf8(r[8..].split(|&b| b == 0).next().unwrap())?;
+                if exchange_path(&format!("/Orbit/{name}")) {
+                    entries.push(Entry {
+                        name: name.to_owned(),
+                        dir: false,
+                        size: num(r, 0),
+                    });
+                }
+            }
+            return Ok(entries);
+        }
+        let mut rows = vec![];
+        loop {
+            let (next, b) = self.call(1, path, "", 0, rows.len() as u64, &[])?;
+            ensure!(b.len() % 784 == 0, "Bad directory");
+            for e in b.as_chunks::<784>().0 {
+                let name =
+                    std::str::from_utf8(e[9..].split(|c| *c == 0).next().unwrap())?.to_string();
+                rows.push(Entry {
+                    name,
+                    dir: e[8] == 1,
+                    size: num(e, 0),
+                });
+            }
+            if next == 0 {
+                break;
+            }
+            ensure!(
+                next == rows.len() as u64 && !b.is_empty() && next < 1000000,
+                "Invalid listing offset"
+            );
+        }
+        rows.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
+        Ok(rows)
+    }
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.call(6, path, "", 0, 0, &[])?;
+        Ok(())
+    }
+    pub fn rename(&mut self, path: &str, to: &str) -> Result<()> {
+        self.call(7, path, to, 0, 0, &[])?;
+        Ok(())
+    }
+    pub fn get(&mut self, path: &str, out: &Path) -> Result<()> {
+        ensure!(!out.try_exists()?, "Destination already exists");
+        let mut f = tempfile::NamedTempFile::new_in(out.parent().context("Missing destination")?)?;
+        let total = if self.exchange {
+            self.list("/Orbit")?
+                .into_iter()
+                .find(|e| format!("/Orbit/{}", e.name) == path)
+                .context("File not found")?
+                .size
+        } else {
+            self.call(5, path, "", 0, 0, &[])?.0
+        };
+        let chunk = if self.exchange { SIZE - 256 } else { CHUNK };
+        let mut pos = 0;
+        while pos < total {
+            let b = if self.exchange {
+                self.legacy(2, path, total, pos, &[])?
+            } else {
+                self.call(2, path, "", total, pos, &[])?.1
+            };
+            ensure!(
+                b.len() as u64 == (total - pos).min(chunk as u64),
+                "Short read"
+            );
+            f.write_all(&b)?;
+            pos += b.len() as u64;
+        }
+        f.as_file().sync_all()?;
+        f.persist_noclobber(out)?;
+        Ok(())
+    }
+    pub fn put(&mut self, src: &Path, path: &str) -> Result<()> {
+        ensure!(src.symlink_metadata()?.is_file(), "Choose a regular file");
+        let mut f = std::fs::File::open(src)?;
+        let total = f.metadata()?.len();
+        let chunk = if self.exchange { SIZE - 256 } else { CHUNK };
+        let mut buf = vec![0; chunk];
+        let mut pos = 0;
+        loop {
+            let n = (total - pos).min(chunk as u64) as usize;
+            f.read_exact(&mut buf[..n])?;
+            if self.exchange {
+                self.legacy(3, path, total, pos, &buf[..n])?;
+            } else {
+                self.call(3, path, "", total, pos, &buf[..n])?;
+            }
+            pos += n as u64;
+            if pos == total {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+#[test]
+fn paths() {
+    for bad in ["", "../x", "/a/../x", "/a//x", "/x.", "/x/", "/x:y"] {
+        assert!(!valid(bad))
+    }
+    assert_eq!(join("/", "A").unwrap(), "/A");
+    assert!(valid("/folder/数.bin"));
+}

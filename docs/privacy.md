@@ -43,3 +43,11 @@ Optional daily checks request catalog metadata while Orbit is open. Package down
 Storage scans and duplicate checks run locally. Exported reports can include relative paths and metadata hashes. Configuration backups may include private settings and credentials. Choose a private destination and review files before sharing. Finder metadata recovery copies remain in Orbit's application support folder until you remove them.
 
 Orbit remembers up to five selected local folder paths in its preferences. Use **Recent folders → Clear recent folders** to remove them. Transfer history is in memory only. Homebrew backups contain the previous executable, its SD-relative path, version, timestamp and checksum. They are stored in **Homebrew Backups** beside the preferences. The backup checkbox starts on for updates. Clearing it discards temporary recovery files after success. An interrupted operation can leave recovery files on disk. Orbit never uploads these backups.
+
+## Capture Studio and optional agents
+
+Orbit receives console video and audio over USB. It uses the console audio stream, without requesting the Mac microphone. Movies, screenshots, session reports and file transfers stay in the current Mac account under ~/.orbit-usb. Use **Show captures** to review or delete recordings. Instant replay is off by default. Its bounded memory buffer clears on disconnect or when disabled. The selected console resolution can persist after disconnect.
+
+The optional MCP bridge uses local stdio and a private same-account socket. Session grants apply to all clients with access to that socket. Other programs running as the same user may access local files or USB independently. Screen captures, OCR results, file names and tool responses may reach the AI provider you choose. An authorized tunnel can extend access to remote clients. Never share pairing keys, private captures or tunnel credentials in a bug report. Stop any tunnel after use.
+
+Recording access permits saving the enabled replay history. Clear old footage before granting it. **Revoke access** cancels agent permissions. A USB operation already submitted can finish. Completed captures and downloaded files are retained.

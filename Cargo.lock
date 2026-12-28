@@ -2783,10 +2783,11 @@ dependencies = [
 
 [[package]]
 name = "orbit-switch"
-version = "1.0.1"
+version = "1.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "base64 0.22.1",
  "block2 0.6.2",
  "bytemuck",
  "bytes",

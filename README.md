@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/Orbit-192.png" width="112" height="112" alt="Orbit app icon"></p>
 <h1 align="center">Orbit</h1>
-<p align="center">A 3D gallery and USB companion for Nintendo Switch and Switch 2</p>
+<p align="center">A 3D console gallery, gameplay recorder and USB companion for Nintendo Switch and Switch 2</p>
 <p align="center">
   <a href="https://github.com/appleforever11/orbit-switch/releases/latest"><strong>Download for macOS and Linux</strong></a> ·
   <a href="#twilight-gallery">Screenshots</a> ·
@@ -16,6 +16,20 @@
 I built Orbit to put my Nintendo Switch and Switch 2 in a 3D studio and manage their homebrew files from the same window. The desktop app is written in Rust with egui and wgpu. The optional Orbit Link companion is Rust linked against libnx or libounce.
 
 I used OpenAI Codex for AI assistance with writing and testing Orbit’s code.
+
+## New in 1.2.0 · Play, record and transfer over one USB-C cable
+
+**The new live view** puts USB file exchange and the microSD browser above the game. Watch the picture rate, USB traffic and game audio level while you play, or go full screen. Open **Connect a console → Agent control · Dockless USB-C** on an Apple silicon Mac to get started.
+
+| Capture Studio | AI agents | USB file access |
+| --- | --- | --- |
+| Record MP4 with stereo game audio. Enable **Instant Replay** to save up to the last 30, 60 or 120 seconds. | Connect **25 built-in MCP tools** with a setup prompt for Codex, Claude or ChatGPT. Grant viewing, controller input, recording and file access separately. | Send a file or bring one back during 720p60 gameplay. Browse the card with a paired service. |
+
+I saved a **30-second Zelda replay with 1,800 frames** and zero reported encoder drops. In a separate test, I verified uploads and downloads during 720p60 gameplay. I recommend 720p60 for concurrent transfers because I saw stalls at 1080p.
+
+**Requirements** · Capture and MCP are Mac-only. Gameplay needs a compatible Switch 2 running Orbit Combo. Stock USB and Orbit Link alone cannot provide capture. Combo 1 uses `/Orbit` during gameplay. ChatGPT requires a supported workspace and authorized tunnel.
+
+[What's new](docs/Orbit-1.2.0.md) · [Set up Capture Studio](docs/capture-studio.md) · [Copy an AI setup prompt](docs/orbit-agent.md)
 
 ## Install
 
@@ -117,6 +131,10 @@ To get this look, open **Studio controls**, select **Twilight** and turn on **Sh
 </details>
 
 [Download all nine full-resolution screenshots and Orbit artwork](https://github.com/appleforever11/orbit-switch/releases/download/v0.1.0/Orbit-Media.zip)
+
+## Dockless agent control on macOS
+
+Choose **Connect a console → Agent control · Dockless USB-C → Connect an AI agent · MCP**. Select **Codex**, **Claude** or **ChatGPT**, click **Copy setup prompt** and paste it into your agent. Start with a status check. [Copy a universal setup prompt and review permissions](docs/orbit-agent.md).
 
 ## Connect over USB
 

@@ -54,7 +54,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>SUSendsSystemProfile</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSUSBUsageDescription</key><string>Orbit uses USB to find your console, copy files you choose and read Orbit Link controller colors.</string>
+    <key>NSUSBUsageDescription</key><string>Orbit uses USB for console video, game audio, controller input, file transfers and Orbit Link colors.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>Orbit looks for Switch SD cards and copies the files you choose.</string>
 </dict>
 </plist>
