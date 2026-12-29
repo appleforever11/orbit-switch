@@ -84,7 +84,7 @@ impl App {
             if ui
                 .add_enabled(enabled, Button::new("Use Orbit USB-C"))
                 .on_disabled_hover_text(
-                    "Finish other file transfers and eject any Finder mount first.",
+                    "Finish other file transfers and eject any mounted card first.",
                 )
                 .clicked()
             {

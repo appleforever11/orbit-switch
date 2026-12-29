@@ -646,8 +646,9 @@ impl App {
             && mounted.drive.source != source
         {
             self.notice = format!(
-                "Eject {} in Finder before selecting {}.",
+                "Eject {} in {} before selecting {}.",
                 mounted.drive.source.label(),
+                mount::MANAGER,
                 source.label()
             );
             return;

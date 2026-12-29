@@ -663,11 +663,8 @@ mod agents;
 impl App {
     fn eclipse_header(&mut self, ui: &Ui, r: Rect, s: &Value) {
         let center = r.center().y;
-        let x = if cfg!(target_os = "macos") {
-            r.left().max(93.)
-        } else {
-            r.left()
-        };
+        // Keep the brand and connection control aligned on both platforms.
+        let x = r.left().max(93.);
         let p = ui.painter();
         let drag = ui.interact(
             bx(

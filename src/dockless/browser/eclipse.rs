@@ -217,7 +217,7 @@ fn show_pane(ui: &mut Ui, r: Rect, v: Pane<'_>) -> Option<Move> {
     let left = body.left();
     let right = body.right();
     let top = body.top();
-    let title = if v.computer { "This Mac" } else { "microSD" };
+    let title = if v.computer { "Local files" } else { "microSD" };
     let mut movement = None;
     let p = ui.painter();
     icon(
@@ -579,7 +579,7 @@ impl Browser {
                 Move::Downloads => self.panes.read(None, true),
                 Move::ChooseFolder => {
                     if let Some(p) = rfd::FileDialog::new()
-                        .set_title("Choose a folder on this Mac")
+                        .set_title("Choose a local folder")
                         .pick_folder()
                     {
                         self.panes.read(Some(p), true);
@@ -615,9 +615,9 @@ impl Browser {
             self.status.clone()
         } else {
             match chosen {
-                Some(Pick::Card(name)) => format!("microSD → Mac · {name}"),
+                Some(Pick::Card(name)) => format!("microSD → Local files · {name}"),
                 Some(Pick::Computer(file)) => format!(
-                    "Mac → microSD · {}",
+                    "Local files → microSD · {}",
                     file.file_name().unwrap_or_default().to_string_lossy()
                 ),
                 None => "Select a file to copy".into(),
@@ -714,7 +714,7 @@ impl Browser {
                 let title = if upload {
                     "Upload to microSD"
                 } else {
-                    "Copy to Mac"
+                    "Download"
                 };
                 if ui
                     .add_enabled(
@@ -859,10 +859,10 @@ mod tests {
                 .collect::<Vec<_>>();
             for title in [
                 "microSD",
-                "This Mac",
+                "Local files",
                 "demo.nro",
                 "local.txt",
-                "Copy to Mac",
+                "Download",
             ] {
                 assert!(
                     labels.contains(&title),
