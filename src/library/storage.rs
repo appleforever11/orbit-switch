@@ -21,6 +21,15 @@ pub struct Metadata {
     pub digest: String,
     pub size: u64,
 }
+#[derive(Debug, Default)]
+pub struct Node {
+    pub name: String,
+    pub bytes: u64,
+    pub children: Vec<usize>,
+    pub parent: usize,
+    pub folder: bool,
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Report {
     pub filesystem: String,
@@ -29,7 +38,10 @@ pub struct Report {
     pub files: usize,
     pub folders: usize,
     pub skipped: usize,
+    pub interrupted: bool,
     pub deep: bool,
+    #[serde(skip)]
+    pub nodes: Vec<Node>,
     pub categories: BTreeMap<String, u64>,
     pub findings: BTreeMap<String, Vec<String>>,
     pub metadata: Vec<Metadata>,
@@ -39,6 +51,30 @@ pub struct Report {
     sample: Option<(Folder, Entry)>,
 }
 impl Report {
+    fn insert(&mut self, parent: usize, entry: &Entry) -> usize {
+        let id = self.nodes.len();
+        self.nodes[parent].children.push(id);
+        self.nodes.push(Node {
+            name: entry.name.clone(),
+            parent,
+            folder: entry.folder,
+            bytes: if entry.folder { 0 } else { entry.size },
+            children: Vec::new(),
+        });
+        id
+    }
+    // Children are always inserted after their parent.
+    pub(crate) fn finish_map(&mut self) {
+        for i in (0..self.nodes.len()).rev() {
+            let mut children = std::mem::take(&mut self.nodes[i].children);
+            children.sort_by_key(|&j| std::cmp::Reverse(self.nodes[j].bytes));
+            self.nodes[i].children = children;
+            if i != 0 {
+                let parent = self.nodes[i].parent;
+                self.nodes[parent].bytes += self.nodes[i].bytes;
+            }
+        }
+    }
     fn add(&mut self, category: &str, msg: String) {
         self.findings.entry(category.into()).or_default().push(msg);
     }
@@ -132,8 +168,31 @@ pub(super) fn category(path: &str) -> &'static str {
 }
 // A single extracted game can contain thousands of USB objects per directory.
 // Leave that subtree available in Files and on mounted cards.
-fn skip_usb_tree(remote: bool, logical: &str) -> bool {
-    remote && logical.eq_ignore_ascii_case("switch/kaidump/dumps")
+fn archive_path(logical: &str) -> bool {
+    let path = logical.to_ascii_lowercase();
+    path == "switch/kaidump/dumps" || path.starts_with("switch/kaidump/dumps/")
+}
+fn registered_path(logical: &str) -> bool {
+    logical == "nintendo/contents/registered"
+        || logical.starts_with("nintendo/contents/registered/")
+}
+fn system_group(rel: &str) -> String {
+    let path = rel.to_ascii_lowercase();
+    if path.starts_with("backup/") {
+        return "Backup/System backups".into();
+    }
+    let category = if path.contains("/nintendo/contents/registered/") {
+        "Installed content"
+    } else if path.contains("/nintendo/album/") {
+        "Captures"
+    } else if path.contains("/nintendo/save/") {
+        "Save storage"
+    } else if path.contains("/nintendo/") {
+        "Other Nintendo data"
+    } else {
+        "System image and settings"
+    };
+    format!("emuMMC/{category}")
 }
 fn protected(name: &str) -> bool {
     matches!(
@@ -239,8 +298,332 @@ async fn references(
     }
     Ok(found)
 }
+fn folder_error(err: &anyhow::Error) -> bool {
+    use mtp_rs::Error;
+    match err.downcast_ref::<Error>() {
+        Some(Error::Other { detail }) => detail == "GeneralError",
+        Some(Error::AccessDenied | Error::NotFound | Error::StaleHandle) => true,
+        _ => false,
+    }
+}
+
+// Leave room for path lookups and for the last directory in a batch. This
+// is a session refresh threshold, never a file count or transfer size limit.
+const REFRESH_AFTER: usize = 1200;
+pub(super) struct MapReader {
+    device: Option<MtpDevice>,
+    store: Option<Storage>,
+    handles: HashMap<String, ObjectHandle>,
+    objects: usize,
+}
+
+impl MapReader {
+    pub(super) fn new(device: MtpDevice) -> Self {
+        Self {
+            device: Some(device),
+            store: None,
+            handles: HashMap::new(),
+            objects: 0,
+        }
+    }
+    pub(super) fn finish(self) -> Option<MtpDevice> {
+        self.device
+    }
+    async fn select(&mut self, drive: &Drive) -> Result<()> {
+        let device = self.device.as_ref().context("USB closed")?;
+        self.store = Some(
+            device
+                .storages()
+                .await?
+                .into_iter()
+                .find(|s| {
+                    s.id() == StorageId(drive.id)
+                        && s.info().total_capacity == drive.capacity
+                        && s.info().description == drive.title
+                })
+                .context("Storage changed. Refresh the list.")?,
+        );
+        Ok(())
+    }
+    pub(super) async fn run(
+        &mut self,
+        mut drive: Drive,
+        deep: bool,
+        p: &Progress<'_>,
+    ) -> Result<Output> {
+        ensure!(drive.is_sd(), "Select the microSD volume");
+        self.select(&drive).await?;
+        drive.free = self.store.as_ref().unwrap().info().free_space;
+        let report = scan_tree(ScanInput::Batches(self), &drive, deep, p).await?;
+        Ok(Output::Storage(drive, Box::new(report)))
+    }
+    async fn renew(&mut self, drive: &Drive) -> Result<()> {
+        let Source::Usb { location, .. } = drive.source else {
+            bail!("USB source required")
+        };
+        self.store = None;
+        self.device.take().context("USB closed")?.close().await?;
+        ensure!(
+            discover()?.contains(&drive.source),
+            "USB device disconnected"
+        );
+        self.device = Some(
+            MtpDevice::builder()
+                .timeout(Duration::from_secs(15))
+                .open_by_location(location)
+                .await?,
+        );
+        self.handles.clear();
+        self.objects = 0;
+        self.select(drive).await
+    }
+    // Report only aggregate sizes for macOS housekeeping. Never pass hidden
+    // entries to ordinary file transfer, backup or duplicate detection.
+    // These subtrees are for accounting only. Do not feed them into the file
+    // browser's maintenance, hashing, duplicate, or settings workflows.
+    async fn system_sizes(
+        &mut self,
+        drive: &Drive,
+        report: &mut Report,
+        token: &mtp_rs::CancelToken,
+        p: &Progress<'_>,
+    ) -> Result<()> {
+        let mut todo = vec![String::new()];
+        let mut totals = BTreeMap::<String, u64>::new();
+        let mut dirs = 0usize;
+        let mut files = 0usize;
+        let mut skipped = 0;
+        let mut last = Instant::now();
+        while let Some(rel) = todo.pop() {
+            p.check()?;
+            if self.objects >= REFRESH_AFTER {
+                self.renew(drive).await?;
+            }
+            let parent = if rel.is_empty() {
+                None
+            } else {
+                Some(self.lookup(&rel, token).await?)
+            };
+            let store = self.store.as_ref().context("Storage closed")?;
+            let listing = match store.collect_objects_with_cancel(parent, Some(token)).await {
+                Ok(v) => v,
+                Err(
+                    mtp_rs::Error::AccessDenied
+                    | mtp_rs::Error::NotFound
+                    | mtp_rs::Error::StaleHandle,
+                ) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            self.objects += listing.objects.len();
+            skipped += listing.skipped.len();
+            if !rel.is_empty() {
+                dirs += 1;
+            }
+            if last.elapsed() > Duration::from_millis(250) {
+                (p.update)(format!(
+                    "Measuring emuMMC and backup folders · {files} files"
+                ));
+                last = Instant::now();
+            }
+            let group = system_group(&rel);
+            for item in listing.objects {
+                let name = item.filename.clone();
+                if rel.is_empty() {
+                    if item.is_folder()
+                        && matches!(name.to_ascii_lowercase().as_str(), "emummc" | "backup")
+                    {
+                        todo.push(format!("{name}/"));
+                    }
+                    continue;
+                }
+                if item.is_folder() {
+                    if !allowed_name(&name)
+                        || matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "keys" | "nand" | "prodinfo"
+                        )
+                        || rel.matches('/').count() >= 64
+                        || dirs + todo.len() > 50000
+                    {
+                        skipped += 1;
+                        continue;
+                    }
+                    todo.push(format!("{rel}{name}/"));
+                } else {
+                    let value = totals.entry(group.clone()).or_default();
+                    *value = value
+                        .checked_add(item.size)
+                        .context("Invalid system size")?;
+                    files += 1;
+                }
+            }
+        }
+        report.files += files;
+        report.folders += dirs;
+        report.skipped += skipped;
+        for (group, bytes) in totals {
+            if bytes == 0 {
+                continue;
+            }
+            let mut parent = 0;
+            let mut parts = group.split('/').peekable();
+            while let Some(name) = parts.next() {
+                let folder = parts.peek().is_some();
+                let found =
+                    report.nodes[parent].children.iter().copied().find(|&i| {
+                        report.nodes[i].name == name && report.nodes[i].folder == folder
+                    });
+                parent = found.unwrap_or_else(|| {
+                    report.insert(
+                        parent,
+                        &Entry {
+                            name: name.into(),
+                            size: bytes,
+                            id: None,
+                            folder,
+                        },
+                    )
+                });
+            }
+            *report.categories.entry(group).or_default() += bytes;
+        }
+        Ok(())
+    }
+    async fn mac_sizes(
+        &mut self,
+        report: &mut Report,
+        token: &mtp_rs::CancelToken,
+        p: &Progress<'_>,
+    ) -> Result<()> {
+        let store = self.store.as_ref().context("Storage closed")?;
+        let roots = store.list_objects_with_cancel(None, Some(token)).await?;
+        self.objects += roots.len();
+        for entry in roots.into_iter().filter(|e| e.is_folder()) {
+            let label = match entry.filename.as_str() {
+                ".Spotlight-V100" => "Spotlight index",
+                ".Trashes" => "Mac Trash",
+                ".fseventsd" => "Mac file events",
+                _ => continue,
+            };
+            let mut bytes = 0u64;
+            let mut count = 0;
+            let mut todo = vec![entry.handle];
+            let mut seen = HashSet::new();
+            while let Some(handle) = todo.pop() {
+                p.check()?;
+                if self.objects >= REFRESH_AFTER || !seen.insert(handle) {
+                    report.add("Incomplete Mac folder totals", label.into());
+                    report.skipped += 1;
+                    break;
+                }
+                let list = match store
+                    .collect_objects_with_cancel(Some(handle), Some(token))
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(
+                        e @ (mtp_rs::Error::Cancelled
+                        | mtp_rs::Error::Disconnected
+                        | mtp_rs::Error::Timeout),
+                    ) => return Err(e.into()),
+                    Err(_) => {
+                        report.skipped += 1;
+                        report.add("Incomplete Mac folder totals", label.into());
+                        continue;
+                    }
+                };
+                self.objects += list.objects.len();
+                report.skipped += list.skipped.len();
+                for item in list.objects {
+                    if item.is_folder() {
+                        todo.push(item.handle);
+                    } else {
+                        bytes = bytes.checked_add(item.size).context("Invalid size")?;
+                        count += 1;
+                    }
+                }
+            }
+            if bytes > 0 {
+                report.files += count;
+                report.insert(
+                    0,
+                    &Entry {
+                        name: label.to_owned(),
+                        size: bytes,
+                        id: None,
+                        folder: false,
+                    },
+                );
+                *report
+                    .categories
+                    .entry("Mac system folders".into())
+                    .or_default() += bytes;
+            }
+        }
+        Ok(())
+    }
+    // Object handles expire on CloseSession. Rebuild only the ancestor paths needed
+    // by the remaining queue, caching siblings from each directory listing.
+    async fn lookup(&mut self, rel: &str, token: &mtp_rs::CancelToken) -> Result<ObjectHandle> {
+        let fs = Fs::Remote(self.store.as_ref().context("Storage closed")?);
+        let mut at = resolve(&fs, &[]).await?;
+        let mut prefix = String::new();
+        for part in rel.trim_end_matches('/').split('/') {
+            let next = format!("{prefix}{part}/");
+            if !self.handles.contains_key(&next) {
+                let entries = list_with_cancel(&fs, &at, Some(token)).await?;
+                self.objects += entries.len();
+                for e in entries.into_iter().filter(|e| e.folder) {
+                    if let Some(id) = e.id {
+                        self.handles.insert(format!("{prefix}{}/", e.name), id);
+                    }
+                }
+            }
+            at.parent = Some(
+                *self
+                    .handles
+                    .get(&next)
+                    .context("Folder changed during scan")?,
+            );
+            prefix = next;
+        }
+        at.parent.context("Missing folder")
+    }
+}
+
+enum ScanInput<'a> {
+    Fixed(&'a Fs<'a>),
+    Batches(&'a mut MapReader),
+}
+impl ScanInput<'_> {
+    fn fs(&self) -> Result<Fs<'_>> {
+        match self {
+            Self::Fixed(fs) => Ok(**fs),
+            Self::Batches(reader) => Ok(Fs::Remote(
+                reader.store.as_ref().context("USB storage closed")?,
+            )),
+        }
+    }
+}
+
 async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Result<Report> {
+    scan_tree(ScanInput::Fixed(fs), drive, deep, p).await
+}
+async fn scan_tree(
+    mut input: ScanInput<'_>,
+    drive: &Drive,
+    deep: bool,
+    p: &Progress<'_>,
+) -> Result<Report> {
+    let fs = &input.fs()?;
     let mut r = Report {
+        nodes: vec![Node {
+            folder: true,
+            ..Default::default()
+        }],
         capacity: drive.capacity,
         free: drive.free,
         deep,
@@ -248,7 +631,8 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
         ..Default::default()
     };
     let direct = manage::app_root(fs).is_empty();
-    let mut todo = vec![(resolve(fs, &[]).await?, String::new(), 0)];
+    let mut todo =
+        std::collections::VecDeque::from([(resolve(fs, &[]).await?, String::new(), 0, 0)]);
     let mut seen = HashSet::new();
     let mut sizes: HashMap<u64, Vec<(Folder, Entry, String)>> = HashMap::new();
     let mut paths = HashSet::new();
@@ -257,7 +641,7 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
     let mut apps = vec![];
     let mut last = Instant::now();
     let token = mtp_rs::CancelToken::from_arc(p.cancel.clone());
-    while let Some((dir, rel, depth)) = todo.pop() {
+    while let Some((mut dir, rel, depth, parent)) = todo.pop_front() {
         p.check()?;
         if last.elapsed() >= Duration::from_millis(150) {
             (p.update)(format!(
@@ -268,23 +652,73 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
         }
         #[cfg(test)]
         if std::env::var_os("ORBIT_TRACE_SCAN").is_some() {
-            eprintln!("directory {rel}");
+            eprintln!("directory {} {} {rel}", r.files, r.folders);
         }
-        let entries = match list_with_cancel(fs, &dir, Some(&token)).await {
-            Ok(e) => e,
-            Err(err) if depth > 0 => {
-                p.check()?;
-                if matches!(fs, Fs::Remote(_)) {
-                    return Err(err.context(format!(
-                        "Incomplete USB scan at {rel}. Reconnect the console and try again."
-                    )));
+        if let ScanInput::Batches(reader) = &mut input {
+            if reader.objects >= REFRESH_AFTER {
+                reader.renew(drive).await?;
+                seen.clear();
+                dir.parent = None;
+                for (folder, ..) in &mut todo {
+                    folder.parent = None;
                 }
+            }
+            if depth > 0 && dir.parent.is_none() {
+                dir.parent = Some(reader.lookup(&rel, &token).await?);
+            }
+        }
+        let fs = &input.fs()?;
+        let mut listing = list_with_cancel(fs, &dir, Some(&token)).await;
+        let usb = matches!(fs, Fs::Remote(_));
+        if usb && depth > 0 && listing.as_ref().is_err_and(folder_error) {
+            p.check()?;
+            listing = list_with_cancel(fs, &dir, Some(&token)).await;
+        }
+        let entries = match listing {
+            Ok(e) => e,
+            Err(err)
+                if depth > 0
+                    && usb
+                    && matches!(
+                        err.downcast_ref::<mtp_rs::Error>(),
+                        Some(mtp_rs::Error::Timeout)
+                    ) =>
+            {
+                p.check()?;
+                r.add("Unreadable", format!("{rel} · USB timed out"));
+                r.add(
+                    "Not scanned after timeout",
+                    format!("{} folders pending", todo.len()),
+                );
+                r.skipped += 1 + todo.len();
+                for pending in std::iter::once(parent).chain(todo.iter().map(|t| t.3)) {
+                    let container = r.nodes[pending].parent;
+                    r.nodes[container].children.retain(|&id| id != pending);
+                }
+                r.finish_map();
+                r.interrupted = true;
+                r.deep = false;
+                return Ok(r);
+            }
+            Err(err) if depth > 0 && (!usb || folder_error(&err)) => {
+                #[cfg(test)]
+                if std::env::var_os("ORBIT_TRACE_SCAN").is_some() {
+                    eprintln!("failed {rel} {err}");
+                }
+                p.check()?;
+                // Never show an unreadable directory as an empty one.
+                let container = r.nodes[parent].parent;
+                r.nodes[container].children.retain(|&id| id != parent);
                 r.skipped += 1;
                 r.add("Unreadable", format!("{rel} · {err}"));
                 continue;
             }
             Err(err) => return Err(err),
         };
+        if let ScanInput::Batches(reader) = &mut input {
+            reader.objects += entries.len();
+        }
+        let fs = &input.fs()?;
         let mut empty = entries.is_empty();
         if matches!(fs, Fs::Local(_)) {
             if hidden(&dir, &rel, &mut r).is_err() {
@@ -300,10 +734,12 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             rel.clone()
         }
         .to_lowercase();
-        if empty && depth > 0 {
+        let sizes_only = matches!(input, ScanInput::Batches(_)) && registered_path(&logical);
+        if !sizes_only && empty && depth > 0 {
             r.add("Empty folders", rel.clone());
         }
-        if logical.starts_with("switch/")
+        if !sizes_only
+            && logical.starts_with("switch/")
             && logical.matches('/').count() == 2
             && !entries.iter().any(Entry::is_app)
         {
@@ -318,9 +754,18 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             let path = format!("{rel}{}", entry.name);
             let lower = format!("{logical}{}", entry.name.to_lowercase());
             if entry.folder {
-                if skip_usb_tree(matches!(fs, Fs::Remote(_)), &lower) {
+                if matches!(fs, Fs::Remote(_)) && archive_path(&lower) {
                     r.skipped += 1;
-                    r.add("Large archives · scan with a card reader", path);
+                    r.add(
+                        "Large archives · use Orbit on the console or a card reader",
+                        path,
+                    );
+                    continue;
+                }
+                if depth == 0
+                    && matches!(input, ScanInput::Batches(_))
+                    && matches!(lower.as_str(), "emummc" | "backup")
+                {
                     continue;
                 }
                 if depth >= 64
@@ -328,6 +773,7 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
                     || protected(&entry.name)
                         && (depth == 0 || entry.name.eq_ignore_ascii_case("Create cache storage"))
                     || lower.ends_with("/contents/registered")
+                        && !(matches!(input, ScanInput::Batches(_)) && registered_path(&lower))
                 {
                     r.skipped += 1;
                     r.add("Excluded folders", path);
@@ -337,17 +783,24 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
                     paths.insert(lower.clone());
                 }
                 r.folders += 1;
-                todo.push((
+                todo.push_back((
                     Folder {
                         local: dir.local.join(&entry.name),
                         parent: entry.id,
                     },
                     format!("{path}/"),
                     depth + 1,
+                    r.insert(parent, &entry),
                 ));
                 continue;
             }
+            r.insert(parent, &entry);
             r.files += 1;
+            if sizes_only {
+                let category = "Nintendo registered content";
+                *r.categories.entry(category.into()).or_default() += entry.size;
+                continue;
+            }
             let group = category(&lower);
             *r.categories.entry(group.into()).or_default() += entry.size;
             if group == "Configuration" {
@@ -358,15 +811,20 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             }
             if entry.is_app() {
                 apps.push(lower.clone());
-                let ok = entry.size >= 128
-                    && inventory::slice(fs, &dir, &entry, 0, 128)
-                        .await
-                        .is_ok_and(|buf| {
-                            &buf[16..20] == b"NRO0"
-                                && (128..=entry.size).contains(
-                                    &(u32::from_le_bytes(buf[24..28].try_into().unwrap()) as u64),
-                                )
-                        });
+                let header = if entry.size >= 128 {
+                    Some(inventory::slice(fs, &dir, &entry, 0, 128).await)
+                } else {
+                    None
+                };
+                let ok = header
+                    .as_ref()
+                    .and_then(|v| v.as_ref().ok())
+                    .is_some_and(|buf| {
+                        &buf[16..20] == b"NRO0"
+                            && (128..=entry.size).contains(
+                                &(u32::from_le_bytes(buf[24..28].try_into().unwrap()) as u64),
+                            )
+                    });
                 if ok && deep && !direct {
                     (p.update)(format!("Checking libraries · {path}"));
                     match references(fs, &dir, &entry, p).await {
@@ -381,8 +839,10 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
                         }
                     }
                 }
-                if !ok {
-                    r.add("Invalid or unreadable NRO headers", path.clone());
+                if matches!(header, Some(Err(_))) {
+                    r.add("NRO header check unavailable", path.clone());
+                } else if !ok {
+                    r.add("Invalid NRO headers", path.clone());
                 }
                 if entry.size > 0 && r.sample.as_ref().is_none_or(|(_, e)| entry.size > e.size) {
                     r.sample = Some((dir.clone(), entry.clone()));
@@ -406,6 +866,31 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             }
         }
     }
+    p.check()?;
+    if let ScanInput::Batches(reader) = &mut input {
+        reader.renew(drive).await?;
+        if let Err(e) = reader.mac_sizes(&mut r, &token, p).await {
+            p.check()?;
+            if !matches!(
+                e.downcast_ref::<mtp_rs::Error>(),
+                Some(mtp_rs::Error::Timeout)
+            ) {
+                return Err(e);
+            }
+            r.add("Unreadable", "Mac system folders · USB timed out".into());
+            r.interrupted = true;
+            r.skipped += 1;
+            r.finish_map();
+            return Ok(r);
+        }
+        if let Err(e) = reader.system_sizes(drive, &mut r, &token, p).await {
+            p.check()?;
+            r.skipped += 1;
+            r.interrupted = true;
+            r.add("Incomplete system folder totals", e.to_string());
+        }
+    }
+    r.finish_map();
     large.sort_by(|a, b| b.cmp(a));
     for (size, path) in large {
         r.add("Large files · 100 MB+", format!("{} · {path}", units(size)));
@@ -427,13 +912,39 @@ async fn scan(fs: &Fs<'_>, drive: &Drive, deep: bool, p: &Progress<'_>) -> Resul
             }
         }
     }
+    let mut files = HashMap::<String, Entry>::new();
     for (size, group) in sizes.into_iter().filter(|(_, g)| g.len() > 1) {
         let mut hashes: HashMap<String, Vec<String>> = HashMap::new();
-        for (dir, e, path) in group {
+        for (mut dir, mut e, path) in group {
             p.check()?;
+            // Hash only current handles after a session change, and reject
+            // files whose name or size changed since the inventory pass.
+            if let ScanInput::Batches(reader) = &mut input {
+                if reader.objects >= REFRESH_AFTER {
+                    reader.renew(drive).await?;
+                    files.clear();
+                }
+                dir.parent = match path.rsplit_once('/') {
+                    None => None,
+                    Some((rel, _)) => Some(reader.lookup(rel, &token).await?),
+                };
+                if !files.contains_key(&path) {
+                    let fs = Fs::Remote(reader.store.as_ref().context("USB storage closed")?);
+                    let entries = list_with_cancel(&fs, &dir, Some(&token)).await?;
+                    reader.objects += entries.len();
+                    let prefix = &path[..path.len() - e.name.len()];
+                    for item in entries.into_iter().filter(|item| !item.folder) {
+                        files.insert(format!("{prefix}{}", item.name), item);
+                    }
+                }
+                e = files
+                    .remove(&path)
+                    .filter(|item| item.size == size)
+                    .context("File changed during scan")?;
+            }
             let update = |msg: String| (p.update)(format!("Duplicates · {path} · {msg}"));
             let sha = inventory::checksum(
-                fs,
+                &input.fs()?,
                 &dir,
                 &e,
                 &Progress {
@@ -517,7 +1028,12 @@ async fn config(fs: &Fs<'_>, drive: &Drive, dest: &Path, p: &Progress<'_>) -> Re
             "Select a separate destination"
         );
     }
-    let files = scan(fs, drive, false, p).await?.config;
+    let report = scan(fs, drive, false, p).await?;
+    ensure!(
+        !report.findings.contains_key("Unreadable"),
+        "Some folders could not be read. Check Findings before backing up settings."
+    );
+    let files = report.config;
     ensure!(!files.is_empty(), "No configuration files found");
     let temp = tempfile::Builder::new()
         .prefix("Orbit Configuration ")
@@ -725,16 +1241,38 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     #[test]
-    fn only_exclude_extracted_dump_tree_on_usb() {
-        assert!(skip_usb_tree(true, "switch/KaiDump/dumps"));
-        for path in [
-            "switch/kaidump",
-            "switch/kaidump/dumps-backup",
-            "switch/other/dumps",
+    fn size_buckets_hide_individual_names() {
+        for (path, group) in [
+            (
+                "emuMMC/SD00/Nintendo/Contents/registered/000000de/",
+                "emuMMC/Installed content",
+            ),
+            ("emuMMC/RAW1/Nintendo/Album/2026/", "emuMMC/Captures"),
+            ("emuMMC/SD00/Nintendo/save/", "emuMMC/Save storage"),
+            ("emuMMC/SD00/", "emuMMC/System image and settings"),
+            ("backup/serial/", "Backup/System backups"),
         ] {
-            assert!(!skip_usb_tree(true, path));
+            assert_eq!(system_group(path), group);
         }
-        assert!(!skip_usb_tree(false, "switch/KaiDump/dumps"));
+    }
+    #[test]
+    fn folder_errors_exclude_transport_failures() {
+        use mtp_rs::Error;
+        assert!(folder_error(
+            &Error::Other {
+                detail: "GeneralError".into()
+            }
+            .into()
+        ));
+        assert!(!folder_error(&Error::Disconnected.into()));
+        assert!(!folder_error(&Error::Cancelled.into()));
+    }
+    #[test]
+    fn archive_metadata_scope() {
+        assert!(archive_path("switch/KaiDump/dumps"));
+        assert!(archive_path("switch/KaiDump/dumps/test/file"));
+        assert!(!archive_path("switch/kaidump/dumps-other"));
+        assert!(!registered_path("nintendo/contents/registered-other"));
     }
     #[test]
     fn diagnostics_and_backup() -> Result<()> {
@@ -765,6 +1303,14 @@ mod tests {
         let Output::Storage(_, report) = run(Request::Scan(true))? else {
             panic!()
         };
+        assert_eq!(
+            report.nodes[0].bytes,
+            report.categories.values().sum::<u64>()
+        );
+        let first = &report.nodes[report.nodes[0].children[0]];
+        assert_eq!(first.name, "big.bin");
+        let switch = report.nodes.iter().find(|n| n.name == "switch").unwrap();
+        assert_eq!(switch.bytes, 134);
         assert_eq!(report.duplicates, 3);
         assert_eq!(
             report.findings["Possible missing shared libraries"].len(),
@@ -772,7 +1318,7 @@ mod tests {
         );
         assert_eq!(report.categories["Save exports"], 4);
         assert_eq!(
-            report.findings["Invalid or unreadable NRO headers"],
+            report.findings["Invalid NRO headers"],
             ["switch/test/damaged.nro"]
         );
         for group in [

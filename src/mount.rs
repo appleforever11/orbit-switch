@@ -66,6 +66,9 @@ impl Mount {
                 library::Source::Usb { product, .. } if product.contains("Switch 2") => {
                     "Switch 2 microSD"
                 }
+                library::Source::Usb { product, .. } if product == "Nintendo Switch" => {
+                    "Switch microSD"
+                }
                 _ => "Orbit microSD",
             };
             // getfsstat reports the resolved mount path (e.g. /private/var for /var).
@@ -302,12 +305,23 @@ mod tests {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-#[ignore = "Read-only check of an already-installed Orbit Link via the mounted Switch 2 card"]
+#[ignore = "Read-only check of the Orbit companion via the mounted Switch 2 card"]
 fn connected_card() -> Result<()> {
-    let source = library::discover()?
+    check_connected_card(crate::model::Generation::Two)
+}
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "Compare Finder and direct USB reads of an installed original Switch companion"]
+fn connected_oled_card() -> Result<()> {
+    check_connected_card(crate::model::Generation::Switch)
+}
+#[cfg(all(test, target_os = "macos"))]
+fn check_connected_card(model: crate::model::Generation) -> Result<()> {
+    let mut devices = library::discover()?
         .into_iter()
-        .find(|s| matches!(s,library::Source::Usb{product,..} if product.contains("Switch 2")))
-        .context("Connect Switch 2")?;
+        .filter(|s| s.generation() == Some(model));
+    let source = devices.next().context("Connect the selected console")?;
+    ensure!(devices.next().is_none(), "Multiple matching consoles");
     let flag = library::Cancel::default();
     let progress = Progress {
         cancel: &flag,
@@ -327,9 +341,19 @@ fn connected_card() -> Result<()> {
         println!("Mounted. Waiting for camera discovery and Finder cache expiry.");
         std::thread::sleep(std::time::Duration::from_secs(14));
     }
-    let from_mount = std::fs::read(mount.path.join("switch/OrbitLink/OrbitLink.nro"))?;
+    let app = ["OrbitStorage", "OrbitLink"]
+        .into_iter()
+        .find(|name| {
+            mount
+                .path
+                .join(format!("switch/{name}/{name}.nro"))
+                .is_file()
+        })
+        .context("No Orbit companion found")?;
+    let file = format!("{app}.nro");
+    let from_mount = std::fs::read(mount.path.join("switch").join(app).join(&file))?;
     let tmp = tempfile::tempdir()?;
-    let folder = vec!["switch".to_owned(), "OrbitLink".to_owned()];
+    let folder = vec!["switch".to_owned(), app.to_owned()];
     let Output::Folder(list) = library::perform(
         source.clone(),
         Some(sd.clone()),
@@ -342,7 +366,7 @@ fn connected_card() -> Result<()> {
     let e = list
         .entries
         .into_iter()
-        .find(|e| e.name == "OrbitLink.nro")
+        .find(|e| e.name == file)
         .context("No companion installed")?;
     library::perform(
         source,
@@ -350,7 +374,7 @@ fn connected_card() -> Result<()> {
         Task::Export(folder, e, tmp.path().to_owned()),
         &progress,
     )?;
-    ensure!(from_mount == std::fs::read(tmp.path().join("OrbitLink.nro"))?);
+    ensure!(from_mount == std::fs::read(tmp.path().join(file))?);
     println!("Matched {} bytes across both readers", from_mount.len());
     mount.unmount()?;
     Ok(())

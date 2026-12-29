@@ -1,6 +1,6 @@
 [package]
 name = "orbit-switch"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "A desktop gallery and homebrew companion for Switch and Switch 2"
@@ -8,7 +8,11 @@ repository = "https://github.com/appleforever11/orbit-switch"
 default-run = "orbit-switch"
 
 [dependencies]
+aws-lc-rs = "1.20"
+chrono = {version="0.4", default-features=false,features=["clock"]}
+libc = "0.2"
 base64 = "0.22.1"
+bytes="1"
 semver = "1"
 sha2 = "0.10"
 zip = { version="4", default-features=false, features=["deflate"] }
@@ -20,7 +24,7 @@ eframe = {version="0.33.3", default-features=false, features=["default_fonts","w
 egui-wgpu = "0.33.3"
 wgpu = {version="27", default-features=false, features=["std","metal","wgsl"]}
 glam = "0.30"
-image = {version="0.25",default-features=false,features=["png","jpeg"]}
+image = {version="0.25",default-features=false,features=["png","jpeg","dds"]}
 rfd = {version="0.16",default-features=false}
 serde = {version="1",features=["derive"]}
 serde_json = "1"
@@ -33,7 +37,6 @@ ureq = {version="3",features=["json"]}
 getrandom = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bytes="1"
 futures-lite = "2"
 dav-server = { version = "0.12.1", default-features = false, features = ["memfs"] }
 hyper = { version = "1", features = ["server", "http1"] }
@@ -52,6 +55,7 @@ strip = true
 mtp-rs = { version="0.43.1", features=["virtual-device"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+winit = { version="0.30", default-features=false }
 raw-window-handle = "0.6"
 objc2 = "0.6.5"
 block2 = "0.6.2"

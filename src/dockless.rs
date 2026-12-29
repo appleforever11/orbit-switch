@@ -1,4 +1,4 @@
-// Dockless Switch 2. The panel owns the USB session. All agent commands
+// Dockless Switch 2. One panel or background process owns the USB session. All agent commands
 // are opt-in, local to this account, and expire on the console itself.
 use super::*;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -14,8 +14,16 @@ use std::os::unix::{
 };
 use std::sync::{Mutex, atomic::Ordering};
 mod agent;
+#[cfg(any(target_os="linux",test))]
+pub(crate) mod media_tools;
 mod browser;
+pub(crate) use browser::homebrew::Homebrew;
+mod desktop;
 mod drive;
+mod manager;
+#[cfg(target_os = "linux")]
+pub(crate) use manager::linux::verify_receiver;
+pub(crate) use manager::service::{background, launch};
 mod studio;
 mod video;
 
@@ -62,6 +70,10 @@ pub(crate) fn report(args: &Value) -> Result<[u8; 20]> {
 
 #[derive(Default)]
 struct State {
+    background: bool,
+    desktop_token: String,
+    browser_busy: bool,
+    manager: manager::Manager,
     studio: studio::Studio,
     access: agent::Access,
     frame: Option<(Instant, Arc<image::RgbImage>)>,
@@ -78,6 +90,7 @@ struct State {
 struct Inner {
     data: Mutex<State>,
     done: AtomicBool,
+    _lock: Option<std::fs::File>,
 }
 type Shared = Arc<Inner>;
 impl Inner {
@@ -85,16 +98,24 @@ impl Inner {
         let mut st = self.data.lock().unwrap();
         let img = Arc::new(img);
         st.studio.picture(img.clone());
+        // Also expire before replacing the timestamp if a file transfer blocked polling.
+        st.expire_input();
         st.frame = Some((Instant::now(), img));
     }
     fn stop(&self) {
         self.done.store(true, Ordering::Release);
+        self.disconnect();
+    }
+    fn disconnect(&self) {
         let mut s = self.data.lock().unwrap();
         s.disarm();
-        s.access.revoke();
-        s.studio.stop();
+        s.reset_agents();
+        s.studio.disconnect();
+        s.desktop_token.clear();
         s.connected = false;
         s.frame = None;
+        s.combo = None;
+        s.capable = false;
         if let Some(mut out) = s.out.take() {
             let _ = send(&mut out, b"STOP\0\0\0\0", s.auth);
         }
@@ -135,9 +156,50 @@ impl State {
             let _ = send(out, &neutral, self.auth);
         }
         self.armed = false;
+        self.manager.auto_input_owner = None;
         self.last_pad = None;
     }
+    // Consent is connection-local. Never turn it on in response to a new frame.
+    fn expire_input(&mut self) {
+        if self.armed
+            && (!self.auto_input_valid()
+                || !self.connected
+                || !self.capable
+                || self
+                    .frame
+                    .as_ref()
+                    .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(15)))
+        {
+            self.disarm();
+        }
+    }
+    fn input_label(&self) -> &'static str {
+        if !self.armed {
+            "USB input off"
+        } else if !self.fresh() {
+            "Input paused · waiting for video"
+        } else {
+            "USB input on"
+        }
+    }
     fn keep_pad(&mut self) {
+        self.expire_input();
+        if self.armed && !self.fresh() {
+            // Cancel an in-flight press once. No commands are queued or replayed.
+            if self.last_pad.take().is_some() {
+                let mut neutral = [0u8; 20];
+                neutral[..4].copy_from_slice(b"ORP1");
+                neutral[16..].copy_from_slice(&50u32.to_le_bytes());
+                if self
+                    .out
+                    .as_mut()
+                    .is_none_or(|out| send(out, &neutral, self.auth).is_err())
+                {
+                    self.disarm();
+                }
+            }
+            return;
+        }
         if self.armed
             && self.fresh()
             && self
@@ -157,6 +219,7 @@ impl State {
         }
     }
     fn press(&mut self, cmd: &Value) -> Result<()> {
+        self.expire_input();
         ensure!(
             self.armed && self.capable && self.fresh(),
             "USB input is off or the picture is stale"
@@ -165,10 +228,12 @@ impl State {
         let out = self.out.as_mut().context("Disconnected")?;
         if let Err(e) = send(out, &p, self.auth) {
             self.armed = false;
+            self.manager.auto_input_owner = None;
             self.last_pad = None;
             return Err(e);
         }
         self.last_pad = Some(Instant::now());
+        self.track_input(cmd, p);
         Ok(())
     }
 }
@@ -209,11 +274,18 @@ fn capture(s: &Shared) -> Result<()> {
         } else {
             None
         };
+        // Only identifies this attachment. The desktop peer must also authenticate.
+        state.desktop_token = format!(
+            "{:016x}",
+            getrandom::u64().map_err(|_| anyhow::anyhow!("No session ID"))?
+        );
         send(&mut out, b"STRT\x03\0\0\0", state.auth)?;
         state.out = Some(out);
         state.connected = true;
         state.capable = capable;
         state.combo = combo;
+        state.begin_input_connection();
+        manager::service::restore(&mut state);
         state.status = if combo.is_some() {
             "Orbit Combo · Video, input and files"
         } else if capable {
@@ -264,11 +336,12 @@ fn request(s: &Shared, cmd: Value) -> Result<Vec<u8>> {
             }
             Some("block") => {
                 state.disarm();
-                state.access.revoke();
+                state.reset_agents();
                 state.studio.revoke(0);
                 return Ok(b"All agent permissions blocked".to_vec());
             }
             Some("press") => {
+                agent::current(&state, &cmd)?;
                 state.access.check(agent::VIEW)?;
                 state.press(&cmd)?;
                 return Ok(
@@ -295,28 +368,64 @@ fn serve(mut peer: UnixStream, s: &Shared) -> Result<()> {
     let mut line = String::new();
     BufReader::new((&peer).take(32768)).read_line(&mut line)?;
     ensure!(line.ends_with('\n'), "Invalid command");
-    let response = request(s, serde_json::from_str(&line)?);
+    let cmd: Value = serde_json::from_str(&line)?;
+    if cmd["op"]
+        .as_str()
+        .is_some_and(|op| op.starts_with("_desktop_"))
+    {
+        return desktop::serve(&mut peer, s, &cmd);
+    }
+    if cmd["op"] == "_orbit_access" {
+        let reply = manager::service::change_from_droppy(&peer, s, &cmd)?;
+        serde_json::to_writer(peer, &reply)?;
+        return Ok(());
+    }
+    if matches!(
+        cmd["op"].as_str(),
+        Some("_orbit_droplet" | "_orbit_droplet_stop")
+    ) {
+        let value = manager::service::droplet(&peer, s, cmd["op"] == "_orbit_droplet_stop")?;
+        serde_json::to_writer(peer, &value)?;
+        return Ok(());
+    }
+    if cmd["op"] == "_dashboard" {
+        let data = manager::service::dashboard(&s.data.lock().unwrap());
+        serde_json::to_writer(peer, &data)?;
+        return Ok(());
+    }
+    let response = manager::dispatch(&peer, s, cmd);
     match response {
         Ok(data) => peer.write_all(&data)?,
         Err(e) => write!(peer, "Error: {e}")?,
     }
     Ok(())
 }
-fn socket() -> Result<(UnixListener, PathBuf)> {
+fn socket() -> Result<(UnixListener, PathBuf, std::fs::File)> {
     let home = PathBuf::from(std::env::var_os("HOME").context("No home")?);
     let dir = home.join(".orbit-usb");
     if !dir.try_exists()? {
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
     }
     let meta = dir.symlink_metadata()?;
     ensure!(
         meta.is_dir() && meta.uid() == home.metadata()?.uid() && meta.mode() & 0o077 == 0,
         "Private socket directory required"
     );
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("receiver.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .context("Orbit USB is already in use. Waiting for the shared receiver.")?;
     let path = dir.join("agent.sock");
     if path.try_exists()? {
         ensure!(
-            UnixStream::connect(&path).is_err(),
+            UnixStream::connect(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
             "USB agent is already active"
         );
         use std::os::unix::fs::FileTypeExt;
@@ -328,10 +437,11 @@ fn socket() -> Result<(UnixListener, PathBuf)> {
     }
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
-    Ok((listener, path))
+    Ok((listener, path, lock))
 }
 #[derive(Default)]
 pub(super) struct PanelState {
+    desktop: desktop::Client,
     browser: browser::Browser,
     session: Option<Shared>,
     texture: Option<TextureHandle>,
@@ -347,13 +457,46 @@ impl Drop for PanelState {
 }
 impl PanelState {
     pub(crate) fn connected(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.data.lock().is_ok_and(|v| v.connected))
+        self.desktop.connected()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.data.lock().is_ok_and(|v| v.connected))
     }
-    fn start(&mut self) {
+    pub(super) fn poll(&mut self, ctx: &egui::Context, mode: u8) {
+        if self.session.is_none() {
+            self.desktop.poll(ctx, mode);
+        }
+    }
+    pub(super) fn eclipse_client(&self) -> &desktop::Client {
+        &self.desktop
+    }
+    pub(super) fn eclipse_send(&mut self, ctx: &egui::Context, cmd: Value) {
+        if self.session.is_none() {
+            self.desktop.send(ctx, cmd)
+        }
+    }
+    pub(super) fn eclipse_files(&mut self, ui: &mut Ui, rect: Rect) -> bool {
+        self.session.is_none() && self.desktop.eclipse_files(ui, rect)
+    }
+    pub(super) fn shared_files(&mut self, ui: &mut Ui) -> bool {
+        self.desktop.files(ui)
+    }
+    pub(super) fn homebrew_token(&self) -> Option<String> {
+        self.desktop.homebrew_token()
+    }
+    pub(super) fn combo(&self) -> bool {
+        self.desktop.combo()
+    }
+    pub(super) fn transferring(&self) -> bool {
+        self.desktop.transferring() || self.browser.busy()
+    }
+    pub(super) fn direct(&self) -> bool {
+        self.session.is_some()
+    }
+    fn start(&mut self, background: bool) {
         self.error.clear();
-        let (listener, path) = match socket().and_then(|pair| {
+        let (listener, path, lock) = match socket().and_then(|pair| {
             agent::prepare()?;
             Ok(pair)
         }) {
@@ -363,7 +506,11 @@ impl PanelState {
                 return;
             }
         };
-        let s = Arc::new(Inner::default());
+        let s = Arc::new(Inner {
+            _lock: Some(lock),
+            ..Default::default()
+        });
+        s.data.lock().unwrap().background = background;
         self.session = Some(s.clone());
         let worker = s.clone();
         thread::spawn(move || {
@@ -386,6 +533,20 @@ impl PanelState {
             let _ = std::fs::remove_file(path);
         });
         thread::spawn(move || {
+            if background {
+                while !s.done.load(Ordering::Acquire) {
+                    let result = capture(&s);
+                    if s.done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    s.disconnect();
+                    if let Err(e) = result {
+                        s.data.lock().unwrap().status = e.to_string();
+                    }
+                    thread::sleep(Duration::from_secs(2));
+                }
+                return;
+            }
             let result = capture(&s);
             s.stop();
             if let Err(e) = result {
@@ -395,6 +556,9 @@ impl PanelState {
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         if self.session.is_none() {
+            if self.desktop.show(ui) {
+                return;
+            }
             crate::orbit_mcp::setup(ui);
             ui.heading("Capture Studio");
             note(
@@ -405,24 +569,38 @@ impl PanelState {
                 ui,
                 "Orbit Combo 2 supports microSD browsing while streaming. With Combo 1, open Orbit SD Live on the console for card-wide access.",
             );
-            if ui.button("Connect over USB").clicked() {
-                self.start();
+            if ui
+                .button("Connect over USB")
+                .on_hover_text(
+                    "Share one receiver with Capture Studio, file transfers and approved agents.",
+                )
+                .clicked()
+            {
+                self.error = match launch(true) {
+                    Ok(()) => "Starting the shared receiver…".into(),
+                    Err(e) => e.to_string(),
+                };
             }
-            ui.colored_label(CORAL, &self.error);
+            if ui
+                .button("Use this window only")
+                .on_hover_text("Use a temporary connection. Leaving this panel ends it.")
+                .clicked()
+            {
+                self.start(false);
+            }
+            ui.label(&self.error);
             return;
         }
         let session = self.session.as_ref().unwrap().clone();
         let mut s = session.data.lock().unwrap();
         let ended = session.done.load(Ordering::Acquire);
+        s.sweep();
         s.keep_pad();
-        if !s.fresh() {
-            s.disarm();
-        }
         ui.horizontal_wrapped(|ui| {
             ui.label(&s.status);
             if s.access.mask != 0 && ui.button("Revoke access").clicked() {
                 s.disarm();
-                s.access.revoke();
+                s.reset_agents();
                 s.studio.revoke(0);
             }
             if ui
@@ -434,16 +612,16 @@ impl PanelState {
             {
                 self.session = None;
             }
-            if s.capable && s.fresh() && s.access.mask & agent::VIEW != 0 {
+            if s.capable && (s.armed || s.fresh()) && s.access.mask & agent::VIEW != 0 {
                 if s.armed {
                     if ui
                         .button(RichText::new("Block USB input").color(CORAL))
                         .clicked()
                     {
-                        s.disarm();
+                        s.block_manual_input();
                     }
                 } else if ui.button("Allow USB input").clicked() {
-                    s.armed = true;
+                    s.allow_manual_input();
                 }
             }
         });
@@ -466,10 +644,14 @@ impl PanelState {
                 });
                 self.browser.show(ui, id, legacy);
             }
+            session.data.lock().unwrap().browser_busy = self.browser.busy();
             crate::orbit_mcp::setup(ui);
             s = session.data.lock().unwrap();
             studio::controls(ui, &mut s, &mut self.error);
-            ui.collapsing("Agent access", |ui| agent::controls(ui, &mut s));
+            ui.collapsing("Agent access · session limits", |ui| {
+                agent::controls(ui, &mut s)
+            });
+            manager::ui(ui, &mut s);
             if s.armed
                 && ui.button("Reconnect controller · L + R").clicked()
                 && let Err(e) = s.press(&json!({"buttons":["L","R"],"hold_ms":450}))
@@ -477,35 +659,7 @@ impl PanelState {
                 self.error = e.to_string();
             }
         }
-        if s.studio.expanded {
-            let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            egui::Area::new("orbit-theater".into())
-                .order(egui::Order::Foreground)
-                .fixed_pos(egui::Pos2::ZERO)
-                .show(ui.ctx(), |ui| {
-                    let rect = ui.ctx().content_rect();
-                    ui.painter().rect_filled(rect, 0., egui::Color32::BLACK);
-                    if let Some(tex) = &self.texture {
-                        let size = tex.size_vec2();
-                        let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                        ui.put(
-                            egui::Rect::from_center_size(rect.center(), size * scale),
-                            egui::Image::new(tex).fit_to_exact_size(size * scale),
-                        );
-                    }
-                    close |= ui
-                        .put(
-                            egui::Rect::from_min_size(egui::pos2(16., 16.), egui::vec2(152., 34.)),
-                            egui::Button::new("Exit full screen"),
-                        )
-                        .clicked();
-                });
-            if close {
-                s.studio.expanded = false;
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-        }
+        theater(ui, &mut s.studio.expanded, self.texture.as_ref());
         if s.fresh()
             && let Some((time, img)) = &s.frame
         {
@@ -533,7 +687,7 @@ impl PanelState {
                         .corner_radius(14),
                 );
             }
-            if s.armed {
+            if s.armed && s.fresh() {
                 ui.horizontal_wrapped(|ui| {
                     for key in [
                         "LEFT", "UP", "DOWN", "RIGHT", "A", "B", "X", "Y", "L", "R", "PLUS",
@@ -575,7 +729,11 @@ mod tests {
     use super::*;
     #[test]
     fn nonblocking_listener_delivers_complete_frame() {
-        let (a, mut b) = UnixStream::pair().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sock");
+        let l = UnixListener::bind(&path).unwrap();
+        let mut b = UnixStream::connect(path).unwrap();
+        let (a, _) = l.accept().unwrap();
         a.set_nonblocking(true).unwrap();
         let s = Arc::new(Inner::default());
         s.data.lock().unwrap().connected = true;
@@ -583,8 +741,10 @@ mod tests {
             image::Rgb([(x * y) as u8, x as u8, y as u8])
         }));
         s.data.lock().unwrap().access.mask = agent::VIEW;
+        manager::fixture(&mut s.data.lock().unwrap());
         let handler = thread::spawn(move || serve(a, &s));
-        b.write_all(b"{\"op\":\"screen\"}\n").unwrap();
+        b.write_all(b"{\"op\":\"screen\",\"instance\":\"fixture\",\"client\":\"test\"}\n")
+            .unwrap();
         thread::sleep(Duration::from_millis(300));
         let mut buf = Vec::new();
         b.read_to_end(&mut buf).unwrap();
@@ -611,6 +771,55 @@ mod tests {
         ] {
             assert!(report(&bad).is_err());
         }
+    }
+    #[test]
+    fn input_consent_survives_short_gap_only() {
+        let session = Inner::default();
+        let image = || image::RgbImage::new(1, 1);
+        let gap = |secs| {
+            Some((
+                Instant::now() - Duration::from_secs(secs),
+                Arc::new(image()),
+            ))
+        };
+        {
+            let mut s = session.data.lock().unwrap();
+            s.connected = true;
+            s.capable = true;
+            s.armed = true;
+            s.frame = gap(3);
+            s.keep_pad();
+            assert!(s.armed && !s.fresh());
+            assert!(
+                s.press(&json!({"buttons":["A"]}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stale")
+            );
+        }
+        session.publish(image());
+        {
+            let mut s = session.data.lock().unwrap();
+            assert!(s.armed && s.fresh());
+            s.frame = gap(16);
+        }
+        session.publish(image());
+        {
+            let mut s = session.data.lock().unwrap();
+            assert!(!s.armed);
+            s.armed = true;
+            s.frame = gap(16);
+            s.keep_pad();
+            assert!(!s.armed);
+            s.armed = true;
+            s.frame = gap(3);
+            s.disarm();
+        }
+        session.publish(image());
+        assert!(!session.data.lock().unwrap().armed);
+        session.data.lock().unwrap().armed = true;
+        session.disconnect();
+        assert!(!session.data.lock().unwrap().armed);
     }
     #[test]
     fn no_stale_or_unarmed_input() {
@@ -661,11 +870,17 @@ mod tests {
         for c in data.chunks(13) {
             v.push(c, &s).unwrap();
         }
-        let (a, mut b) = UnixStream::pair().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sock");
+        let l = UnixListener::bind(&path).unwrap();
+        let mut b = UnixStream::connect(path).unwrap();
+        let (a, _) = l.accept().unwrap();
         let shared = s.clone();
         s.data.lock().unwrap().access.mask = agent::VIEW;
+        manager::fixture(&mut s.data.lock().unwrap());
         let handler = thread::spawn(move || serve(a, &shared));
-        b.write_all(b"{\"op\":\"screen\"}\n").unwrap();
+        b.write_all(b"{\"op\":\"screen\",\"instance\":\"fixture\",\"client\":\"test\"}\n")
+            .unwrap();
         let mut img = vec![];
         b.read_to_end(&mut img).unwrap();
         handler.join().unwrap().unwrap();
@@ -674,5 +889,37 @@ mod tests {
         assert!(request(&s, json!({"op":"press","buttons":["A"]})).is_err());
         data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(v.push(&data, &s).is_err());
+    }
+}
+
+fn theater(ui: &mut Ui, expanded: &mut bool, texture: Option<&TextureHandle>) {
+    if *expanded {
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new("orbit-theater".into())
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ui.ctx(), |ui| {
+                let rect = ui.ctx().content_rect();
+                ui.painter().rect_filled(rect, 0., egui::Color32::BLACK);
+                if let Some(tex) = texture {
+                    let size = tex.size_vec2();
+                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                    ui.put(
+                        egui::Rect::from_center_size(rect.center(), size * scale),
+                        egui::Image::new(tex).fit_to_exact_size(size * scale),
+                    );
+                }
+                close |= ui
+                    .put(
+                        egui::Rect::from_min_size(egui::pos2(16., 16.), egui::vec2(152., 34.)),
+                        egui::Button::new("Exit full screen"),
+                    )
+                    .clicked();
+            });
+        if close {
+            *expanded = false;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
     }
 }

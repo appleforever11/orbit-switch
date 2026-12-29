@@ -14,7 +14,7 @@ const CHUNK: usize = SIZE - DATA;
 pub fn key() -> Result<[u8; 32]> {
     let p = PathBuf::from(std::env::var_os("HOME").context("Missing home")?)
         .join(".orbit-usb/orbit-drive.key");
-    let b = std::fs::read(p).context("Missing this Mac's Orbit pairing key")?;
+    let b = std::fs::read(p).context("Missing this computer’s Orbit pairing key")?;
     b.try_into()
         .map_err(|_| anyhow::anyhow!("Invalid pairing key"))
 }
@@ -24,7 +24,7 @@ fn num(b: &[u8], i: usize) -> u64 {
 fn word(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
-fn valid(s: &str) -> bool {
+pub(super) fn valid(s: &str) -> bool {
     s == "/"
         || (s.starts_with('/')
             && s.len() < 769
@@ -45,15 +45,14 @@ pub fn join(parent: &str, name: &str) -> Result<String> {
     Ok(path)
 }
 fn tag(key: &[u8; 32], sid: &str, p: &[u8]) -> [u8; 32] {
-    unsafe extern "C" {
-        fn CCHmac(alg: u32, key: *const u8, n: usize, data: *const u8, len: usize, out: *mut u8);
-    }
-    let b = [sid.as_bytes(), p].concat();
-    let mut out = [0; 32];
-    unsafe { CCHmac(2, key.as_ptr(), 32, b.as_ptr(), b.len(), out.as_mut_ptr()) };
-    out
+    use aws_lc_rs::hmac;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(sid.as_bytes());
+    ctx.update(p);
+    ctx.sign().as_ref().try_into().expect("HMAC SHA-256 output")
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct Entry {
     pub name: String,
     pub dir: bool,
@@ -70,6 +69,31 @@ pub fn exchange_path(path: &str) -> bool {
                 && valid(path)
         })
 }
+// Only the process that presented the file picker opens the selected host file.
+// Downloads stay private until the full transfer succeeds. A competing destination
+// created during the transfer must never be replaced.
+pub(super) fn destination(out: &Path) -> Result<tempfile::NamedTempFile> {
+    ensure!(!out.try_exists()?, "Destination already exists");
+    Ok(tempfile::NamedTempFile::new_in(
+        out.parent().context("Missing destination")?,
+    )?)
+}
+pub(super) fn save(f: tempfile::NamedTempFile, out: &Path) -> Result<()> {
+    f.as_file().sync_all()?;
+    f.persist_noclobber(out)?;
+    Ok(())
+}
+pub(super) fn source(src: &Path) -> Result<(std::fs::File, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure!(src.symlink_metadata()?.is_file(), "Choose a regular file");
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    let metadata = f.metadata()?;
+    ensure!(metadata.is_file(), "Choose a regular file");
+    Ok((f, metadata.len()))
+}
 pub struct Drive {
     exchange: bool,
     input: Endpoint<Bulk, In>,
@@ -77,6 +101,7 @@ pub struct Drive {
     seq: u32,
     key: [u8; 32],
     extended: bool,
+    pub progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     check: Option<Box<dyn Fn() -> bool + Send>>,
     sid: Option<String>,
 }
@@ -118,8 +143,23 @@ impl Drive {
             key: if exchange { [0; 32] } else { key()? },
             extended: false,
             check: None,
+            progress: None,
             sid: None,
         };
+        // A previous receiver can leave the bulk file pipes stalled while
+        // the separate video interface is healthy. Clear both before the
+        // first request on this exclusive claim. Never replay an SD write.
+        #[cfg(target_os = "macos")]
+        if d.product_string() == Some("Orbit Combo 2") {
+            s.output
+                .clear_halt()
+                .wait()
+                .context("USB file output is stalled")?;
+            s.input
+                .clear_halt()
+                .wait()
+                .context("USB file input is stalled")?;
+        }
         if !exchange && d.product_string() == Some("Orbit Combo 1") {
             let sid = String::from_utf8(
                 s.old(2, "OrbitDrive.session", 16, 0, &[])
@@ -145,6 +185,12 @@ impl Drive {
         w.status?;
         ensure!(w.actual_len == SIZE, "Short write");
         self.input.submit(self.input.allocate(SIZE));
+        // Op 8 verifies the full file on-card before the no-clobber rename.
+        let timeout = if p.starts_with(b"ORB2") && word(p, 4) == 8 {
+            Duration::from_secs(180)
+        } else {
+            timeout
+        };
         let r = self
             .input
             .wait_next_complete(timeout)
@@ -334,17 +380,52 @@ impl Drive {
         Ok(())
     }
     pub fn get(&mut self, path: &str, out: &Path) -> Result<()> {
-        ensure!(!out.try_exists()?, "Destination already exists");
-        let mut f = tempfile::NamedTempFile::new_in(out.parent().context("Missing destination")?)?;
-        let total = if self.exchange {
-            self.list("/Orbit")?
+        let mut f = destination(out)?;
+        let total = self.file_size(path)?;
+        self.download_to(path, total, &mut f)?;
+        save(f, out)
+    }
+    pub(super) fn file_size(&mut self, path: &str) -> Result<u64> {
+        if self.exchange {
+            Ok(self
+                .list("/Orbit")?
                 .into_iter()
                 .find(|e| format!("/Orbit/{}", e.name) == path)
                 .context("File not found")?
-                .size
+                .size)
         } else {
-            self.call(5, path, "", 0, 0, &[])?.0
-        };
+            Ok(self.call(5, path, "", 0, 0, &[])?.0)
+        }
+    }
+    // Combo 2 checks the expected size before each read, including a partial
+    // header or NACP request. A changed file length aborts the entire scan.
+    pub(super) fn range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        len: usize,
+        total: u64,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            len <= 1024 * 1024
+                && offset
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= total),
+            "Invalid Homebrew read range"
+        );
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let pos = offset + out.len() as u64;
+            let data = self.call(2, path, "", total, pos, &[])?.1;
+            ensure!(
+                data.len() as u64 == (total - pos).min(CHUNK as u64),
+                "Short Homebrew read"
+            );
+            out.extend_from_slice(&data[..(len - out.len()).min(data.len())]);
+        }
+        Ok(out)
+    }
+    pub(super) fn download_to(&mut self, path: &str, total: u64, f: &mut impl Write) -> Result<()> {
         let chunk = if self.exchange { SIZE - 256 } else { CHUNK };
         let mut pos = 0;
         while pos < total {
@@ -359,15 +440,17 @@ impl Drive {
             );
             f.write_all(&b)?;
             pos += b.len() as u64;
+            if let Some(p) = &self.progress {
+                p(pos, total)
+            }
         }
-        f.as_file().sync_all()?;
-        f.persist_noclobber(out)?;
         Ok(())
     }
     pub fn put(&mut self, src: &Path, path: &str) -> Result<()> {
-        ensure!(src.symlink_metadata()?.is_file(), "Choose a regular file");
-        let mut f = std::fs::File::open(src)?;
-        let total = f.metadata()?.len();
+        let (mut f, total) = source(src)?;
+        self.upload_from(path, total, &mut f)
+    }
+    pub(super) fn upload_from(&mut self, path: &str, total: u64, f: &mut impl Read) -> Result<()> {
         let chunk = if self.exchange { SIZE - 256 } else { CHUNK };
         let mut buf = vec![0; chunk];
         let mut pos = 0;
@@ -380,6 +463,9 @@ impl Drive {
                 self.call(3, path, "", total, pos, &buf[..n])?;
             }
             pos += n as u64;
+            if let Some(p) = &self.progress {
+                p(pos, total)
+            }
             if pos == total {
                 break;
             }
@@ -394,4 +480,22 @@ fn paths() {
     }
     assert_eq!(join("/", "A").unwrap(), "/A");
     assert!(valid("/folder/数.bin"));
+}
+#[test]
+fn picker_prevents_clobber_and_source_symlinks() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let out = folder.path().join("new");
+    let mut temp = destination(&out)?;
+    temp.write_all(b"partial")?;
+    assert!(!out.exists());
+    std::fs::write(&out, b"existing")?;
+    assert!(save(temp, &out).is_err());
+    assert_eq!(std::fs::read(&out)?, b"existing");
+    assert!(destination(&out).is_err());
+    let link = folder.path().join("symlink");
+    std::os::unix::fs::symlink(&out, &link)?;
+    assert!(source(&link).is_err());
+    assert!(source(folder.path()).is_err());
+    assert_eq!(source(&out)?.1, 8);
+    Ok(())
 }

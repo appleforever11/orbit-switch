@@ -182,6 +182,7 @@ pub(super) async fn send(
                 continue;
             }
             match fs {
+                Fs::Orbit(_) => bail!("{}", orbit::UNSUPPORTED),
                 Fs::Local(_) => fs::create_dir(dir.local.join(name))?,
                 Fs::Remote(s) => {
                     s.create_folder(dir.parent, name).await?;
@@ -206,6 +207,7 @@ pub(super) async fn send(
             );
             let mut verifier = src.verifier(&part)?;
             match fs {
+                Fs::Orbit(_) => bail!("{}", orbit::UNSUPPORTED),
                 Fs::Local(_) => {
                     let mut input = fs::File::open(dir.local.join(name))?;
                     let mut buf = vec![0; CHUNK];
@@ -219,9 +221,8 @@ pub(super) async fn send(
                     }
                 }
                 Fs::Remote(s) => {
-                    let mut input = s
-                        .download(e.id.context("Missing object")?, ByteRange::Full)
-                        .await?;
+                    let mut input =
+                        crate::transfer::whole(s, e.id.context("Missing object")?).await?;
                     while let Some(chunk) = input.next_chunk().await {
                         p.check()?;
                         verifier.compare(&chunk?)?;
@@ -235,6 +236,7 @@ pub(super) async fn send(
                 "Insufficient space for {name}"
             );
             let result = match fs {
+                Fs::Orbit(_) => bail!("{}", orbit::UNSUPPORTED),
                 Fs::Local(_) => src.write_new(&dir.local.join(name), &part),
                 Fs::Remote(s) => upload_new(s, dir.parent, name, src, &part).await,
             };

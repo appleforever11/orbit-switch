@@ -227,7 +227,8 @@ impl Bridge {
         let mut nonce = [0u8; 24];
         getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("Could not create mount key"))?;
         let key = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let url = format!("orbitfs://{address}/{key}");
+        let model = drive.source.generation().map_or(0, |g| g.index() + 1);
+        let url = format!("orbitfs://{address}/{model}/{key}");
         let cancel = Cancel::default();
         let server = Server {
             drive,

@@ -26,8 +26,8 @@ impl Event {
             Self::Begin(operation) => operation,
             Self::Complete(true) => "Operation completed",
             Self::Complete(false) => "Operation failed or canceled",
-            Self::Link(true) => "Orbit Link connected",
-            Self::Link(false) => "Orbit Link disconnected",
+            Self::Link(true) => "Orbit companion connected",
+            Self::Link(false) => "Orbit companion disconnected",
         }
     }
 }
@@ -91,6 +91,7 @@ impl Support {
             Panel::Album => Metric::Captures,
             Panel::Apps => Metric::Homebrew,
             Panel::Backups => Metric::Backups,
+            #[cfg(not(target_os = "macos"))]
             Panel::Studio => Metric::Studio,
             Panel::Colors => Metric::Colors,
             Panel::Link => Metric::Link,
@@ -236,7 +237,7 @@ impl App {
         ui.label("Each count contains just the platform and a tool name or activity marker. No personal identifiers, console details, file names, paths, or logs are included.");
         note(
             ui,
-            "Google processes your IP address to deliver counts. Orbit keeps 90 days of totals and emails daily summaries to the developer. Reports and updates are separate.",
+            "Google processes your IP address to deliver counts. Orbit keeps private daily totals for 90 days. Reports and updates are separate.",
         );
         note(
             ui,

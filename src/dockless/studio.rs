@@ -1,12 +1,18 @@
 use super::*;
 use agent::{AUDIO, CONFIG, RECORD, VIEW};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "macos")]
 use std::{
     ffi::{CString, c_char, c_void},
+    os::unix::ffi::OsStrExt,
+};
+use std::{
     sync::mpsc::{SyncSender, sync_channel},
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn orbit_movie_open(
         path: *const c_char,
@@ -37,6 +43,7 @@ struct Movie {
     agent: bool,
     last: i64,
     drops: u64,
+    #[cfg(test)]
     path: PathBuf,
     end: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -112,6 +119,7 @@ fn launch(
 ) -> Result<(Movie, Finish)> {
     let path = location("mp4")?;
     let file = path.clone();
+    #[cfg(target_os = "macos")]
     let name = CString::new(path.as_os_str().as_bytes())?;
     let (tx, rx) = sync_channel::<Sample>(24);
     let (finish, report) = std::sync::mpsc::channel();
@@ -119,6 +127,25 @@ fn launch(
     let end = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let duration = end.clone();
     let (w, h) = (img.width() as i32, img.height() as i32);
+    #[cfg(target_os = "linux")]
+    {
+        thread::spawn(move || {
+            let encoder = match linux::Encoder::open(file, w, h, fps, rate, audio) {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    let _ = notify.send(Err(error));
+                    return;
+                }
+            };
+            if notify.send(Ok(())).is_ok() {
+                let _ = finish.send(encoder.run(rx, duration));
+            }
+        });
+        started
+            .recv_timeout(Duration::from_secs(4))
+            .context("FFmpeg did not start in time")??;
+    }
+    #[cfg(target_os = "macos")]
     thread::spawn(move || {
         // The encoder belongs to this thread. Pixel and PCM pointers live through each synchronous call.
         let p = unsafe { orbit_movie_open(name.as_ptr(), w, h, fps, rate, i32::from(audio)) };
@@ -154,6 +181,7 @@ fn launch(
    Ok(json!({"file":file,"frames":frames,"duration_ms":us/1000,"audio_samples":samples,"encoder_drops":skipped}))
   }else{Err(anyhow::anyhow!("MP4 could not be finalized. Check disk space."))});
     });
+    #[cfg(target_os = "macos")]
     ensure!(
         started.recv_timeout(Duration::from_secs(4))?,
         "Could not start the macOS encoder"
@@ -169,6 +197,7 @@ fn launch(
         agent,
         last: 0,
         drops: 0,
+        #[cfg(test)]
         path,
         end,
     };
@@ -198,6 +227,48 @@ impl AudioClock {
     }
 }
 impl Studio {
+    pub(super) fn droplet_recording(&self) -> &'static str {
+        match &self.movie {
+            Some(m) if m.export_us.is_some() => "Saving replay",
+            Some(m) if m.paused.is_some() => "Paused",
+            Some(_) => "Recording",
+            None if self.finish.is_some() => "Saving",
+            _ => "Off",
+        }
+    }
+    pub(super) fn changing_profile(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub(super) fn active(&self) -> bool {
+        self.movie.is_some() || self.finish.is_some()
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        // Keep the finalizer alive for the last movie, but never mix one
+        // console's live packets or replay consent with the next connection.
+        self.stop();
+        self.replay = Replay::default();
+        self.pending = None;
+        self.packet_at = None;
+        self.audio_at = None;
+        self.audio_clock = AudioClock::default();
+        self.peak = 0;
+        self.pcm = 0;
+        self.tick = None;
+        self.frames = 0;
+        self.bytes = 0;
+        self.fps = 0.;
+        self.mbps = 0.;
+    }
+
+    pub(super) fn agent_capture(&self) -> bool {
+        self.movie.as_ref().is_some_and(|m| m.agent)
+            || self.movie.is_none() && self.finish.is_some()
+    }
+    pub(super) fn replay_audio(&self) -> bool {
+        self.replay.packets.iter().any(|p| p.pcm)
+    }
+
     pub fn poll(&mut self) {
         if self
             .movie
@@ -206,15 +277,15 @@ impl Studio {
         {
             self.stop();
         }
-        if self.movie.is_some() {
-            return;
-        }
+        // The encoder can fail while recording (for example, a full disk).
+        // Surface that report as soon as it arrives and stop feeding the queue.
         if let Some(rx) = &self.finish {
             let result = match rx.try_recv() {
                 Ok(v) => v,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 _ => Err(anyhow::anyhow!("Encoder interrupted")),
             };
+            self.stop();
             self.last = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
             self.finish = None;
         }
@@ -373,20 +444,34 @@ impl State {
     }
     fn snapshot(&self) -> Result<PathBuf> {
         ensure!(self.fresh(), "No fresh picture");
-        let path = location("png")?;
-        let mut f = std::io::BufWriter::new(std::fs::File::create_new(&path)?);
-        self.frame
-            .as_ref()
-            .unwrap()
-            .1
-            .write_to(&mut f, image::ImageFormat::Png)?;
-        f.flush()?;
-        Ok(path)
+        write_picture(&self.frame.as_ref().unwrap().1)
     }
+}
+fn write_picture(img: &image::RgbImage) -> Result<PathBuf> {
+    let path = location("png")?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create_new(&path)?);
+    img.write_to(&mut f, image::ImageFormat::Png)?;
+    f.flush()?;
+    Ok(path)
+}
+fn parse_profile(v: &Value) -> Result<(u32, bool)> {
+    Ok(match v["profile"].as_str() {
+        Some("720p60") => (720, false),
+        Some("720p30") => (720, true),
+        Some("1080p") => (1080, false),
+        _ => bail!("Invalid capture profile"),
+    })
 }
 pub(super) fn request(s: &Shared, op: &str, v: &Value) -> Result<Vec<u8>> {
     let mut st = s.data.lock().unwrap();
+    agent::current(&st, v)?;
     st.access.check(VIEW)?;
+    if op == "save_replay" && st.studio.replay_audio() {
+        ensure!(
+            v["_mask"].as_u64().unwrap_or(0) as u32 & AUDIO != 0,
+            "Audio grant required"
+        );
+    }
     st.studio.poll();
     let answer = match op {
         "capture_status" => st.info(true),
@@ -403,12 +488,7 @@ pub(super) fn request(s: &Shared, op: &str, v: &Value) -> Result<Vec<u8>> {
         }
         "capture_profile" => {
             st.access.check(CONFIG)?;
-            let (height, balanced) = match v["profile"].as_str() {
-                Some("720p60") => (720, false),
-                Some("720p30") => (720, true),
-                Some("1080p") => (1080, false),
-                _ => bail!("Invalid capture profile"),
-            };
+            let (height, balanced) = parse_profile(v)?;
             st.profile(height, balanced)?;
             st.info(true)
         }
@@ -449,74 +529,68 @@ pub(super) fn request(s: &Shared, op: &str, v: &Value) -> Result<Vec<u8>> {
     };
     Ok(serde_json::to_vec(&answer)?)
 }
-pub(super) fn controls(ui: &mut Ui, s: &mut State, error: &mut String) {
-    s.studio.poll();
-    let active = s.studio.finish.is_some();
-    let dims = s
-        .frame
-        .as_ref()
-        .map(|(_, p)| p.dimensions())
-        .unwrap_or_default();
-    let mut action: Result<()> = Ok(());
-    ui.group(|ui|{
-  ui.horizontal_wrapped(|ui|{
-   ui.strong("Capture Studio");
-   if dims.0>0 {ui.small(format!("{} × {}   ·   {:.0} fps   ·   {:.1} Mb/s",dims.0,dims.1,s.studio.fps,s.studio.mbps));}
-   if let Some(m)=&s.studio.movie{
-    let sec=m.us()/1000000;
-    ui.colored_label(CORAL,format!("●  {:02}:{:02}   ·   {} dropped",sec/60,sec%60,m.drops)).on_hover_text(m.path.display().to_string());
-   }
-   if ui.button("Show captures").clicked(){
-    action=agent::folder("Captures").and_then(|dir|{std::process::Command::new("/usr/bin/open").arg(dir).spawn()?;Ok(())});
-   }
-  });
-  ui.horizontal_wrapped(|ui|{
-   if let Some(m)=&mut s.studio.movie{
-    let on=m.paused.is_none();
-    if ui.button(if on{"Pause"}else{"Resume"}).clicked(){action=m.pause(on);}
-    if ui.button("Stop recording").clicked(){s.studio.stop();}
-   }else if active{ui.spinner();ui.label("Saving MP4…");}
-   else{
-    if ui.add_enabled(s.fresh(),egui::Button::new(RichText::new("● Record").color(CORAL))).clicked(){
-     action=s.begin(false,!s.studio.muted,14400);
-    }
-    let mut audio=!s.studio.muted;
-    if ui.checkbox(&mut audio,"Game audio").changed(){s.studio.muted = !audio;s.studio.replay.reset();}
-   }
-   if s.studio.audio_live(){
-    ui.add(egui::ProgressBar::new(s.studio.peak as f32/32768.).desired_width(52.).desired_height(7.)).on_hover_text("Console input · 48 kHz stereo");
-    if s.studio.peak==0{ui.small("Silent");}
-   }else{ui.small("No audio signal");}
-   if ui.button("Screenshot").clicked(){action=s.snapshot().map(|p|s.studio.last=json!({"file":p}));}
-   if ui.button("Full screen").clicked(){s.studio.expanded=true;ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));}
-  });
-  ui.horizontal_wrapped(|ui|{
-   ui.add_enabled_ui(!active,|ui|{
-    for (label,h,b) in [("720p60",720,false),("720p30",720,true),("1080p",1080,false)]{
-     if ui.selectable_label(dims.1==h&&s.studio.balanced==b,label).clicked(){action=s.profile(h,b);}
-    }
-    ui.separator();
-    ui.checkbox(&mut s.studio.high,"High bitrate").on_hover_text("24 Mb/s target instead of 12 Mb/s");
-   });
-   if s.studio.replay.seconds!=0 && ui.add_enabled(!active,egui::Button::new("Save replay")).clicked(){
-    action=s.studio.replay.save(s.studio.high).map(|rx|{s.studio.finish=Some(rx);s.studio.last=Value::Null;});
-   }
-   if let Some(p)=s.studio.last["file"].as_str(){ui.small("Saved").on_hover_text(p);}
-   if let Some(msg)=s.studio.last["error"].as_str(){ui.colored_label(CORAL,msg);}
-  });
-  ui.collapsing("Audio level and instant replay",|ui|{
-    ui.horizontal_wrapped(|ui|{
-     ui.label("Recording level");
-     ui.add(egui::Slider::new(s.studio.level.get_or_insert(100),0..=100).suffix("%"));
-     for (n,label) in [(0,"Off"),(30,"30 s"),(60,"60 s"),(120,"120 s")]{
-      if ui.selectable_label(s.studio.replay.seconds==n,label).clicked(){s.studio.replay.seconds=n;s.studio.replay.reset();}
-     }
-    });
-    ui.small("Replay uses up to 256 MB of memory. Saving clears the buffer. Available time varies with motion.");
-  });
- });
-    if let Err(e) = action {
-        *error = e.to_string();
+#[cfg(test)]
+mod desktop_tests;
+pub(super) mod panel;
+
+// Shared and direct panels use the same local controls. This path has no MCP
+// dispatch, client registration, agent permissions or controller side effects.
+pub(super) fn desktop_status(st: &State) -> Value {
+    let mut v = st.info(false);
+    let studio = &st.studio;
+    v["fresh"] = json!(st.fresh());
+    v["busy"] = json!(st.manager.locked() || st.browser_busy);
+    v["game_audio_enabled"] = json!(!studio.muted);
+    v["level"] = json!(studio.level.unwrap_or(100));
+    v["high_bitrate"] = json!(studio.high);
+    v["replay_ready"] = json!(studio.replay.ready());
+    v
+}
+
+// Only called after the desktop transport has authenticated this request.
+pub(super) fn desktop_action(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
+    let mut st = s.data.lock().unwrap();
+    ensure!(
+        st.background && st.connected && !s.done.load(Ordering::Acquire),
+        "Receiver unavailable"
+    );
+    ensure!(
+        !st.desktop_token.is_empty() && st.desktop_token == cmd["token"].as_str().unwrap_or(""),
+        "Desktop session changed"
+    );
+    st.studio.poll();
+    let reply = if cmd["action"] == "save_screenshot" {
+        // Encoding a full PNG must not hold up controller input or video.
+        ensure!(st.fresh(), "No fresh picture");
+        let picture = st.frame.as_ref().unwrap().1.clone();
+        drop(st);
+        let path = write_picture(&picture)?;
+        let mut v = desktop_status(&s.data.lock().unwrap());
+        v["file"] = json!(path);
+        v
+    } else {
+        panel::perform(&mut st, cmd)?;
+        desktop_status(&st)
+    };
+    Ok(serde_json::to_vec(&reply)?)
+}
+
+pub(super) fn controls(ui: &mut Ui, st: &mut State, error: &mut String) {
+    st.studio.poll();
+    let status = desktop_status(st);
+    if let Some(cmd) = panel::draw(ui, &status, &mut st.studio.expanded, false, None) {
+        let result = match cmd["action"].as_str() {
+            Some("show_captures") => panel::open_captures(),
+            Some("save_screenshot") => st.snapshot().map(|path| {
+                if !st.studio.agent_capture() {
+                    st.studio.last = json!({"file":path});
+                }
+            }),
+            _ => panel::perform(st, &cmd),
+        };
+        if let Err(e) = result {
+            *error = e.to_string();
+        }
     }
 }
 // Retain compressed USB packets only while the local user has opted in.
@@ -572,13 +646,13 @@ impl Replay {
             self.bytes -= self.packets.pop_front().unwrap().bytes.len();
         }
     }
+    fn ready(&self) -> bool {
+        self.packets
+            .front()
+            .is_some_and(|p| p.key && p.at.elapsed().as_secs() >= 1)
+    }
     fn save(&mut self, high: bool) -> Result<Finish> {
-        ensure!(
-            self.packets
-                .front()
-                .is_some_and(|p| p.key && p.at.elapsed().as_secs() >= 1),
-            "Waiting for a complete second of video"
-        );
+        ensure!(self.ready(), "Waiting for a complete second of video");
         let packets = std::mem::take(&mut self.packets);
         self.bytes = 0;
         let (tx, rx) = std::sync::mpsc::channel();

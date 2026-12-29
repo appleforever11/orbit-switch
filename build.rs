@@ -1,13 +1,16 @@
 fn main() {
     #[cfg(target_os = "macos")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=native/Sidebar.m");
         println!("cargo:rustc-link-lib=framework=CoreServices");
         println!("cargo:rerun-if-changed=native/Vision.m");
         println!("cargo:rustc-link-lib=framework=Vision");
+        println!("cargo:rustc-link-lib=framework=Security");
         println!("cargo:rerun-if-changed=native/Capture.m");
+        println!("cargo:rerun-if-changed=native/EclipseMedia.m");
         for framework in [
             "AVFoundation",
+            "CoreGraphics",
             "CoreMedia",
             "CoreVideo",
             "Accelerate",
@@ -15,8 +18,13 @@ fn main() {
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
+        println!("cargo:rerun-if-changed=native/Settings.m");
+        println!("cargo:rerun-if-changed=native/AgentBar.m");
         cc::Build::new()
+            .file("native/AgentBar.m")
+            .file("native/Settings.m")
             .file("native/Capture.m")
+            .file("native/EclipseMedia.m")
             .flag("-fblocks")
             .file("native/Vision.m")
             .file("native/Sidebar.m")

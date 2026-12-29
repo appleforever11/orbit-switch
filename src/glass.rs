@@ -10,7 +10,7 @@ pub struct Layout {
     pub expanded: bool,
 }
 impl Layout {
-    pub fn new(window: Rect, expanded: bool) -> Self {
+    pub fn new(window: Rect, expanded: bool, workspace: bool) -> Self {
         if expanded {
             return Self {
                 window,
@@ -19,32 +19,37 @@ impl Layout {
                 expanded,
             };
         }
-        let width = (window.width() * 0.272).clamp(264., 348.);
-        let sidebar = Rect::from_min_max(pos2(14., 35.), pos2(width + 14., window.bottom() - 14.));
-        let stage = Rect::from_min_max(pos2(sidebar.right() + 10., 0.), window.max);
-        let x = stage.center().x;
-        let h = stage.height();
-        let centered = |offset: f32, y: f32, w: f32, h: f32| {
-            Rect::from_center_size(pos2(x + offset, y), vec2(w, h))
+        let narrow = workspace && window.width() < 1080.;
+        let width = if narrow {
+            62.
+        } else {
+            (window.width() * 0.204).clamp(214., 258.)
         };
-        let top = centered(0., (h * 0.122).clamp(74., 112.), 398., 52.);
-        let bar = centered(
-            0.,
-            h - (h * 0.169).clamp(114., 145.),
-            (stage.width() * 0.61).clamp(444., 536.),
-            76.,
+        let sidebar = Rect::from_min_max(
+            window.min + vec2(12., 34.),
+            pos2(window.left() + width + 12., window.bottom() - 12.),
         );
-        let zoom = Rect::from_center_size(
-            pos2(stage.right() - 37., stage.center().y - 13.),
-            vec2(42., 132.),
-        );
-        let bottom = h - (h * 0.062).clamp(39., 56.);
-        let options = centered(-79., bottom, 154., 38.);
-        let flip = centered(83., bottom, 146., 38.);
+        let stage = Rect::from_min_max(pos2(sidebar.right() + 12., window.top()), window.max);
+        let mut panes = [Rect::ZERO; 6];
+        panes[0] = sidebar;
+        if workspace {
+            panes[1] = Rect::from_min_max(stage.min + vec2(0., 34.), stage.max - vec2(12., 12.));
+        } else {
+            let y = stage.top() + 72.;
+            panes[1] = Rect::from_center_size(pos2(stage.right() - 176., y), vec2(174., 42.));
+            panes[2] = Rect::from_center_size(
+                pos2(
+                    stage.center().x,
+                    stage.bottom() - (stage.height() * 0.135).clamp(90., 140.),
+                ),
+                vec2((stage.width() * 0.67).clamp(515., 590.), 74.),
+            );
+            panes[3] = Rect::from_center_size(pos2(stage.right() - 54., y), vec2(42., 42.));
+        }
         Self {
             window,
             stage,
-            panes: [sidebar, top, bar, zoom, options, flip],
+            panes,
             expanded,
         }
     }
@@ -76,20 +81,25 @@ impl Material {
 }
 #[test]
 fn panes_fit_and_detach_for_gallery() {
-    for (w, h) in [(916., 650.), (1200., 814.), (1920., 1080.), (1024., 1300.)] {
-        let screen = Rect::from_min_size(Default::default(), vec2(w, h));
-        let layout = Layout::new(screen, false);
-        for (i, r) in layout.panes.iter().enumerate() {
-            assert!(screen.contains_rect(*r));
-            assert!(
-                layout.panes[i + 1..]
-                    .iter()
-                    .all(|other| !r.intersects(*other))
-            );
+    for workspace in [true, false] {
+        for (w, h) in [(916., 650.), (1200., 814.), (1920., 1080.), (1024., 1300.)] {
+            let screen = Rect::from_min_size(Default::default(), vec2(w, h));
+            let layout = Layout::new(screen, false, workspace);
+            for (i, r) in layout.panes.iter().enumerate() {
+                if *r == Rect::ZERO {
+                    continue;
+                }
+                assert!(screen.contains_rect(*r));
+                assert!(
+                    layout.panes[i + 1..]
+                        .iter()
+                        .all(|other| !r.intersects(*other))
+                );
+            }
+            let full = Layout::new(screen, true, workspace);
+            assert_eq!(full.stage, screen);
+            assert_eq!(full.data(), [[0.; 4]; 6]);
+            assert!(Layout::new(screen, false, workspace) == layout);
         }
-        let full = Layout::new(screen, true);
-        assert_eq!(full.stage, screen);
-        assert_eq!(full.data(), [[0.; 4]; 6]);
-        assert!(Layout::new(screen, false) == layout);
     }
 }

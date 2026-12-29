@@ -42,18 +42,31 @@ pub(super) fn brief(s: &str, limit: usize) -> String {
         format!("{}…", s.chars().take(limit - 1).collect::<String>())
     }
 }
-fn companion(model: Generation) -> Option<PathBuf> {
-    let name = format!("OrbitLink-Switch{}.nro", model.index() + 1);
-    let exe = std::env::current_exe().ok()?;
-    let base = exe.parent()?.parent()?;
-    [
-        base.join("Resources/Orbit Link").join(&name),
-        base.join("companions").join(&name),
-        exe.parent()?.join("Orbit Link").join(&name),
-        base.join("share/orbit-switch/Orbit Link").join(name),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
+pub(super) fn companion_install(
+    ui: &mut Ui,
+    drive: &Drive,
+    preview: Generation,
+) -> Option<(Task, String)> {
+    let model = companion::target(drive, preview)?;
+    companion::bundled(model)?;
+    if !ui
+        .button("Install or update Orbit…")
+        .on_hover_text(format!(
+            "Storage, file exchange and live controller readings for {}",
+            model.title()
+        ))
+        .clicked()
+    {
+        return None;
+    }
+    let destination = match &drive.source {
+        Source::Local(root) => root.display().to_string(),
+        Source::Usb { .. } | Source::Orbit(_) => drive.title.clone(),
+    };
+    Some((
+        Task::Companion(model),
+        format!("Install Orbit for {} on {destination}?", model.title()),
+    ))
 }
 fn version(repo: &str) -> anyhow::Result<String> {
     #[derive(serde::Deserialize)]
@@ -80,12 +93,109 @@ fn version(repo: &str) -> anyhow::Result<String> {
 }
 
 impl App {
+    pub(super) fn workspace(&mut self, ui: &mut Ui, layout: glass::Layout, panel: Panel) {
+        // The gallery and its reflection do not need to render behind a tool.
+        let native = self.material.sync(layout, self.prefs.lighting);
+        let p = ui.painter();
+        let surface = layout.panes[1];
+        if !native {
+            p.rect_filled(layout.window, 0, BG);
+            p.rect_filled(layout.panes[0], 21, SOFT);
+        }
+        p.rect(
+            surface,
+            21,
+            if native {
+                Color32::from_rgba_unmultiplied(16, 23, 35, 189)
+            } else {
+                Color32::from_rgb(24, 31, 43)
+            },
+            Stroke::new(1.0_f32, Color32::from_white_alpha(24)),
+            StrokeKind::Inside,
+        );
+        let mut content = surface.shrink2(vec2(22., 19.));
+        let max_width = match panel {
+            Panel::Link | Panel::Scene => 780.,
+            Panel::Bench => 1000.,
+            _ => 1380.,
+        };
+        if content.width() > max_width {
+            content = Rect::from_center_size(content.center(), vec2(max_width, content.height()));
+        }
+        self.workspace_content(ui, content, panel);
+    }
+    pub(crate) fn workspace_content(&mut self, ui: &mut Ui, content: Rect, panel: Panel) {
+        let mut tool = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("workspace", panel.name()))
+                .max_rect(content)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        tool.set_clip_rect(content.expand(4.));
+        tool.horizontal(|ui| {
+            if panel == Panel::Apps {
+                self.store_nav(ui);
+            } else {
+                ui.heading(panel.name());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if image_button(ui, "x", "Return to gallery") {
+                    self.leave_panel();
+                }
+                if panel == Panel::Storage && self.snapshot.active() {
+                    self.snapshot.tools(ui);
+                }
+            });
+        });
+        if self.panel != Some(panel) {
+            return;
+        }
+        tool.separator();
+        if panel == Panel::Apps {
+            self.update_bar(&mut tool);
+        }
+        let key = (
+            panel.name(),
+            self.store.scroll_key(),
+            self.browser.section,
+            self.homebrew_busy(),
+            self.browser.verification.is_some(),
+            self.browser.waiting.is_some(),
+        );
+        ScrollArea::vertical()
+            .id_salt(key)
+            .auto_shrink([false, false])
+            .show(&mut tool, |ui| {
+                ui.set_min_width(ui.available_width());
+                if !self.notice.is_empty() {
+                    note(ui, self.notice.clone());
+                }
+                match panel {
+                    Panel::Apps
+                        if !self.store.manage
+                            && !self.homebrew_busy()
+                            && self.browser.waiting.is_none()
+                            && self.browser.verification.is_none() =>
+                    {
+                        self.store_page(ui)
+                    }
+                    Panel::Bench => self.bench.show(ui),
+                    Panel::Themes => self.theme_panel(ui),
+                    #[cfg(target_os = "macos")]
+                    Panel::Dns => self.dns_panel(ui),
+                    Panel::Link => self.connect_help(ui),
+                    Panel::Scene => self.scene(ui),
+                    _ => self.files(ui, panel),
+                }
+            });
+    }
+
     pub(super) fn overlay(&mut self, ctx: &Context, panel: Panel) {
         let mut dismiss = false;
         let frame = egui::Frame::new()
-            .fill(Color32::from_rgb(32, 35, 43))
-            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(59)))
-            .corner_radius(27)
+            .fill(Color32::from_rgb(28, 36, 50))
+            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(48)))
+            .corner_radius(21)
             .shadow(Shadow {
                 offset: [0, 14],
                 blur: 38,
@@ -95,69 +205,32 @@ impl App {
             .inner_margin(24);
         let modal = Modal::new(Id::new(("panel", panel.name())))
             .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(106))
+            .backdrop_color(Color32::from_black_alpha(125))
             .show(ctx, |ui| {
-                let w: f32 = match panel {
-                    Panel::Apps => 960.,
-                    Panel::Welcome | Panel::Link => 570.,
-                    _ if panel.uses_files() => 680.,
-                    _ => 511.,
-                };
-                ui.set_width(w.min(ctx.content_rect().width() - 86.));
+                let width: f32 = if panel == Panel::Welcome { 570. } else { 511. };
+                ui.set_width(width.min(ctx.content_rect().width() - 86.));
                 ui.horizontal(|ui| {
-                    if panel == Panel::Apps {
-                        self.store_nav(ui);
-                    } else {
-                        ui.heading(panel.name());
-                    }
+                    ui.heading(panel.name());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if image_button(ui, "x", "Close") {
-                            dismiss = true;
-                        }
+                        dismiss = image_button(ui, "x", "Close");
                     });
                 });
                 ui.separator();
                 ScrollArea::vertical()
-                    .id_salt((
-                        "sheet",
-                        panel.name(),
-                        if panel == Panel::Apps {
-                            self.store.scroll_key()
-                        } else {
-                            String::new()
-                        },
-                    ))
+                    .id_salt(("sheet", panel.name()))
                     .max_height(ctx.content_rect().height() - 175.)
-                    .min_scrolled_height(if panel.uses_files() {
-                        (ctx.content_rect().height() - 180.).min(555.)
-                    } else if matches!(panel, Panel::Welcome | Panel::Link) {
-                        (ctx.content_rect().height() - 175.).min(530.)
-                    } else {
-                        355.
-                    })
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        if panel.uses_files() {
-                            ui.set_min_height((ctx.content_rect().height() - 190.).min(540.));
-                        }
                         match panel {
-                            Panel::Apps
-                                if !self.store.manage
-                                    && self.browser.waiting.is_none()
-                                    && self.browser.verification.is_none() =>
-                            {
-                                self.store_page(ui)
-                            }
                             Panel::Welcome => self.welcome(ui),
                             Panel::Privacy => self.privacy(ui),
                             Panel::Support => self.help(ui),
                             Panel::About => self.about(ui),
                             Panel::Model => self.models(ui),
                             Panel::Colors => self.joy_colors(ui),
-                            Panel::Link => self.connect_help(ui),
+                            #[cfg(not(target_os = "macos"))]
                             Panel::Studio => self.options(ui),
-                            Panel::Scene => self.scene(ui),
-                            _ => self.files(ui, panel),
+                            _ => unreachable!("Workspace presented as a dialog"),
                         }
                         if !self.notice.is_empty() {
                             note(ui, self.notice.clone());
@@ -167,17 +240,33 @@ impl App {
         if (dismiss || modal.should_close()) && self.panel == Some(panel) {
             if panel == Panel::Privacy {
                 self.finish_privacy();
-                return;
-            }
-            self.panel = None;
-            self.browser.waiting = None;
-            self.sample = None;
-            if self.shot.is_none()
-                && let Err(e) = self.prefs.save()
-            {
-                eprintln!("Preferences: {e}");
+            } else {
+                self.leave_panel();
             }
         }
+    }
+
+    pub(super) fn leave_panel(&mut self) {
+        if self.orbit_scan_busy() {
+            self.notice =
+                "Wait for the Homebrew operation to finish or stop it before leaving.".into();
+            return;
+        }
+        self.leave_orbit_card();
+        self.eclipse.focus = false;
+        if self.snapshot.exchange_busy() {
+            self.notice = "Finish the USB file exchange before leaving Storage.".into();
+            return;
+        }
+        self.panel = None;
+        self.browser.waiting = None;
+        self.sample = None;
+        if self.shot.is_none()
+            && let Err(e) = self.prefs.save()
+        {
+            eprintln!("Preferences: {e}");
+        }
+        self.ui_ctx.request_repaint();
     }
     fn about(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
@@ -243,7 +332,7 @@ impl App {
                 self.tilt = 0.;
                 self.zoom = 1.;
                 self.apart = false;
-                self.panel = None;
+                self.leave_panel();
             }
         }
         ui.add_space(3.);
@@ -260,7 +349,7 @@ impl App {
             "Use the console menu to preview either generation. A new USB connection selects the detected model.",
         );
     }
-    fn import_photo(&mut self, sample: bool) {
+    pub(super) fn import_photo(&mut self, sample: bool) {
         let Some(path) = FileDialog::new()
             .add_filter("Image", &["png", "jpg", "jpeg"])
             .pick_file()
@@ -292,7 +381,7 @@ impl App {
         let two = self.prefs.model == Generation::Two;
         if let Some(pair) = detected {
             ui.label(
-                RichText::new("Attached pair  ·  Orbit Link")
+                RichText::new("Joy-Con pair  ·  Live")
                     .color(OK)
                     .font(bold(15.)),
             );
@@ -318,12 +407,12 @@ impl App {
         } else if live.is_some() {
             note(
                 ui,
-                "Orbit Link is connected. Attach both controllers for a live reading.",
+                "Orbit is connected. Attach both controllers for a live reading.",
             );
         } else {
             note(
                 ui,
-                "Preview colors only. Run Orbit Link on the console to read the attached pair.",
+                "Preview colors only. Run Orbit on the console to read the attached pair.",
             );
         }
         ui.separator();
@@ -406,6 +495,7 @@ impl App {
             self.import_photo(true);
         }
     }
+    #[cfg(not(target_os = "macos"))]
     fn options(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 3. * ui.spacing().item_spacing.x) / 4.;
@@ -493,7 +583,7 @@ impl App {
             "Use the arrow keys to adjust the angle, F for the gallery and R to reset.",
         );
     }
-    fn volume_controls(&mut self, ui: &mut Ui) {
+    pub(super) fn volume_controls(&mut self, ui: &mut Ui) {
         #[cfg(target_os = "macos")]
         if let Some(Drive {
             source: Source::Local(root),
@@ -558,11 +648,22 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         if self.browser.mount.is_none()
+            && (self.finder.status != finder::Status::Enabled || self.panel == Some(Panel::Link))
             && (!self.browser.mount_error.is_empty() || self.panel == Some(Panel::Link))
         {
             self.finder_setup(ui);
         }
         if !self.browser.mount_error.is_empty() {
+            #[cfg(target_os = "macos")]
+            if self.finder.status == finder::Status::Enabled
+                && self.browser.mount_error.starts_with("Enable Orbit")
+            {
+                note(
+                    ui,
+                    "Finder mount failed. Retry mounting or continue managing apps over USB.",
+                );
+                return;
+            }
             note(ui, self.browser.mount_error.clone());
         }
     }
@@ -571,10 +672,7 @@ impl App {
             ui.image((self.logo.id(), Vec2::splat(60.)));
             ui.vertical(|ui| {
                 ui.label(RichText::new("Welcome to Orbit").font(bold(21.)));
-                note(
-                    ui,
-                    "Orbit Link is optional. Start with what you want to do.",
-                );
+                note(ui, "Explore the gallery or connect a console over USB.");
             });
         });
         #[cfg(target_os = "macos")]
@@ -583,20 +681,20 @@ impl App {
         for (heading, body, button, target) in [
             (
                 "Explore the gallery",
-                "Choose a console in the sidebar and drag to rotate. No hardware needed.",
+                "Select the console name in Gallery and drag to rotate. No hardware needed.",
                 "Open gallery",
                 None,
             ),
             (
                 "Browse your microSD",
-                "Use MTP and a USB data cable, or use a card reader. Leave Orbit Link closed.",
+                "Use MTP and a USB data cable, or use a card reader. Use Storage for direct /Orbit exchange.",
                 "File transfer",
                 Some(Panel::Transfer),
             ),
             (
-                "Live battery and Joy-Con colors",
-                "Install Orbit Link, attach both Joy-Con and launch it in handheld mode. USB works offline.",
-                "Set up Orbit Link",
+                "One app for your console",
+                "Run Orbit for live readings, a storage map, theme previews and optional file exchange.",
+                "Set up Orbit",
                 Some(Panel::Link),
             ),
         ] {
@@ -629,99 +727,6 @@ impl App {
         note(
             ui,
             "Reopen this guide from Help & feedback → Getting started.",
-        );
-    }
-    fn connect_help(&mut self, ui: &mut Ui) {
-        #[cfg(target_os = "macos")]
-        {
-            ui.heading("Agent control · Dockless USB-C");
-            self.dockless.show(ui);
-            ui.separator();
-            if self.dockless.connected() { return; }
-        }
-        ui.label(RichText::new("USB file transfer").font(bold(16.)));
-        note(
-            ui,
-            "Use a data cable and start MTP in the homebrew menu. For the stock album, choose System Settings → Data Management → Manage Screenshots and Videos → Copy to a Computer via USB.",
-        );
-        if !self.browser.busy
-            && let Some(source) = self.browser.failed_probe.clone()
-        {
-            ui.label(&self.browser.status);
-            if ui.button("Retry USB connection").clicked() {
-                self.connect(source);
-            }
-        }
-        if self.browser.sources.is_empty() {
-            note(
-                ui,
-                "No storage detected. A mounted card or a folder on this computer also works.",
-            );
-        } else {
-            for source in &self.browser.sources {
-                ui.colored_label(OK, source.label());
-            }
-        }
-        self.volume_controls(ui);
-        if self.browser.mount.is_some() {
-            note(ui, mount::EXPLANATION);
-        }
-        if ui.button("Open File Transfer").clicked() {
-            self.open(Panel::Transfer);
-        }
-        ui.separator();
-        ui.label(RichText::new("Orbit Link  ·  Optional").font(bold(16.)));
-        if let Some(reading) = self.active_live() {
-            ui.colored_label(
-                OK,
-                reading.battery.map_or_else(
-                    || "Orbit Link connected".into(),
-                    |level| format!("Orbit Link connected  ·  {level}% battery"),
-                ),
-            );
-        }
-        note(
-            ui,
-            "1. Select the right model. Choose Homebrew → Add Orbit Link or copy its NRO to /switch/OrbitLink/OrbitLink.nro. Back up any previous copy.",
-        );
-        note(
-            ui,
-            "2. Finish copying, eject the volume and stop MTP. Attach both Joy-Con and launch Orbit Link from the homebrew menu.",
-        );
-        note(
-            ui,
-            "3. Open Colors for live readings over USB. To browse files again, press + on the console and restart MTP.",
-        );
-        let m = self.prefs.model;
-        if let Some(path) = companion(m) {
-            ui.horizontal(|ui| {
-                if ui.button("Show companion folder").clicked() {
-                    #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg("-R")
-                        .arg(&path)
-                        .spawn();
-                    #[cfg(target_os = "linux")]
-                    if let Some(parent) = path.parent() {
-                        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
-                    }
-                }
-                if ui.button("Add to console…").clicked() {
-                    self.open(Panel::Apps);
-                }
-            });
-        } else {
-            ui.hyperlink_to(
-                "Download Orbit Link",
-                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"),
-            );
-        }
-        note(
-            ui,
-            format!(
-                "Choose the companion for {}. Copy its NRO into a new folder in /switch on the card.",
-                m.title()
-            ),
         );
     }
     fn scene(&mut self, ui: &mut Ui) {
@@ -796,6 +801,7 @@ impl App {
         let writable = list.drive.writable;
         let switch2 = match &list.drive.source {
             Source::Usb { product, .. } => product.contains("Switch 2"),
+            Source::Orbit(_) => true,
             Source::Local(_) => self.prefs.model == Generation::Two,
         };
         if !switch2 && matches!(self.browser.section, 1 | 2) {
@@ -803,28 +809,49 @@ impl App {
         }
         let mut files = false;
         let mut rescan = false;
-        let mut check = false;
+        let mut quick = None;
+        let ready = self.quick_ready() && self.store.cached.is_none();
         let mut history = false;
         let mut changes = vec![];
         let mut job = None;
         let mut offline = false;
         let mut clear_cache = false;
         let mut install = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.browser.section, 0, "Installed");
-            if switch2 {
-                ui.selectable_value(&mut self.browser.section, 2, "Updates");
-                ui.selectable_value(&mut self.browser.section, 1, "Discover");
+        if self.browser.section == 0 {
+            ui.horizontal_wrapped(|ui| {
+                if writable && ui.button("Add NRO…").clicked() {
+                    install = FileDialog::new()
+                        .add_filter("Homebrew", &["nro"])
+                        .pick_file();
+                }
+                if let Some(review) = companion_install(ui, &list.drive, self.prefs.model) {
+                    self.browser.waiting = Some(review);
+                }
+            });
+            let copies = [companion::LEGACY, companion::DESTINATION, companion::THEMES]
+                .iter()
+                .filter(|path| apps.iter().any(|a| a.path.eq_ignore_ascii_case(path)))
+                .count();
+            if copies > 1 {
+                note(
+                    ui,
+                    "Multiple Orbit apps found. Install or update Orbit to review the backup and combine them into one Homebrew Menu entry.",
+                );
             }
-            if ui
-                .selectable_value(&mut self.browser.section, 3, "Backups")
-                .clicked()
-            {
-                history = true
-            }
-            files = ui.button("Browse files").clicked();
-            rescan = ui.button("Rescan").clicked();
-        });
+        }
+        if self.browser.section != 0 {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("‹ Installed apps").clicked() {
+                    self.browser.section = 0;
+                    self.browser.query.clear();
+                }
+                ui.strong(match self.browser.section {
+                    1 => "Package tools",
+                    2 => "Review versions",
+                    _ => "Restore backups",
+                });
+            });
+        }
         if self.store.cached.is_some() && ui.button("Show all releases").clicked() {
             self.store.cached = None;
         }
@@ -838,64 +865,60 @@ impl App {
             .unwrap_or_default();
         let mut check_archive = None;
         let mut save_archive = None;
-        let matching = |app: &homebrew::Installed| {
-            let exact = catalog
-                .iter()
-                .find(|p| p.executable_sha256.is_some() && p.executable_sha256 == app.checksum);
-            exact.or_else(|| {
-                let mut candidates = catalog.iter().filter(|p| p.matches(app));
-                let first = candidates.next()?;
-                candidates.next().is_none().then_some(first)
-            })
-        };
-        let automatic = |app: &homebrew::Installed| {
-            matching(app).filter(|pkg| {
-                !pkg.archive()
-                    && (pkg.curated || pkg.destination().eq_ignore_ascii_case(&app.path))
-                    && pkg.status(app) == "Update available"
-                    && apps.iter().filter(|other| pkg.matches(other)).count() == 1
-            })
-        };
-        let count = apps.iter().filter(|a| automatic(a).is_some()).count();
-        ui.horizontal_wrapped(|ui|{
-            if switch2{
-                check=ui.add_enabled(!self.browser.fetching,Button::new("Check for updates")).on_hover_text("Fetch Brewstore metadata on this computer. Your installed list stays local.").clicked();
-                if self.browser.fetching{ui.spinner();}
-                if count>0 && writable && ui.button(format!("Update all ({count})…")).clicked(){
-                    changes.extend(apps.iter().filter_map(|a|automatic(a).map(|p|Change{current:Some(a.clone()),action:Action::Release(p.clone())})));
+        let matching = |app: &homebrew::Installed| store::updates::matching(catalog, app);
+        let automatic = |app: &homebrew::Installed| store::updates::eligible(catalog, apps, app);
+        ui.collapsing("Advanced tools", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.browser.section, 0, "Installed apps");
+                if switch2 {
+                    ui.selectable_value(&mut self.browser.section, 2, "Review versions");
+                    ui.selectable_value(&mut self.browser.section, 1, "Package tools");
                 }
+                if ui
+                    .selectable_value(&mut self.browser.section, 3, "Restore backups")
+                    .clicked()
+                {
+                    history = true
+                }
+                files = ui.button("Browse files").clicked();
+                rescan = ui.button("Rescan").clicked();
+            });
+
+            if let Some(Err(err)) = &self.browser.catalog {
+                note(ui, format!("Catalog unavailable. {err}"));
             }
-            if writable && ui.button("Add NRO…").clicked(){install=FileDialog::new().add_filter("Homebrew",&["nro"]).pick_file();}
-            if writable && let Some(path)=companion(self.prefs.model) && ui.button("Add Orbit Link…").clicked(){install=Some(path);}
+            if switch2 {
+                ui.horizontal_wrapped(|ui| {
+                    if self.browser.confirm_clear {
+                        clear_cache = ui
+                            .add_enabled(
+                                !self.browser.fetching,
+                                Button::new("Remove cached downloads"),
+                            )
+                            .clicked();
+                        if clear_cache || ui.button("Cancel").clicked() {
+                            self.browser.confirm_clear = false;
+                        }
+                    } else if ui.button("Clear cache…").clicked() {
+                        self.browser.confirm_clear = true;
+                    }
+                    offline = ui
+                        .add_enabled(!self.browser.fetching, Button::new("Cached releases"))
+                        .on_hover_text(
+                            "Load the last saved catalog and downloaded packages locally.",
+                        )
+                        .clicked();
+                    #[cfg(not(target_os = "macos"))]
+                    if ui
+                        .checkbox(&mut self.prefs.daily, "Check daily while Orbit is open")
+                        .changed()
+                        && let Err(e) = self.prefs.save()
+                    {
+                        self.notice = e.to_string();
+                    }
+                });
+            }
         });
-        if let Some(Err(err)) = &self.browser.catalog {
-            note(ui, format!("Catalog unavailable. {err}"));
-        }
-        let compared = apps
-            .iter()
-            .filter(|a| {
-                matching(a)
-                    .is_some_and(|p| matches!(p.status(a), "Up to date" | "Update available"))
-            })
-            .count();
-        if catalog.is_empty() {
-            note(
-                ui,
-                format!(
-                    "{} installed · Offline inventory · /switch and one level below",
-                    apps.len()
-                ),
-            );
-        } else {
-            note(
-                ui,
-                format!(
-                    "{} installed · {compared} comparable · {count} for Update all · {} catalog entries",
-                    apps.len(),
-                    catalog.len()
-                ),
-            );
-        }
         ui.add(
             TextEdit::singleline(&mut self.browser.query)
                 .hint_text("Search by title or path")
@@ -929,40 +952,10 @@ impl App {
                 ),
             );
         }
-        if switch2 {
-            ui.horizontal_wrapped(|ui| {
-                if self.browser.confirm_clear {
-                    clear_cache = ui
-                        .add_enabled(
-                            !self.browser.fetching,
-                            Button::new("Remove cached downloads"),
-                        )
-                        .clicked();
-                    if clear_cache || ui.button("Cancel").clicked() {
-                        self.browser.confirm_clear = false;
-                    }
-                } else if ui.button("Clear cache…").clicked() {
-                    self.browser.confirm_clear = true;
-                }
-                offline = ui
-                    .add_enabled(!self.browser.fetching, Button::new("Cached releases"))
-                    .on_hover_text("Load the last saved catalog and downloaded packages locally.")
-                    .clicked();
-                if ui
-                    .checkbox(&mut self.prefs.daily, "Check daily while Orbit is open")
-                    .changed()
-                    && let Err(e) = self.prefs.save()
-                {
-                    self.notice = e.to_string();
-                }
-            });
-        }
         let filter = self.browser.discover_filter;
         let mut shown = 0;
-        ScrollArea::vertical()
-            .id_salt(("manager", section,filter,&query))
-            .max_height((ui.ctx().content_rect().height() - 495.).clamp(170., 380.))
-            .show(ui, |ui| {
+        ui.push_id(("manager",section,filter),|ui|{
+            ui.set_width(ui.available_width());
                 if section == 3 {
                     if writable{
                         job=package_ui::utilities(ui);
@@ -1077,7 +1070,7 @@ impl App {
                     }
                 } else {
                     let mut rows = apps.iter().collect::<Vec<_>>();
-                    if section == 2 {
+                    if matches!(section,0|2) {
                         rows.sort_by_key(|app| automatic(app).is_none());
                     }
                     for app in rows {
@@ -1093,7 +1086,7 @@ impl App {
                             } else {
                                 "Unknown application"
                             },
-                            |p| p.status(app),
+                            |p| if automatic(app).is_some() {"Update available"} else {p.status(app)},
                         );
                         if section == 2 && (package.is_none() || status == "Up to date") {
                             continue;
@@ -1112,7 +1105,8 @@ impl App {
                                     egui::Image::new((icon.id(), vec2(40., 40.))).corner_radius(8),
                                 );
                             }
-                            let width = (ui.available_width() - 93.).max(140.);
+                            let direct=ready && automatic(app).is_some();
+                            let width = (ui.available_width() - if direct{184.}else{98.}).max(140.);
                             ui.allocate_ui_with_layout(
                                 vec2(width, 0.),
                                 Layout::top_down(Align::Min),
@@ -1136,17 +1130,12 @@ impl App {
                                                 format!("{} ↗", pkg.version),
                                                 pkg.website(),
                                             );
-                                            if pkg.enabled() && pkg.archive() && pkg.executable_sha256.is_none() &&
+                                            if !direct && pkg.enabled() && pkg.archive() && pkg.executable_sha256.is_none() &&
                                                 ui.add_enabled(!self.browser.fetching,Button::new("Check ZIP")).on_hover_text(format!("Download {} on this computer and compare the embedded executable.",units(pkg.asset.size))).clicked(){check_archive=Some(pkg.clone());}
-                                            if writable && pkg.enabled()
+                                            if !direct && writable && pkg.enabled()
                                                 && (pkg.identity(&app.title)||!pkg.curated)
                                                 && status != "Up to date"
-                                                && ui
-                                                    .button(if status == "Update available" {
-                                                        "Update…"
-                                                    } else {
-                                                        "Review…"
-                                                    })
+                                                && ui.button("Review…")
                                                     .clicked()
                                             {
                                                 pick(Action::Release(pkg.clone()));
@@ -1156,6 +1145,7 @@ impl App {
                                     note(ui, format!("{} · {}", app.path, units(app.size)));
                                 },
                             );
+                            if direct && primary(ui,"Update"){quick=Some(app.path.clone());}
                             ui.push_id(&app.path, |ui| {
                                 ui.menu_button("Actions", |ui| {
                                     if ui.button("Back up NRO").clicked() {
@@ -1197,7 +1187,7 @@ impl App {
                         match section {
                             3 => "No matching backups on this computer.",
                             1 | 2 if catalog.is_empty() => {
-                                "Choose Check for updates to load the Switch 2 catalog."
+                                "Refresh the Switch 2 catalog to check for updates."
                             }
                             2 => "No matching updates. Unrecognized applications are excluded.",
                             _ => "No matching homebrew found.",
@@ -1205,6 +1195,10 @@ impl App {
                     );
                 }
             });
+        if let Some(path) = quick {
+            self.quick_update(Some(&path));
+            return;
+        }
         if clear_cache {
             self.browser.fetching = true;
             self.background(|| {
@@ -1274,11 +1268,6 @@ impl App {
                 Message::Archive(pkg.asset.sha256.clone(), pkg.member().to_owned(), result)
             });
         }
-        if check {
-            self.browser.fetching = true;
-            self.browser.section = 2;
-            self.background(|| Message::Catalog(homebrew::catalog().map_err(|e| e.to_string())));
-        }
         if rescan {
             self.run(Task::Inventory(vec![]));
         }
@@ -1296,6 +1285,44 @@ impl App {
     }
 
     fn files(&mut self, ui: &mut Ui, panel: Panel) {
+        if panel == Panel::Transfer && self.bench.can_share_files() {
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(OK, "Switch 2 · Shared USB-C");
+                    if self.eclipse.enabled && self.eclipse.advanced_files
+                        && self.bench.homebrew_token().is_some()
+                        && ui.add_enabled(!self.bench.transferring(), egui::Button::new("Dual pane")).clicked()
+                    {
+                        self.eclipse.advanced_files = false;
+                    }
+                    if ui.button("Capture Studio").clicked() {
+                        self.bench.select_usb();
+                        self.open(Panel::Bench);
+                    }
+                });
+                self.bench.files(ui);
+            });
+            if self.browser.drives.is_empty()
+                && self.browser.sources.is_empty()
+                && !self.browser.busy
+                && self.browser.waiting.is_none()
+                && self.browser.retry.is_none()
+            {
+                ui.collapsing("Other transfer sources", |ui| {
+                    self.storage_sources(ui, panel)
+                });
+                return;
+            }
+            ui.separator();
+        }
+        if panel == Panel::Storage
+            && !self.browser.busy
+            && self.browser.waiting.is_none()
+            && self.snapshot.show(ui)
+        {
+            return;
+        }
+
         if panel == Panel::Apps
             && let Some(report) = &self.browser.verification
         {
@@ -1350,7 +1377,11 @@ impl App {
             });
             if done || backups {
                 self.browser.verification = None;
-                if backups {
+                if backups && self.orbit_card() {
+                    self.store.show_usb_backups();
+                    self.refresh_backups();
+                } else if backups {
+                    self.store.manage = true;
                     self.browser.section = 3;
                     self.browser.query.clear();
                     self.refresh_backups();
@@ -1359,6 +1390,9 @@ impl App {
                     }
                 }
             }
+            return;
+        }
+        if panel == Panel::Apps && self.homebrew_busy() && self.homebrew_progress(ui) {
             return;
         }
         if self.browser.busy {
@@ -1432,7 +1466,7 @@ impl App {
         if panel == Panel::Apps && self.browser.busy && self.browser.active_job.is_none() {
             return;
         }
-        if !self.browser.recent.is_empty() {
+        if !self.browser.recent.is_empty() && panel != Panel::Apps {
             ui.collapsing(
                 format!("History · {}", brief(&self.browser.recent[0], 62)),
                 |ui| {
@@ -1445,12 +1479,18 @@ impl App {
         if let Some((mut task, msg)) = self.browser.waiting.take() {
             ui.strong(&msg);
             if let Task::Package(library::package::Job::Apply(plan)) = &mut task {
-                let enabled = package_ui::review(ui, plan);
+                let mut enabled = package_ui::review(ui, plan);
+                let label = if self.store.reviewing.is_some() {
+                    if !plan.includes_main() {
+                        ui.colored_label(CORAL, "Select the main app file to continue.");
+                        enabled = false;
+                    }
+                    plan.store_action()
+                } else {
+                    "Apply and verify"
+                };
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(enabled, Button::new("Apply and verify"))
-                        .clicked()
-                    {
+                    if ui.add_enabled(enabled, Button::new(label)).clicked() {
                         self.run(task);
                     } else if !ui.button("Cancel").clicked() {
                         self.browser.waiting = Some((task, msg));
@@ -1461,15 +1501,17 @@ impl App {
             let mut label = "Send and verify";
             if let Task::Manage(changes, keep, ..) = &mut task {
                 use library::manage::Action;
-                label = if changes
+                label = if changes.len() == 1 && matches!(changes[0].action, Action::Release(_)) {
+                    if changes[0].current.is_some() {
+                        "Update"
+                    } else {
+                        "Install"
+                    }
+                } else if changes
                     .iter()
                     .all(|c| matches!(c.action, Action::Release(_)) && c.current.is_some())
                 {
-                    if changes.len() > 1 {
-                        "Update selected apps"
-                    } else {
-                        "Install release"
-                    }
+                    "Update selected apps"
                 } else {
                     "Confirm changes"
                 };
@@ -1547,6 +1589,23 @@ impl App {
                         "Orbit downloads the Switch 2 release from its publisher and checks the catalog SHA-256. Confirm your console and build are compatible.",
                     );
                 }
+            } else if matches!(task, Task::Companion(_)) {
+                label = "Install and consolidate";
+                note(
+                    ui,
+                    format!(
+                        "New installations use {}. An existing Orbit or Orbit Link app is backed up and updated in place.",
+                        companion::DESTINATION
+                    ),
+                );
+                note(
+                    ui,
+                    "After verifying Orbit, the installer backs up any extra matching Orbit Link app and the recognized Switch 2 Themes preview. It renames those NROs to .nro.bak to hide the extra tiles. Your Preview.bmp, saved themes and other files stay in place.",
+                );
+                note(
+                    ui,
+                    "Eject the card after verification, quit USB file transfer, then open Orbit on the console.",
+                );
             } else {
                 if let Task::Storage(ref op) = task {
                     label = "Confirm";
@@ -1576,33 +1635,17 @@ impl App {
             return;
         }
         ui.add_enabled_ui(!self.browser.busy,|ui|{
-            ui.horizontal_wrapped(|ui|{
-                for source in self.browser.sources.clone(){
-                    let selected=self.browser.drives.first().is_some_and(|d|d.source==source);
-                    if ui.selectable_label(selected,brief(&source.label(),31)).clicked(){self.connect(source);}
-                }
-                if ui.button("Open folder…").clicked()&&let Some(p)=FileDialog::new().pick_folder(){
-                    self.prefs.folders.retain(|v|v!=&p);
-                    self.prefs.folders.insert(0,p.clone());
-                    self.prefs.folders.truncate(5);
-                    self.connect(Source::Local(p));}
-                if !self.prefs.folders.is_empty(){ui.menu_button("Recent folders",|ui|{
-                    for path in self.prefs.folders.clone(){if ui.button(path.display().to_string()).clicked(){self.connect(Source::Local(path));ui.close();}}
-                    if ui.button("Clear recent folders").clicked(){self.prefs.folders.clear();ui.close();}
-                });}
-                if panel==Panel::Transfer{ui.checkbox(&mut self.prefs.notifications,"Completion notifications");}
-                if image_button(ui,"cable","Connection help"){self.open(Panel::Link);}
-            });
-            self.volume_controls(ui);
-            if self.browser.drives.is_empty(){
-                if !self.browser.busy{
-                    ui.add_space(11.);
-                    let text=if self.live.is_some(){"Exit Orbit Link with + to return to USB file access."}else{"Connect a Switch in USB transfer mode, insert an SD card, or choose a local folder."};
-                    note(ui,text);
-                    if primary(ui,"Connection options"){self.open(Panel::Link);}
-                }
-                return
+            let compact=panel==Panel::Storage || panel==Panel::Apps && self.browser.listing.as_ref().is_some_and(|f|f.installed.is_some());
+            let summary=self.browser.drives.get(self.browser.active).filter(|_|compact).map(|d|format!("{}  ·  {}  ·  {} free  ·  Connection and storage",brief(&d.source.label(),32),if d.writable{"Read & write"}else{"Read only"},units(d.free)));
+            if self.browser.drives.is_empty() && self.browser.sources.is_empty() && !self.browser.busy {
+                self.empty_library(ui, panel);
+                return;
             }
+            let mut connections=|ui:&mut Ui|self.storage_sources(ui,panel);
+            if let Some(label)=summary{
+                ui.collapsing(label,connections);
+            }else{connections(ui);}
+            if self.browser.drives.is_empty() { return; }
             if self.browser.drives.len()>1{
                 ui.horizontal_wrapped(|ui|{
                     let old=self.browser.active;
@@ -1611,12 +1654,13 @@ impl App {
                 });
             }
             let d=self.browser.drives[self.browser.active].clone();
-            if let Source::Local(path)=&d.source{note(ui,format!("Local · {}",path.display()));}
+            if !compact{if let Source::Local(path)=&d.source{note(ui,format!("Local · {}",path.display()));}
             ui.horizontal(|ui|{
                 let space=if d.capacity>0{format!("{} free of {}",units(d.free),units(d.capacity))}else{"Capacity unavailable".into()};
                 note(ui,format!("{}    ·    {space}    ·    {}",brief(d.name(),24),if d.writable{"Read & write"}else{"Read only"}));
             });
             if d.capacity>0{ui.add(ProgressBar::new(1.-(d.free as f32/d.capacity as f32).clamp(0.,1.)).fill(SKY).desired_height(4.));}
+            }
             if panel==Panel::Storage{self.storage_panel(ui,&d);return;}
             if panel==Panel::Backups{note(ui,"Copy previously exported saves to this computer. Use JKSV or Checkpoint on the console to export them first.");}
             if panel==Panel::Apps {
@@ -1657,8 +1701,8 @@ impl App {
                         if primary(ui,"Add homebrew…")&&let Some(p)=FileDialog::new().add_filter("Homebrew",&["nro"]).pick_file(){
                             ask=Some((Task::Install(p.clone()),format!("Add {} to /switch on {}?",p.file_name().unwrap_or_default().to_string_lossy(),d.title)));
                         }
-                        if let Some(p)=companion(self.prefs.model)&&ui.button("Add Orbit Link…").clicked(){
-                            ask=Some((Task::Install(p),format!("Add Orbit Link for {} to /switch/OrbitLink on {}?",self.prefs.model.title(),d.title)));
+                        if let Some(review) = companion_install(ui, &d, self.prefs.model) {
+                            ask = Some(review);
                         }
                     }else if primary(ui,"Send files…") && let Some(files)=FileDialog::new().pick_files() && !files.is_empty() {
                         let label=if files.len()==1 {

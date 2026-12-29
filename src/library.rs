@@ -2,8 +2,10 @@
 //! revalidate the selected storage and resolve paths on every request.
 #[cfg(target_os = "macos")]
 mod camera;
+mod companion_install;
 mod inventory;
 pub mod manage;
+mod orbit;
 pub mod package;
 pub mod queue;
 pub mod storage;
@@ -21,8 +23,9 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Source {
+    Orbit(String),
     Local(PathBuf),
     Usb {
         location: u64,
@@ -30,7 +33,37 @@ pub enum Source {
         pid: u16,
     },
 }
+// Session tokens are attachment identifiers, not user-facing drive names.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Orbit(_) => f.write_str("Orbit(USB-C)"),
+            Self::Local(p) => f.debug_tuple("Local").field(p).finish(),
+            Self::Usb {
+                location,
+                product,
+                pid,
+            } => f
+                .debug_struct("Usb")
+                .field("location", location)
+                .field("product", product)
+                .field("pid", pid)
+                .finish(),
+        }
+    }
+}
 impl Source {
+    // Haze and Switch 2 can both report 057e:201d. The PID cannot select an NRO.
+    pub fn generation(&self) -> Option<crate::model::Generation> {
+        use crate::model::Generation;
+        match self {
+            Self::Usb { product, .. } if product == "Nintendo Switch" => Some(Generation::Switch),
+            Self::Usb { product, .. } if product == "Nintendo Switch 2" => Some(Generation::Two),
+            Self::Orbit(_) => Some(Generation::Two),
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Local(p) => p
@@ -39,6 +72,7 @@ impl Source {
                 .to_string_lossy()
                 .into_owned(),
             Self::Usb { product, .. } => format!("{product} · USB"),
+            Self::Orbit(_) => "Switch 2 · Orbit USB-C".into(),
         }
     }
 }
@@ -64,7 +98,7 @@ pub fn discover() -> Result<Vec<Source>> {
         sources.push(Source::Usb {
             location: d.location_id,
             product: if product.is_empty() {
-                "Nintendo Switch".into()
+                "Nintendo USB".into()
             } else {
                 product
             },
@@ -146,6 +180,14 @@ pub struct Entry {
     id: Option<ObjectHandle>,
 }
 impl Entry {
+    pub(crate) fn orbit(name: String, folder: bool, size: u64) -> Self {
+        Self {
+            name,
+            folder,
+            size,
+            id: None,
+        }
+    }
     pub fn is_app(&self) -> bool {
         self.name.to_lowercase().ends_with(".nro")
     }
@@ -174,6 +216,7 @@ pub enum Task {
     List(Vec<String>),
     Export(Vec<String>, Entry, PathBuf),
     Install(PathBuf),
+    Companion(crate::model::Generation),
     Upload(Vec<String>, Vec<PathBuf>),
     CreateDir(Vec<String>, String),
 }
@@ -201,7 +244,9 @@ impl Progress<'_> {
         Ok(())
     }
 }
+#[derive(Clone, Copy)]
 enum Fs<'a> {
+    Orbit(&'a crate::dockless::Homebrew),
     Local(&'a Path),
     Remote(&'a Storage),
 }
@@ -236,6 +281,11 @@ async fn list_with_cancel(
 ) -> Result<Vec<Entry>> {
     let mut v = vec![];
     match fs {
+        Fs::Orbit(link) => {
+            let path = at.local.to_str().context("Invalid Orbit USB path")?;
+            v = link.list(path)?;
+            v.retain(|e| allowed_name(&e.name));
+        }
         Fs::Local(_) => {
             for f in fs::read_dir(&at.local)? {
                 let f = f?;
@@ -279,6 +329,24 @@ async fn resolve(fs: &Fs<'_>, path: &[String]) -> Result<Folder> {
     };
     match fs {
         Fs::Local(root) => folder.local = local_folder(root, path)?,
+        Fs::Orbit(_) => {
+            folder.local = PathBuf::from("/");
+            for name in path {
+                ensure!(allowed_name(name), "Invalid Orbit USB folder");
+                let mut rows = list(fs, &folder)
+                    .await?
+                    .into_iter()
+                    .filter(|e| e.name.eq_ignore_ascii_case(name));
+                let found = rows
+                    .next()
+                    .with_context(|| format!("Missing folder {name}"))?;
+                ensure!(
+                    found.folder && rows.next().is_none(),
+                    "Ambiguous USB folder {name}"
+                );
+                folder.local.push(found.name);
+            }
+        }
         Fs::Remote(_) => {
             for name in path {
                 ensure!(allowed_name(name), "Invalid directory");
@@ -337,10 +405,24 @@ async fn export(
             }
             continue;
         }
+        if let Fs::Orbit(link) = fs {
+            let src = orbit::path(&folder, &entry.name)?;
+            (progress.update)(format!("Saving original {src}"));
+            link.get(&src, &dest)?;
+            ensure!(
+                dest.symlink_metadata()?.is_file() && dest.metadata()?.len() == entry.size,
+                "File changed during USB copy"
+            );
+            progress.check()?;
+            count += 1;
+            bytes += entry.size;
+            continue;
+        }
         let mut report = meter(progress, "Copying", entry.size);
         let mut out = tempfile::NamedTempFile::new_in(parent)?;
         let mut size = 0;
         match fs {
+            Fs::Orbit(_) => unreachable!("Orbit exports streamed above"),
             Fs::Local(_) => {
                 let path = folder.local.join(&entry.name);
                 ensure!(
@@ -361,12 +443,8 @@ async fn export(
                 }
             }
             Fs::Remote(s) => {
-                let mut dl = s
-                    .download(
-                        entry.id.context("Missing USB file handle")?,
-                        ByteRange::Full,
-                    )
-                    .await?;
+                let mut dl =
+                    crate::transfer::whole(s, entry.id.context("Missing USB file handle")?).await?;
                 while let Some(chunk) = dl.next_chunk().await {
                     let chunk = chunk?;
                     if progress.check().is_err() {
@@ -402,6 +480,7 @@ async fn operation(
     fs: Fs<'_>,
     drive: Drive,
     task: Task,
+    can_rename: bool,
     progress: &Progress<'_>,
 ) -> Result<Output> {
     progress.check()?;
@@ -476,41 +555,21 @@ async fn operation(
                 export(&fs, &here, current, dest, progress).await
             }
         }
-        Task::Install(file) => {
-            ensure!(drive.writable, "Read-only storage");
-            let name = file
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .context("Missing name")?;
-            let app = if name.starts_with("OrbitLink-Switch") {
-                "OrbitLink"
-            } else {
-                name
-            };
-            ensure!(allowed_name(app), "Invalid app name");
-            let data = Upload::homebrew(&file)?;
-            if drive.free > 0 {
-                data.check_space(drive.free)?;
-            }
-            match fs {
-                Fs::Remote(s) => add_app(s, app, data, progress).await?,
-                Fs::Local(root) => {
-                    let dir = local_folder(root, &manage::app_root(&fs))?.join(app);
-                    ensure!(
-                        !dir.with_extension("nro").try_exists()?,
-                        "Homebrew already exists"
-                    );
-                    fs::create_dir(&dir)
-                        .context("Create a new app directory. Existing apps are kept.")?;
-                    if let Err(error) = data.write_new(&dir.join(format!("{app}.nro")), progress) {
-                        // This call created the directory. Remove it only if it is still empty.
-                        let _ = fs::remove_dir(&dir);
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(Output::Saved(format!("Verified /switch/{app}/{app}.nro")))
+        Task::Companion(model) => {
+            let file = crate::companion::bundled(model)
+                .context("Orbit companion is missing. Reinstall the desktop app.")?;
+            companion_install::install(
+                fs,
+                &drive,
+                model,
+                can_rename,
+                &file,
+                &manage::vault(),
+                progress,
+            )
+            .await
         }
+        Task::Install(file) => companion_install::manual(fs, &drive, &file, progress).await,
         Task::CreateDir(path, name) => {
             ensure!(
                 drive.writable && allowed_name(&name),
@@ -529,6 +588,7 @@ async fn operation(
                     s.create_folder(folder.parent, &name).await?;
                 }
                 Fs::Local(_) => fs::create_dir(folder.local.join(&name))?,
+                Fs::Orbit(_) => bail!("{}", orbit::UNSUPPORTED),
             }
             Ok(Output::Saved("Folder created".into()))
         }
@@ -575,7 +635,7 @@ static USB: std::sync::Mutex<LinkState> = std::sync::Mutex::new(LinkState {
 pub struct FinderLease(Source);
 impl FinderLease {
     pub fn acquire(source: &Source) -> Result<Option<Self>> {
-        if !cfg!(target_os = "macos") || matches!(source, Source::Local(_)) {
+        if !cfg!(target_os = "macos") || !matches!(source, Source::Usb { .. }) {
             return Ok(None);
         }
         let mut state = USB.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,6 +665,9 @@ pub fn perform(
     task: Task,
     progress: &Progress<'_>,
 ) -> Result<Output> {
+    if matches!(source, Source::Orbit(_)) {
+        orbit::authorize(&task, &source, drive.as_ref())?;
+    }
     let mut task = task;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -617,6 +680,28 @@ pub fn perform(
     }
     progress.check()?;
     match &source {
+        Source::Orbit(token) => {
+            let link = crate::dockless::Homebrew::new(token)?;
+            // Combo does not report volume geometry. Zero represents unknown
+            // space throughout the library, never a guessed capacity.
+            let current = Drive {
+                source: source.clone(),
+                id: 0,
+                title: "microSD".into(),
+                capacity: 0,
+                free: 0,
+                writable: true,
+            };
+            if matches!(task, Task::Probe) {
+                ensure!(
+                    link.list("/")?
+                        .iter()
+                        .any(|e| e.folder && e.name.eq_ignore_ascii_case("switch")),
+                    "Orbit USB cannot see the switch folder."
+                );
+            }
+            rt.block_on(operation(Fs::Orbit(&link), current, task, true, progress))
+        }
         Source::Local(p) => {
             let local = Drive {
                 source: source.clone(),
@@ -632,7 +717,7 @@ pub fn perform(
                     "Storage changed. Refresh the list."
                 );
             }
-            rt.block_on(operation(Fs::Local(p), local, task, progress))
+            rt.block_on(operation(Fs::Local(p), local, task, true, progress))
         }
         Source::Usb { location, .. } => {
             let mut state = USB.lock().unwrap_or_else(|e| e.into_inner());
@@ -642,6 +727,12 @@ pub fn perform(
                 "Eject the mounted USB volume first."
             );
             ensure!(discover()?.contains(&source), "USB device disconnected");
+            if matches!(task, Task::Storage(storage::Request::Scan(_)))
+                && let Some(existing) = state.session.take()
+            {
+                existing.close()?;
+                progress.check()?;
+            }
             let session = if let Some(existing) = state.session.take() {
                 ensure!(existing.source == source, "USB source changed");
                 existing
@@ -682,6 +773,24 @@ pub fn perform(
                     device,
                 }
             };
+            // A full map can outgrow a console's per-session MTP object table.
+            // Keep the USB mutex across batches so Finder cannot interleave requests.
+            if let Task::Storage(storage::Request::Scan(deep)) = task {
+                let Session { rt, device, .. } = session;
+                let mut reader = storage::MapReader::new(device);
+                let result =
+                    rt.block_on(reader.run(drive.context("Choose storage first")?, deep, progress));
+                if let Some(device) = reader.finish() {
+                    if state.owner.is_some()
+                        && matches!(&result,Ok(Output::Storage(_,report)) if !report.interrupted)
+                    {
+                        state.session = Some(Session { rt, device, source });
+                    } else {
+                        rt.block_on(device.close())?;
+                    }
+                }
+                return result;
+            }
             let device = &session.device;
             let result = session.rt.block_on(async {
                     if let Task::Manage(changes,..)=&task
@@ -726,7 +835,7 @@ pub fn perform(
                     }) else {
                         bail!("Storage changed. Reconnect and refresh.")
                     };
-                    operation(Fs::Remote(storage), now, task, progress).await
+                    operation(Fs::Remote(storage), now, task, device.supports_rename(), progress).await
                 });
             if state.owner.is_some() && result.is_ok() {
                 state.session = Some(session);
@@ -746,6 +855,22 @@ mod tests {
     use super::*;
     use crate::transfer::valid_name;
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+    #[test]
+    fn shared_usb_pid_does_not_select_generation() {
+        use crate::model::Generation;
+        let usb = |product: &str| Source::Usb {
+            product: product.into(),
+            pid: 0x201d,
+            location: 42,
+        };
+        assert_eq!(
+            usb("Nintendo Switch").generation(),
+            Some(Generation::Switch)
+        );
+        assert_eq!(usb("Nintendo Switch 2").generation(), Some(Generation::Two));
+        assert_eq!(usb("Nintendo USB").generation(), None);
+        assert_eq!(Source::Local("switch".into()).generation(), None);
+    }
     fn local(temp: &tempfile::TempDir) -> Source {
         Source::Local(temp.path().to_owned())
     }
@@ -990,17 +1115,22 @@ mod tests {
                         .is_err()
                 );
                 let path = vec!["switch".into(), "OrbitTest".into()];
-                let Output::Folder(list) =
-                    operation(Fs::Remote(s), drive.clone(), Task::List(path.clone()), &p)
-                        .await
-                        .unwrap()
-                else {
+                let Output::Folder(list) = operation(
+                    Fs::Remote(s),
+                    drive.clone(),
+                    Task::List(path.clone()),
+                    device.supports_rename(),
+                    &p,
+                )
+                .await
+                .unwrap() else {
                     panic!()
                 };
                 operation(
                     Fs::Remote(s),
                     drive,
                     Task::Export(path, list.entries[0].clone(), mac.path().to_owned()),
+                    device.supports_rename(),
                     &p,
                 )
                 .await
@@ -1046,6 +1176,7 @@ mod tests {
                         Fs::Remote(&stores[0]),
                         drive,
                         Task::Upload(vec![], vec![file]),
+                        device.supports_rename(),
                         &p,
                     )
                     .await?;
@@ -1055,7 +1186,7 @@ mod tests {
             })
     }
     #[test]
-    #[ignore = "Requires Orbit Link already on the connected Switch 2 SD card"]
+    #[ignore = "Requires Orbit already on the connected Switch 2 SD card"]
     fn physical_readback() -> Result<()> {
         let src = discover()?
             .into_iter()
@@ -1067,7 +1198,7 @@ mod tests {
             cancel: &stop,
             update: &|_| {},
         };
-        let path = vec!["switch".into(), "OrbitLink".into()];
+        let path = vec!["switch".into(), crate::companion::DIRECTORY.into()];
         let Output::Folder(f) = perform(
             src.clone(),
             Some(drive.clone()),
@@ -1080,8 +1211,8 @@ mod tests {
         let file = f
             .entries
             .into_iter()
-            .find(|e| e.name == "OrbitLink.nro")
-            .context("No Orbit Link")?;
+            .find(|e| e.name == "OrbitStorage.nro")
+            .context("No Orbit companion")?;
         let target = tempfile::tempdir()?;
         perform(
             src,
@@ -1090,13 +1221,11 @@ mod tests {
             &progress,
         )?;
         ensure!(
-            fs::read(target.path().join("OrbitLink.nro"))?
+            fs::read(target.path().join("OrbitStorage.nro"))?
                 == fs::read(
-                    std::env::var_os("ORBIT_LINK_EXPECTED")
+                    std::env::var_os("ORBIT_COMPANION_EXPECTED")
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from(
-                            "target/companions/OrbitLink-Switch2.nro"
-                        ))
+                        .unwrap_or_else(|| PathBuf::from("target/companions/Orbit-Switch2.nro"))
                 )?,
             "Unexpected file contents"
         );
@@ -1176,3 +1305,6 @@ fn connected_native_copy() -> Result<()> {
     drop(state);
     mount.unmount()
 }
+
+#[cfg(test)]
+mod quick_update_test;

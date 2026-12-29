@@ -1,13 +1,13 @@
 use crate::icons::glyph;
 use eframe::egui::*;
-pub const BG: Color32 = Color32::from_rgb(22, 24, 26);
-pub const CARD: Color32 = Color32::from_rgb(41, 43, 46);
-pub const SOFT: Color32 = Color32::from_rgb(34, 36, 39);
+pub const BG: Color32 = Color32::from_rgb(17, 22, 31);
+pub const CARD: Color32 = Color32::from_rgb(39, 48, 62);
+pub const SOFT: Color32 = Color32::from_rgb(31, 39, 52);
 pub const INK: Color32 = Color32::from_rgb(244, 245, 247);
-pub const MUTED: Color32 = Color32::from_rgb(194, 206, 218);
-pub const LINE: Color32 = Color32::from_rgb(68, 71, 77);
+pub const MUTED: Color32 = Color32::from_rgb(178, 191, 211);
+pub const LINE: Color32 = Color32::from_rgb(63, 76, 94);
 pub const OK: Color32 = Color32::from_rgb(102, 222, 169);
-pub const SKY: Color32 = Color32::from_rgb(89, 206, 249);
+pub const SKY: Color32 = Color32::from_rgb(108, 209, 255);
 pub const CORAL: Color32 = Color32::from_rgb(255, 134, 103);
 pub fn set_style(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
@@ -46,15 +46,20 @@ pub fn set_style(ctx: &Context) {
         s.text_styles.insert(TextStyle::Heading, bold(22.));
         s.text_styles.insert(TextStyle::Button, bold(14.));
         s.spacing.item_spacing = vec2(9., 10.);
-        s.spacing.button_padding = vec2(12., 8.);
+        s.spacing.button_padding = vec2(11., 7.);
+        s.spacing.interact_size.y = 26.;
+        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 75, 98);
+        s.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(54, 86, 115);
+        s.visuals.extreme_bg_color = BG;
+        s.visuals.faint_bg_color = Color32::from_white_alpha(6);
         s.visuals.window_fill = Color32::from_rgb(31, 33, 36);
         s.visuals.override_text_color = Some(INK);
-        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(54, 57, 61);
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(47, 58, 75);
         s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        s.visuals.widgets.inactive.corner_radius = 15.into();
-        s.visuals.widgets.hovered.corner_radius = 15.into();
-        s.visuals.widgets.active.corner_radius = 15.into();
-        s.visuals.selection.bg_fill = Color32::from_rgb(54, 92, 119);
+        s.visuals.widgets.inactive.corner_radius = 9.into();
+        s.visuals.widgets.hovered.corner_radius = 9.into();
+        s.visuals.widgets.active.corner_radius = 9.into();
+        s.visuals.selection.bg_fill = Color32::from_rgb(40, 94, 135);
         s.visuals.window_corner_radius = 18.into();
         s.visuals.hyperlink_color = SKY;
     });
@@ -132,31 +137,37 @@ pub fn command(ui: &Ui, rect: Rect, sym: &str, title: &str, info: &str) -> bool 
         "archive" => OK,
         _ => Color32::from_rgb(194, 206, 226),
     };
+    let compact = rect.height() < 46.;
     let center = pos2(rect.left() + 34., rect.center().y);
     p.circle_filled(
         center,
-        19.,
+        if compact { 15. } else { 19. },
         tint.gamma_multiply(if r.hovered() { 0.25 } else { 0.14 }),
     );
     icon(p, center, sym, 21., tint);
     txt(
         p,
-        pos2(rect.left() + 67., rect.center().y - 11.),
+        pos2(
+            rect.left() + 67.,
+            rect.center().y - if compact { 0. } else { 11. },
+        ),
         Align2::LEFT_CENTER,
         title,
         17.,
         INK,
         true,
     );
-    txt(
-        p,
-        pos2(rect.left() + 67., rect.center().y + 12.),
-        Align2::LEFT_CENTER,
-        info,
-        13.,
-        MUTED,
-        false,
-    );
+    if !compact {
+        txt(
+            p,
+            pos2(rect.left() + 67., rect.center().y + 12.),
+            Align2::LEFT_CENTER,
+            info,
+            13.,
+            MUTED,
+            false,
+        );
+    }
     icon(
         p,
         pos2(rect.right() - 22., rect.center().y),
@@ -214,6 +225,7 @@ pub fn outline(ui: &Ui, rect: Rect, title: &str, sym: &str) -> bool {
 pub fn note(ui: &mut Ui, t: impl Into<String>) {
     ui.label(RichText::new(t).color(MUTED).size(14.));
 }
+#[cfg(not(target_os = "macos"))]
 pub fn switch_row(ui: &mut Ui, label: &str, value: &mut bool) {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 32.));
     let mut response = hit(ui, rect, label);

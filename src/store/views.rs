@@ -1,3 +1,4 @@
+use super::actions::Offer;
 use super::*;
 use crate::library::units;
 const CATEGORIES: [&str; 12] = [
@@ -61,13 +62,49 @@ fn publisher(p: &Package) -> &str {
         &p.asset.author
     }
 }
-fn initial(p: &Package) -> String {
-    p.title
+fn initial(title: &str) -> String {
+    let letters: String = title
         .chars()
         .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_uppercase)
         .take(2)
-        .collect::<String>()
-        .to_uppercase()
+        .collect();
+    if letters.is_empty() {
+        "?".into()
+    } else {
+        letters
+    }
+}
+fn paint_app_icon(ui: &Ui, rect: Rect, title: &str, key: &str, handle: Option<&TextureHandle>) {
+    let radius = (rect.width() * 0.23) as u8;
+    if let Some(texture) = handle {
+        Image::new(texture).corner_radius(radius).paint_at(ui, rect);
+    } else {
+        let palette = [
+            0x4666bc, 0x14756c, 0xaa456e, 0x7950ad, 0x3069a0, 0xa65234, 0x31677c,
+        ];
+        let color = palette[key.bytes().map(usize::from).sum::<usize>() % palette.len()];
+        ui.painter().rect_filled(
+            rect,
+            radius,
+            Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8),
+        );
+        txt(
+            ui.painter(),
+            rect.center(),
+            Align2::CENTER_CENTER,
+            initial(title),
+            rect.width() * 0.35,
+            Color32::WHITE,
+            true,
+        );
+    }
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1_f32, Color32::from_white_alpha(34)),
+        StrokeKind::Inside,
+    );
 }
 fn pill(ui: &mut Ui, title: &str, on: bool) -> bool {
     ui.add(
@@ -87,6 +124,11 @@ fn pill(ui: &mut Ui, title: &str, on: bool) -> bool {
     .clicked()
 }
 impl Store {
+    pub(crate) fn show_usb_backups(&mut self) {
+        self.manage = false;
+        self.detail = None;
+        self.page = Page::Backups;
+    }
     pub(crate) fn scroll_key(&self) -> String {
         format!(
             "{:?}-{:?}-{}-{}-{}-{}-{}",
@@ -142,8 +184,16 @@ impl App {
             ui.heading("Homebrew");
             ui.add_space(6.);
         }
-        let queue = self.store.data.queue.len();
-        let pending = self.browser.waiting.is_some() || self.browser.verification.is_some();
+
+        if self.browser.verification.is_some() {
+            ui.label("Update results");
+            return;
+        }
+        if self.homebrew_busy() {
+            ui.label("Activity");
+            return;
+        }
+        let pending = self.browser.waiting.is_some();
         if !self.browser.busy && !pending {
             self.store.reviewing = None;
         }
@@ -151,6 +201,7 @@ impl App {
             ui.label("Review changes");
             return;
         }
+        let count = self.update_count();
         let mut selected = None;
         ui.spacing_mut().item_spacing.x = 3.;
         let available = ui.available_width() - 44.;
@@ -160,13 +211,13 @@ impl App {
             |ui| {
                 for (tab, label) in [
                     (Page::Discover, "Discover"),
-                    (Page::Library, "Library"),
+                    (Page::Library, "Installed"),
                     (Page::Updates, "Updates"),
                     (Page::Downloads, "Downloads"),
                     (Page::Backups, "Backups"),
                 ] {
-                    let label = if tab == Page::Downloads && queue > 0 {
-                        format!("{label}  {queue}")
+                    let label = if tab == Page::Updates && count > 0 {
+                        format!("{label}  {count}")
                     } else {
                         label.to_owned()
                     };
@@ -174,17 +225,24 @@ impl App {
                         selected = Some(tab);
                     }
                 }
-                if pill(ui, "Manage", self.store.manage) {
+                if !self.orbit_card()
+                    && !self.orbit_scan_busy()
+                    && pill(ui, "Advanced", self.store.manage)
+                {
                     self.store.manage = true;
                     self.store.reviewing = None;
                     self.browser.section = 0;
-                    if !self.browser.busy && !self.browser.drives.is_empty() {
+                    if !self.browser.busy
+                        && !self.browser.drives.is_empty()
+                        && self.live().is_none()
+                    {
                         self.load_panel();
                     }
                 }
             },
         );
         if let Some(tab) = selected {
+            self.store.receipt = None;
             self.store.page = tab;
             self.store.detail = None;
             self.store.manage = false;
@@ -196,11 +254,14 @@ impl App {
             }
         }
     }
-    fn live(&self) -> Option<&Listing> {
+    pub(crate) fn live(&self) -> Option<&Listing> {
         let list = self.browser.listing.as_ref()?;
         let drive = self.browser.drives.get(self.browser.active)?;
-        (list.drive.source == drive.source && list.drive.id == drive.id && list.installed.is_some())
-            .then_some(list)
+        (list.drive.source == drive.source
+            && list.drive.id == drive.id
+            && list.installed.is_some()
+            && self.orbit_ready(&drive.source))
+        .then_some(list)
     }
     pub(super) fn can_install(&self) -> bool {
         !self.browser.busy
@@ -208,13 +269,14 @@ impl App {
                 list.drive.writable
                     && match &list.drive.source {
                         Source::Local(_) => self.prefs.model == Generation::Two,
+                        Source::Orbit(_) => list.drive.is_sd() && !self.bench.transferring(),
                         Source::Usb { product, .. } => {
-                            product.contains("Switch 2") && list.drive.is_sd()
+                            product == "Nintendo Switch 2" && list.drive.is_sd()
                         }
                     }
             })
     }
-    fn installed(&self) -> &[Installed] {
+    pub(crate) fn installed(&self) -> &[Installed] {
         self.live()
             .and_then(|l| l.installed.as_deref())
             .or_else(|| {
@@ -226,7 +288,104 @@ impl App {
             })
             .unwrap_or_default()
     }
+    pub(crate) fn homebrew_busy(&self) -> bool {
+        self.browser.busy
+            && (matches!(self.browser.active_job, Some((_, Task::Manage(..))))
+                || self.store.reviewing.is_some()
+                || self.store.applying.is_some())
+    }
+    fn store_source(&mut self, ui: &mut Ui) {
+        if self.browser.busy || self.browser.mounting {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.strong(if self.orbit_scan_busy() {
+                    "Scanning Orbit USB-C…"
+                } else {
+                    "Checking microSD…"
+                });
+                if self.orbit_scan_busy()
+                    && self.browser.can_stop
+                    && ui.small_button("Stop scan").clicked()
+                {
+                    self.browser
+                        .stop
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                note(ui, brief(&self.browser.status, 86));
+            });
+        } else if let Some(list) = self.live() {
+            let target = list.drive.source.label();
+            let writable = self.can_install();
+            ui.horizontal_wrapped(|ui| {
+                if writable {
+                    ui.colored_label(OK, "Connected");
+                } else {
+                    ui.colored_label(CORAL, "View only");
+                }
+                ui.label(brief(&target, 65)).on_hover_text(&target);
+                if (self.store.detail.is_some()
+                    || !matches!(self.store.page, Page::Library | Page::Updates))
+                    && ui.button("Rescan").clicked()
+                {
+                    self.run(Task::Inventory(vec![]));
+                }
+                self.usb_card_button(ui);
+                if ui.button("Change card…").clicked() {
+                    self.open_card();
+                }
+            });
+            if self.orbit_card() {
+                ui.small("Previous versions are also kept on the microSD.");
+            } else if !writable {
+                note(
+                    ui,
+                    "Choose a writable Switch 2 microSD to install apps and updates.",
+                );
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                self.usb_card_button(ui);
+                if primary(ui, "Open microSD…") {
+                    self.open_card();
+                }
+                self.sources(ui);
+                self.recent_folders(ui);
+                if !self.browser.drives.is_empty() && ui.button("Retry scan").clicked() {
+                    self.run(Task::Inventory(vec![]));
+                }
+            });
+            if self.browser.failed_probe.is_some() && !self.browser.status.is_empty() {
+                ui.colored_label(
+                    CORAL,
+                    format!("Could not open storage · {}", self.browser.status),
+                );
+            }
+            if self.bench.homebrew_token().is_some() {
+                note(
+                    ui,
+                    "Orbit USB-C is connected. Scan the Switch 2 microSD to check for updates.",
+                );
+            } else if self.bench.can_share_files() {
+                note(
+                    ui,
+                    "Homebrew needs full card access through Orbit Combo 2, MTP or a mounted microSD.",
+                );
+            } else {
+                note(
+                    ui,
+                    "Choose the card or its switch folder, or connect with MTP. Orbit checks the card before installing.",
+                );
+            }
+        }
+        ui.separator();
+    }
     pub(crate) fn store_page(&mut self, ui: &mut Ui) {
+        if self.store.checking_downloads {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                note(ui, "Checking saved downloads…");
+            });
+        }
         if self.store.saved_error {
             ui.colored_label(
                 CORAL,
@@ -238,7 +397,7 @@ impl App {
                 if image_button(ui, "x", "Dismiss store notice") {
                     self.store.message.clear();
                 }
-                note(ui, brief(&self.store.message, 125));
+                ui.label(&self.store.message);
             });
         }
         if self.store.active.is_some() {
@@ -252,16 +411,20 @@ impl App {
                 }
             });
         }
-        if self.store.prompt
-            && self.store.page != Page::Downloads
-            && ui
-                .button("Card detected · Review queued downloads")
-                .clicked()
-        {
-            self.store.page = Page::Downloads;
-            self.store.detail = None;
-            self.store.prompt = false;
+        if let Some(receipt) = self.store.receipt.clone() {
+            ui.horizontal_wrapped(|ui| {
+                if image_button(ui, "x", "Dismiss installation result") {
+                    self.store.receipt = None;
+                }
+                ui.strong(receipt);
+                if self.store.page != Page::Backups && ui.link("Backups").clicked() {
+                    self.store.detail = None;
+                    self.store.page = Page::Backups;
+                    self.refresh_backups();
+                }
+            });
         }
+        self.store_source(ui);
         let packages = self
             .browser
             .catalog
@@ -286,34 +449,74 @@ impl App {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let radius = (rect.width() * 0.23) as u8;
-        if let Some(handle) = self.artwork(&p.asset.icon, false) {
-            Image::new(&handle).corner_radius(radius).paint_at(ui, rect);
-        } else {
-            let c = [
-                0x4666bc, 0x16867c, 0xb45177, 0x8359ba, 0x3069a0, 0xb4603d, 0x35768b,
-            ][p.id().bytes().map(usize::from).sum::<usize>() % 7];
-            ui.painter().rect_filled(
-                rect,
-                radius,
-                Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8),
-            );
-            txt(
-                ui.painter(),
-                rect.center(),
-                Align2::CENTER_CENTER,
-                initial(p),
-                rect.width() * 0.35,
-                INK,
-                true,
-            );
+        let handle = self.artwork(&p.asset.icon, false);
+        paint_app_icon(ui, rect, p.title, p.id(), handle.as_ref());
+    }
+    // Some homebrew packages ship the same default icon. Keep it recognizable
+    // but add initials to distinguish those rows within the current scan.
+    fn repeated_icon(&self, app: &Installed) -> bool {
+        if self.live().is_some() {
+            return app.icon.as_ref().is_some_and(|pixels| {
+                self.installed()
+                    .iter()
+                    .any(|other| other.path != app.path && other.icon.as_ref() == Some(pixels))
+            });
         }
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1_f32, Color32::from_white_alpha(34)),
-            StrokeKind::Inside,
-        );
+        let Some(profile) = self.store.data.profiles.get(self.store.data.selected) else {
+            return false;
+        };
+        profile.thumbnails.get(&app.path).is_some_and(|icon| {
+            profile
+                .thumbnails
+                .iter()
+                .any(|(path, other)| path != &app.path && icon == other)
+        })
+    }
+    fn installed_icon(&mut self, ui: &Ui, rect: Rect, app: &Installed, pkg: Option<&Package>) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        // An SD path alone cannot distinguish two cards. Use live textures
+        // only with the current scan, and saved thumbnails only for its profile.
+        let embedded = if self.live().is_some() {
+            self.browser.icons.get(&app.path).cloned()
+        } else {
+            self.store
+                .data
+                .profiles
+                .get(self.store.data.selected)
+                .and_then(|profile| profile.thumbnails.get(&app.path))
+                .and_then(|icon| self.store.art.saved_icon(ui.ctx(), icon))
+        };
+        if embedded.is_none()
+            && let Some(p) = pkg
+        {
+            self.app_icon(ui, p, rect);
+        } else {
+            paint_app_icon(ui, rect, &app.title, &app.path, embedded.as_ref());
+            if embedded.is_some() && self.repeated_icon(app) {
+                let tag = Rect::from_min_size(rect.right_bottom() - vec2(23., 15.), vec2(25., 17.));
+                let colors = [0x275eac, 0x7451b2, 0x13756c, 0x914070, 0x994627];
+                let idx = app
+                    .title
+                    .bytes()
+                    .fold(0usize, |v, b| v.wrapping_mul(31).wrapping_add(b as usize))
+                    % colors.len();
+                let c = colors[idx];
+                let fill = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+                ui.painter().rect_filled(tag.expand(1.5), 6, BG);
+                ui.painter().rect_filled(tag, 5, fill);
+                txt(
+                    ui.painter(),
+                    tag.center(),
+                    Align2::CENTER_CENTER,
+                    initial(&app.title),
+                    10.5,
+                    Color32::WHITE,
+                    true,
+                );
+            }
+        }
     }
     fn feature(&mut self, ui: &mut Ui, p: &Package, second: bool) {
         let (r, response) =
@@ -416,10 +619,17 @@ impl App {
         if !ui.is_rect_visible(r) {
             return;
         }
-        let action = Rect::from_center_size(pos2(r.right() - 33., r.center().y), vec2(61., 28.));
+        let action = Rect::from_center_size(pos2(r.right() - 40., r.center().y), vec2(76., 28.));
         let body = Rect::from_min_max(r.min, pos2(action.left() - 3., r.bottom()));
         let pressed = hit(ui, body, &format!("View {} {}", p.title, p.id()));
-        let get = hit(ui, action, &format!("Get {}", p.id()));
+        let offer = self.offer(p);
+        let action_label = offer.label(self.quick_ready());
+        let label = action_label.unwrap_or(if offer == Offer::Current {
+            "Installed"
+        } else {
+            "Details"
+        });
+        let get = hit(ui, action, &format!("{label} {}", p.id()));
         let a = Rect::from_min_size(pos2(r.left() + 2., r.center().y - 27.), Vec2::splat(54.));
         let paint = ui.painter();
         if pressed.hovered() {
@@ -466,19 +676,6 @@ impl App {
             MUTED,
             false,
         );
-        let queued = self.store.data.queue.contains_key(p.id());
-        let installed = self.installed().iter().any(|a| p.matches(a));
-        let label = if queued {
-            "Queued"
-        } else if installed {
-            "Library"
-        } else if p.cached() {
-            "Saved"
-        } else if !p.downloadable() {
-            "View"
-        } else {
-            "Get"
-        };
         paint.rect_filled(
             action,
             14,
@@ -494,8 +691,8 @@ impl App {
             true,
         );
         paint.hline(x..=r.right(), r.bottom(), Stroke::new(1_f32, LINE));
-        if get.clicked() && label == "Get" {
-            self.download(p, false);
+        if get.clicked() && action_label.is_some() {
+            self.run_offer(p);
         } else if pressed.clicked() || get.clicked() {
             self.store.detail = Some(p.id().into());
         }
@@ -655,29 +852,39 @@ impl App {
                         date(p.asset.published)
                     ),
                 );
+                let offer = self.offer(p);
                 ui.horizontal_wrapped(|ui| {
-                    if p.downloadable() {
-                        if primary(
-                            ui,
-                            if p.cached() {
-                                "Verify download"
-                            } else {
-                                "Get on Mac"
-                            },
-                        ) {
-                            self.download(p, false);
-                        }
-                        if let Some(hash) = self.store.data.queue.get(p.id()) {
-                            if hash != &p.asset.sha256 {
-                                if ui.button("Replace queued version").clicked() {
-                                    self.download(p, true);
-                                }
-                            } else if ui.button("Remove from queue").clicked() {
-                                self.store.data.queue.remove(p.id());
-                                self.store.save();
+                    self.release_button(ui, p, &offer);
+                    if p.downloadable() && !offer.upgrade() {
+                        let saved = self
+                            .store
+                            .data
+                            .downloads
+                            .get(p.id())
+                            .is_some_and(|d| d.sha == p.asset.sha256 && d.file().is_some());
+                        if saved {
+                            if ui.button("Show download").clicked() {
+                                self.store.page = Page::Downloads;
+                                self.store.detail = None;
                             }
-                        } else if p.available() && ui.button("Queue for install").clicked() {
-                            self.download(p, true);
+                        } else if self
+                            .store
+                            .active
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == p.id())
+                            || self.store.waiting.iter().any(|q| q.id() == p.id())
+                        {
+                            note(ui, "Saving…");
+                        } else if ui
+                            .button(if cfg!(target_os = "macos") {
+                                "Save to Mac"
+                            } else {
+                                "Save to computer"
+                            })
+                            .on_hover_text("Keep a verified copy in Downloads for later use")
+                            .clicked()
+                        {
+                            self.download(p);
                         }
                     }
                     let star = self.store.data.stars.contains(p.id());
@@ -697,6 +904,18 @@ impl App {
         });
         ui.add_space(12.);
         ui.separator();
+        match self.offer(p) {
+            Offer::Manual(why) => note(ui, why),
+            Offer::Update(_) => note(
+                ui,
+                "Update replaces the app and keeps a backup. Settings, plugins and other files stay in place.",
+            ),
+            Offer::Install if !p.components().is_empty() => note(
+                ui,
+                "This bundle includes multiple files. Review each destination before installing.",
+            ),
+            _ => {}
+        }
         ui.label(&p.asset.description);
         ui.horizontal_wrapped(|ui| {
             ui.hyperlink_to("Developer website ↗", p.website());
@@ -711,18 +930,6 @@ impl App {
         ui.heading("Installation");
         ui.label(p.compatibility());
         note(ui, p.details());
-        if p.available() {
-            if self.can_install() {
-                if primary(ui, "Review on connected card…") {
-                    self.review_store(p);
-                }
-            } else {
-                note(
-                    ui,
-                    "Connect a writable Switch 2 microSD to review installation. Queued apps wait for your approval.",
-                );
-            }
-        }
         ui.collapsing("Release file", |ui| {
             ui.label(&p.asset.asset);
             ui.label(format!("SHA-256  {}", p.asset.sha256));
@@ -772,27 +979,16 @@ impl App {
     fn store_library(&mut self, ui: &mut Ui, packages: &[Package]) {
         let updates = self.store.page == Page::Updates;
         let live = self.live().is_some();
-        ui.heading(if updates { "Updates" } else { "My Library" });
-        if live {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "Connected · {}",
-                    self.live().unwrap().drive.source.label()
-                ));
-                if ui.button("Manage files…").clicked() {
-                    self.store.manage = true;
-                    self.browser.section = if updates { 2 } else { 0 };
-                }
-                if !self.browser.busy && ui.button("Scan again").clicked() {
-                    self.load_panel();
-                }
-            });
-        } else {
+        ui.heading(if updates { "Updates" } else { "Installed apps" });
+        if self.browser.busy {
+            return;
+        }
+        if !live {
             let d = &mut self.store.data;
             if d.profiles.is_empty() {
                 note(
                     ui,
-                    "Connect your Switch or open a microSD in Manage to save your first library.",
+                    "Open a microSD above to scan your installed apps. You can browse Discover while disconnected.",
                 );
                 return;
             }
@@ -818,7 +1014,7 @@ impl App {
             note(
                 ui,
                 format!(
-                    "Saved {} · Results reflect the last scan. Reconnect to verify changes.",
+                    "Saved scan from {} · Reconnect this card to update apps.",
                     date(s.data.profiles[i].date)
                 ),
             );
@@ -837,11 +1033,14 @@ impl App {
                     if ui.button("Keep a copy").clicked() {
                         let p = &s.data.profiles[i];
                         s.data.profiles.push(Profile {
+                            generation: p.generation,
                             name: format!("{} copy", p.name),
                             key: String::new(),
                             date: p.date,
                             apps: p.apps.clone(),
+                            thumbnails: p.thumbnails.clone(),
                         });
+                        s.data.limit_thumbnails();
                         s.save();
                     }
                     if ui
@@ -862,145 +1061,298 @@ impl App {
                 });
             });
         }
-        if updates && !self.browser.fetching && ui.button("Refresh releases").clicked() {
-            self.refresh_store();
+        let generation = if let Some(list) = self.live() {
+            list.drive.source.generation()
+        } else {
+            self.store
+                .data
+                .profiles
+                .get(self.store.data.selected)
+                .and_then(|p| p.generation)
+        };
+        let packages = if generation == Some(Generation::Switch)
+            || (live && generation.is_none() && self.prefs.model == Generation::Switch)
+        {
+            if updates {
+                note(
+                    ui,
+                    "The update catalog contains Switch 2 builds. Use Advanced to add an original Switch NRO.",
+                );
+                return;
+            }
+            &[][..]
+        } else {
+            packages
+        };
+        let apps = self.installed().to_vec();
+        if apps.is_empty() {
+            note(ui, "No apps found in this scan.");
+            return;
         }
-        let mut count = 0;
-        for app in self.installed().to_vec() {
-            let candidate = packages
+        let mut rows: Vec<_> = apps
+            .iter()
+            .map(|app| {
+                let pkg = updates::matching(packages, app);
+                let offer = pkg.map(|p| actions::decide(packages, &apps, p));
+                (app, pkg, offer)
+            })
+            .collect();
+        rows.sort_by_cached_key(|(app, _, offer)| {
+            (
+                match offer {
+                    Some(Offer::Update(_)) => 0,
+                    _ => 2,
+                },
+                app.title.to_lowercase(),
+            )
+        });
+        let mut shown = 0;
+        for (app, pkg, offer) in &rows {
+            if updates && !offer.as_ref().is_some_and(Offer::upgrade) {
+                continue;
+            }
+            self.installed_row(ui, app, *pkg, offer.as_ref());
+            shown += 1;
+        }
+        if updates {
+            let other = rows
                 .iter()
-                .find(|p| p.executable_sha256.is_some() && p.executable_sha256 == app.checksum)
-                .or_else(|| packages.iter().find(|p| p.matches(&app)));
-            let status = candidate.map_or("Local app", |p| p.status(&app));
-            if updates && (candidate.is_none() || status == "Up to date") {
+                .filter(|(_, _, o)| matches!(o, Some(Offer::Manual(_)) | None))
+                .count();
+            if shown == 0 && !self.browser.fetching {
+                if other == 0 {
+                    ui.colored_label(
+                        OK,
+                        if live {
+                            "All matched apps are up to date."
+                        } else {
+                            "No updates found in the saved scan."
+                        },
+                    );
+                } else {
+                    ui.strong("No verified updates available.");
+                }
+            }
+            if other > 0 {
+                ui.add_space(12.);
+                ui.collapsing(format!("Other installed builds ({other})"), |ui| {
+                    note(
+                        ui,
+                        "Orbit couldn’t confirm a newer compatible release for these apps.",
+                    );
+                    for (app, pkg, offer) in &rows {
+                        if matches!(offer, Some(Offer::Manual(_)) | None) {
+                            self.installed_row(ui, app, *pkg, offer.as_ref());
+                        }
+                    }
+                });
+            }
+        }
+    }
+    fn installed_row(
+        &mut self,
+        ui: &mut Ui,
+        app: &Installed,
+        pkg: Option<&Package>,
+        offer: Option<&Offer>,
+    ) {
+        ui.separator();
+        ui.push_id(&app.path, |ui| {
+            ui.horizontal(|ui| {
+                let (r, icon) = ui.allocate_exact_size(Vec2::splat(48.), Sense::hover());
+                self.installed_icon(ui, r, app, pkg);
+                icon.on_hover_text(&app.path);
+                ui.add_space(4.);
+                let width = (ui.available_width() - 110.).max(100.);
+                ui.allocate_ui_with_layout(vec2(width, 48.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(width);
+                    if self.store.page == Page::Updates {
+                        ui.add_space(3.);
+                    }
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.spacing_mut().interact_size.y = 20.;
+                    if let Some(p) = pkg {
+                        if ui
+                            .link(RichText::new(p.title).font(bold(16.)))
+                            .on_hover_text(&app.path)
+                            .clicked()
+                        {
+                            self.store.detail = Some(p.id().into());
+                        }
+                    } else {
+                        ui.add(Label::new(RichText::new(&app.title).font(bold(16.))).truncate())
+                            .on_hover_text(&app.path);
+                    }
+                    let version = if app.version.is_empty() {
+                        "Unknown version"
+                    } else {
+                        &app.version
+                    };
+                    let detail = match (offer, pkg) {
+                        (Some(Offer::Update(_)), Some(p)) => format!("{version}  →  {}", p.version),
+                        (Some(Offer::Manual(why)), _) => format!("{version}  ·  {why}"),
+                        (None, _) => format!("{version}  ·  Local app"),
+                        _ => version.to_owned(),
+                    };
+                    ui.add(Label::new(RichText::new(&detail).size(13.).color(MUTED)).truncate())
+                        .on_hover_text(&detail);
+                    if self.store.page != Page::Updates {
+                        ui.add(
+                            Label::new(RichText::new(&app.path).small().color(MUTED)).truncate(),
+                        )
+                        .on_hover_text(&app.path);
+                    }
+                });
+                if let (Some(p), Some(offer)) = (pkg, offer) {
+                    self.release_button(ui, p, offer);
+                }
+            })
+        });
+    }
+    fn downloads(&mut self, ui: &mut Ui, packages: &[Package]) {
+        ui.heading("Downloads");
+        note(
+            ui,
+            if cfg!(target_os = "macos") {
+                "Files saved on this Mac. Choose an app to install it on the connected card."
+            } else {
+                "Files saved on this computer. Choose an app to install it on the connected card."
+            },
+        );
+        let data = &self.store.data;
+        let ids: BTreeSet<_> = data
+            .queue
+            .keys()
+            .chain(data.downloads.keys())
+            .cloned()
+            .collect();
+        let mut count = 0;
+        for id in ids {
+            let saved = self.store.data.queue.get(&id).cloned();
+            let entry = self
+                .store
+                .data
+                .downloads
+                .get(&id)
+                .cloned()
+                .and_then(|d| d.file().map(|f| (d, f)));
+            if entry.is_none() && saved.is_none() {
                 continue;
             }
             count += 1;
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if let Some(p) = candidate {
-                    let r = ui.allocate_exact_size(vec2(44., 44.), Sense::hover()).0;
-                    self.app_icon(ui, p, r);
-                    if ui.link(p.title).clicked() {
-                        self.store.detail = Some(p.id().into());
-                    }
-                    ui.label(format!("{}  →  {}   ·   {status}", app.version, p.version));
-                } else {
-                    ui.strong(&app.title);
-                    ui.label(&app.version);
-                }
+            let pkg = packages.iter().find(|p| p.id() == id);
+            let matched = pkg.is_some_and(|p| {
+                saved.as_ref() == Some(&p.asset.sha256) && self.offer(p) == Offer::Current
             });
-            note(ui, app.path);
-        }
-        if count == 0 {
-            note(
-                ui,
-                if updates {
-                    "No matching releases to review."
-                } else {
-                    "No apps in this scan."
-                },
-            );
-        }
-    }
-    fn downloads(&mut self, ui: &mut Ui, packages: &[Package]) {
-        self.store.prompt = false;
-        ui.heading("Install queue");
-        note(
-            ui,
-            "Review each installation on a connected card. Orbit checks the file again before writing.",
-        );
-        if self.store.data.queue.is_empty() {
-            note(
-                ui,
-                "Choose Queue for install on an app page to save it here.",
-            );
-        }
-        for (id, hash) in self.store.data.queue.clone() {
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if let Some(p) = packages.iter().find(|p| p.id() == id) {
-                    if ui.link(p.title).clicked() {
-                        self.store.detail = Some(id.clone());
-                    }
-                    if hash != p.asset.sha256 {
-                        ui.colored_label(CORAL, "Release changed · Open app to review");
-                    } else if !p.cached() {
-                        if ui.button("Download").clicked() {
-                            self.download(p, false);
-                        }
-                    } else if !p.available() {
-                        ui.label("Manual review required");
-                    } else if self.can_install() {
-                        if primary(ui, "Review & install…") {
-                            self.review_store(p);
+            ui.push_id(&id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(p) = pkg {
+                        if ui.link(RichText::new(p.title).font(bold(15.))).clicked() {
+                            self.store.detail = Some(id.clone());
                         }
                     } else {
-                        note(ui, "On Mac · Waiting for card");
+                        ui.strong(entry.as_ref().map_or(id.as_str(), |(d, _)| &d.title));
                     }
-                } else {
-                    ui.label(&id);
-                }
-                if ui.button("Remove").clicked() {
-                    self.store.data.queue.remove(&id);
-                    self.store.waiting.retain(|p| p.id() != id);
-                    self.store.save();
-                }
-            });
-        }
-        ui.add_space(18.);
-        ui.heading("On This Mac");
-        let mut count = 0;
-        for (id, entry) in self.store.data.downloads.clone() {
-            let Some(file) = entry.file() else { continue };
-            count += 1;
-            ui.horizontal_wrapped(|ui| {
-                if ui.link(&entry.title).clicked() {
-                    self.store.detail = Some(id.clone());
-                }
-                note(ui, format!("{} · {}", entry.version, entry.filename));
-                if ui.button("Save As…").clicked()
-                    && let Some(dest) = rfd::FileDialog::new()
-                        .set_file_name(
-                            std::path::Path::new(&entry.filename)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy(),
-                        )
-                        .save_file()
-                {
-                    let sha = entry.sha.clone();
-                    self.background(move || {
-                        Message::Store(Event::Notice(match export(file.clone(), dest, &sha) {
-                            Ok(()) => "Saved verified file".into(),
-                            Err(e) => format!("Could not export · {e}"),
-                        }))
-                    });
-                } else if ui.button("Delete download").clicked() {
-                    match fs::remove_file(file) {
-                        Ok(()) => {
-                            self.store.data.downloads.remove(&id);
+                    if let Some((d, _)) = &entry {
+                        note(ui, format!("{} · {}", d.version, d.filename));
+                    }
+                    if let Some(p) = pkg {
+                        let offer = self.offer(p);
+                        if offer.upgrade() {
+                            note(ui, format!("Latest · {}", p.version));
+                            self.release_button(ui, p, &offer);
+                        } else if saved.as_ref().is_some_and(|s| s != &p.asset.sha256)
+                            || entry.as_ref().is_some_and(|(d, _)| d.sha != p.asset.sha256)
+                        {
+                            if self.offer(p) == Offer::Current {
+                                note(
+                                    ui,
+                                    if self.live().is_some() {
+                                        "Latest version installed"
+                                    } else {
+                                        "Latest version matches saved scan"
+                                    },
+                                );
+                            } else {
+                                note(ui, "Release changed");
+                            }
+                            if ui.button("View latest").clicked() {
+                                self.store.detail = Some(id.clone());
+                            }
+                        } else {
+                            self.release_button(ui, p, &offer);
+                            if let Offer::Manual(why) = offer {
+                                note(ui, why);
+                            }
+                        }
+                    } else {
+                        note(ui, "No current catalog entry");
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if saved.is_some() {
+                        if !matched {
+                            note(ui, "Saved for later");
+                        }
+                        if ui
+                            .small_button("Dismiss")
+                            .on_hover_text("Keep the downloaded file and remove the reminder")
+                            .clicked()
+                        {
+                            self.store.data.queue.remove(&id);
                             self.store.save();
                         }
-                        Err(e) => self.store.message = e.to_string(),
                     }
-                }
+                    if let Some((entry, file)) = entry {
+                        if ui.button("Save As…").clicked()
+                            && let Some(dest) = rfd::FileDialog::new()
+                                .set_file_name(
+                                    std::path::Path::new(&entry.filename)
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                )
+                                .save_file()
+                        {
+                            self.background(move || {
+                                Message::Store(Event::Notice(
+                                    match export(file, dest, &entry.sha) {
+                                        Ok(()) => "Saved verified file".into(),
+                                        Err(e) => format!("Could not export · {e}"),
+                                    },
+                                ))
+                            });
+                        } else if ui.button("Delete download").clicked() {
+                            match fs::remove_file(file) {
+                                Ok(()) => {
+                                    self.store.data.downloads.remove(&id);
+                                    self.store.save();
+                                }
+                                Err(e) => self.store.message = e.to_string(),
+                            }
+                        }
+                    }
+                });
             });
-            ui.separator();
         }
         if count == 0 {
-            note(ui, "Downloads appear here after verification.");
+            note(ui, "Open an app in Discover to save a copy here.");
         }
     }
     fn store_backups(&mut self, ui: &mut Ui) {
-        ui.heading("Backups on This Mac");
-        if self.can_install() && ui.button("Manage and restore…").clicked() {
+        ui.heading("Homebrew backups");
+        if !self.orbit_card() && self.can_install() && ui.button("Restore backup…").clicked() {
             self.store.manage = true;
             self.browser.section = 3;
         }
         note(
             ui,
-            "Restore from Manage after connecting the matching card.",
+            if self.orbit_card() {
+                "To restore an older backup, use Advanced with MTP or a mounted card."
+            } else {
+                "Choose the original card to restore a backup in Advanced."
+            },
         );
         ui.heading("Apps");
         match &self.browser.history {
@@ -1064,6 +1416,29 @@ mod tests {
         assert_eq!(date(1709164800), "Feb 29, 2024");
     }
     #[test]
+    fn separate_usb_libraries_with_the_same_pid() {
+        let mut data = Saved::default();
+        for product in ["Nintendo Switch", "Nintendo Switch 2"] {
+            let drive = Drive {
+                source: Source::Usb {
+                    location: 1,
+                    pid: 0x201d,
+                    product: product.into(),
+                },
+                title: "SD Card".into(),
+                capacity: 100,
+                free: 50,
+                writable: true,
+                id: 1,
+            };
+            data.remember(&drive, &[]);
+        }
+        let saved: Saved = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(saved.profiles.len(), 2);
+        assert_eq!(saved.profiles[0].generation, Some(Generation::Switch));
+        assert_eq!(saved.profiles[1].generation, Some(Generation::Two));
+    }
+    #[test]
     fn saved_inventory_and_queue() {
         let mut data = Saved::default();
         let mut drive = Drive {
@@ -1091,6 +1466,79 @@ mod tests {
         assert_eq!(saved.profiles[0].apps[0].checksum, Some("a".repeat(64)));
         assert_eq!(saved.queue["sample"], "b".repeat(64));
     }
+    #[test]
+    fn saved_scans_keep_their_own_local_icons() {
+        let mut saved = Saved::default();
+        let mut drive = Drive {
+            source: Source::Local("card-a".into()),
+            id: 0,
+            title: "SD".into(),
+            capacity: 50,
+            free: 20,
+            writable: true,
+        };
+        let mut app = Installed {
+            title: "Local Test".into(),
+            path: "/switch/app.nro".into(),
+            version: "1".into(),
+            size: 32,
+            checksum: None,
+            icon: Some([240, 45, 20, 255u8].repeat(72 * 72).into()),
+        };
+        saved.remember(&drive, std::slice::from_ref(&app));
+        drive.source = Source::Local("card-b".into());
+        app.icon = Some([15, 83, 240, 255u8].repeat(72 * 72).into());
+        saved.remember(&drive, std::slice::from_ref(&app));
+        let mut json = serde_json::to_value(&saved).unwrap();
+        let decoded: Saved = serde_json::from_value(json.clone()).unwrap();
+        let a = &decoded.profiles[0].thumbnails[&app.path];
+        let b = &decoded.profiles[1].thumbnails[&app.path];
+        assert_ne!(a, b);
+        let mut art = art::Art::default();
+        let ctx = Context::default();
+        let tex_a = art.saved_icon(&ctx, a).unwrap();
+        let tex_b = art.saved_icon(&ctx, b).unwrap();
+        assert_ne!(tex_a.id(), tex_b.id());
+        assert_eq!(tex_a.id(), art.saved_icon(&ctx, a).unwrap().id());
+        assert!(art.saved_icon(&ctx, "broken").is_none());
+        json["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("thumbnails");
+        let old: Saved = serde_json::from_value(json).unwrap();
+        assert!(old.profiles[0].thumbnails.is_empty());
+    }
+
+    #[test]
+    fn row_icon_paints_the_thumbnail_or_a_legible_monogram() {
+        let ctx = Context::default();
+        crate::ui::set_style(&ctx);
+        let texture = ctx.load_texture(
+            "NRO",
+            ColorImage::filled([72, 72], Color32::RED),
+            TextureOptions::LINEAR,
+        );
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let r = ui.allocate_exact_size(Vec2::splat(48.), Sense::hover()).0;
+                paint_app_icon(ui, r, "Akira", "a", Some(&texture));
+                let r = ui.allocate_exact_size(Vec2::splat(48.), Sense::hover()).0;
+                paint_app_icon(ui, r, "Local app", "b", None);
+            });
+        });
+        assert!(
+            out.shapes
+                .iter()
+                .any(|c| c.shape.texture_id() == texture.id())
+        );
+        assert!(
+            out.shapes
+                .iter()
+                .any(|c| matches!(&c.shape,Shape::Text(t) if t.galley.text()=="LO"))
+        );
+        assert_eq!(initial("..."), "?");
+    }
+
     #[test]
     fn export_checks_digest_before_saving() {
         let dir = tempfile::tempdir().unwrap();

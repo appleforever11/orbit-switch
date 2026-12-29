@@ -1,7 +1,8 @@
 //! HID and USB report loop. Display and storage are owned by this thread.
 use crate::{
     MODEL,
-    screen::{self, Connection, H, State, Surface, W},
+    capture::capture,
+    screen::{Connection, H, State, Surface, W},
 };
 use core::{
     ffi::{c_char, c_void},
@@ -53,10 +54,6 @@ unsafe extern "C" {
     fn framebufferBegin(fb: *mut Framebuffer, stride: *mut u32) -> *mut u8;
     fn framebufferEnd(fb: *mut Framebuffer);
     fn appletSetScreenShotPermission(permission: u32) -> u32;
-    fn open(path: *const c_char, flags: i32, ...) -> i32;
-    fn close(fd: i32) -> i32;
-    fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
-    fn unlink(path: *const c_char) -> i32;
     fn padConfigureInput(players: u32, style: u32);
     fn padInitializeWithMask(pad: *mut Pad, mask: u64);
     fn padUpdate(pad: *mut Pad);
@@ -74,36 +71,6 @@ unsafe extern "C" {
     fn usbCommsGetWriteCompletionEvent(index: u32) -> *mut c_void;
     fn usbCommsGetWriteResult(urb: u32, bytes: *mut u32, index: u32) -> u32;
     fn eventWait(ev: *mut c_void, timeout: u64) -> u32;
-}
-// SD is mounted by the SDK's default app initialization. Create new files
-// exclusively, even if the user has renamed or copied a previous screenshot.
-fn capture(data: &[u8], stride: usize) -> bool {
-    #[cfg(feature = "preview")]
-    let mut path = *b"sdmc:/switch/OrbitLinkPreview/OrbitLink-00.bmp\0";
-    #[cfg(not(feature = "preview"))]
-    let mut path = *b"sdmc:/switch/OrbitLink-00.bmp\0";
-    for i in 0..100 {
-        let n = path.len() - 7;
-        path[n] = b'0' + i / 10;
-        path[n + 1] = b'0' + i % 10;
-        // SAFETY: NUL-terminated path and open flags from devkitA64 newlib
-        // (O_WRONLY | O_CREAT | O_EXCL). The descriptor is local to this call.
-        unsafe {
-            let fd = open(path.as_ptr().cast(), 0xa01, 0o600);
-            if fd < 0 {
-                continue;
-            }
-            let ok = screen::bmp(data, stride, |b| {
-                write(fd, b.as_ptr(), b.len()) == b.len() as isize
-            });
-            if close(fd) == 0 && ok {
-                return true;
-            }
-            unlink(path.as_ptr().cast());
-            break;
-        }
-    }
-    false
 }
 fn draw(fb: &mut Framebuffer, state: State, save: bool) -> bool {
     // SAFETY: the SDK owns the linear buffer until framebufferEnd. Use its

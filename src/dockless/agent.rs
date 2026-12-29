@@ -10,7 +10,7 @@ pub(super) const EXTENDED: u32 = 32;
 pub(super) const RECORD: u32 = 64;
 pub(super) const AUDIO: u32 = 128;
 pub(super) const CONFIG: u32 = 256;
-const LABELS: [(u32, &str); 9] = [
+pub(super) const LABELS: [(u32, &str); 9] = [
     (AUDIO, "Capture game audio"),
     (CONFIG, "Change video mode"),
     (VIEW, "View screen & OCR"),
@@ -24,15 +24,18 @@ const LABELS: [(u32, &str); 9] = [
 #[derive(Default)]
 pub(super) struct Access {
     pub(super) mask: u32,
-    epoch: u64,
-    baseline: Option<Arc<image::RgbImage>>,
+    pub(super) epoch: u64,
+    baseline: std::collections::HashMap<u64, Arc<image::RgbImage>>,
     last: String,
 }
 impl Access {
     pub(super) fn revoke(&mut self) {
         self.mask = 0;
         self.epoch += 1;
-        self.baseline = None;
+        self.baseline.clear();
+    }
+    pub(super) fn remove_baseline(&mut self, id: u32) {
+        self.baseline.remove(&u64::from(id));
     }
     pub(super) fn names(&self) -> Vec<&'static str> {
         LABELS
@@ -48,13 +51,13 @@ impl Access {
 }
 pub(super) fn controls(ui: &mut Ui, state: &mut State) {
     ui.horizontal_wrapped(|ui| {
-        ui.strong("Agent permissions");
+        ui.strong("Maximum permissions");
         if ui
             .button(RichText::new("Block all agents").color(CORAL))
             .clicked()
         {
             state.disarm();
-            state.access.revoke();
+            state.reset_agents();
         }
         for (bit, label) in LABELS {
             let mut on = state.access.mask & bit != 0;
@@ -65,7 +68,7 @@ pub(super) fn controls(ui: &mut Ui, state: &mut State) {
                 } else {
                     state.access.mask &= !bit;
                     if bit == VIEW {
-                        state.access.baseline = None;
+                        state.access.baseline.clear();
                         state.disarm();
                     }
                 }
@@ -164,9 +167,132 @@ fn recognize(img: &image::RgbImage) -> Result<Value> {
     unsafe { orbit_release_text(ptr) };
     Ok(result?)
 }
-#[cfg(not(target_os = "macos"))]
-fn recognize(_: &image::RgbImage) -> Result<Value> {
-    bail!("OCR requires macOS")
+#[cfg(target_os = "linux")]
+fn recognize(img: &image::RgbImage) -> Result<Value> {
+    let (w, h) = img.dimensions();
+    ensure!(
+        (1..=3840).contains(&w) && (1..=2160).contains(&h),
+        "Invalid screen dimensions"
+    );
+    let input = jpeg(img)?;
+    let mut command = std::process::Command::new("tesseract");
+    command
+        .env("OMP_THREAD_LIMIT", "1")
+        .args(["stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"]);
+    let bytes = media_tools::run(
+        &mut command,
+        Some(input),
+        2 * 1024 * 1024,
+        Duration::from_secs(12),
+    )
+    .context("Local screen recognition failed. Check Tesseract and its English language data.")?;
+    parse_tesseract(std::str::from_utf8(&bytes)?, 1200, 675)
+}
+
+// Tesseract emits individual words. Group them by page, block, paragraph and
+// line so find_text works for multiword labels just like the Vision backend.
+#[cfg(any(target_os = "linux", test))]
+fn parse_tesseract(input: &str, width: u32, height: u32) -> Result<Value> {
+    struct Line {
+        key: [u32; 4],
+        text: String,
+        confidence: f64,
+        count: u32,
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    ensure!(
+        width > 0 && height > 0 && input.starts_with("level\tpage_num\t"),
+        "Invalid Tesseract result"
+    );
+    for row in input.lines().skip(1) {
+        let mut fields = row.splitn(12, '\t');
+        if fields.next() != Some("5") {
+            continue;
+        }
+        let mut number = || {
+            fields
+                .next()
+                .context("Incomplete OCR result")?
+                .parse::<u32>()
+                .context("Invalid OCR number")
+        };
+        let key = [number()?, number()?, number()?, number()?];
+        let _word = number()?;
+        let left = number()?;
+        let top = number()?;
+        let right = left.saturating_add(number()?).min(width);
+        let bottom = top.saturating_add(number()?).min(height);
+        let score = fields
+            .next()
+            .context("Missing OCR confidence")?
+            .parse::<f64>()?;
+        let text = fields.next().unwrap_or_default().trim();
+        if text.is_empty() || !score.is_finite() || score < 0. || right <= left || bottom <= top {
+            continue;
+        }
+        if let Some(line) = lines.last_mut().filter(|v| v.key == key) {
+            line.text.push(' ');
+            line.text.push_str(text);
+            line.confidence += score.min(100.);
+            line.count += 1;
+            line.left = line.left.min(left);
+            line.top = line.top.min(top);
+            line.right = line.right.max(right);
+            line.bottom = line.bottom.max(bottom);
+        } else {
+            lines.push(Line {
+                key,
+                text: text.into(),
+                confidence: score.min(100.),
+                count: 1,
+                left,
+                top,
+                right,
+                bottom,
+            });
+        }
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    Ok(Value::Array(
+        lines
+            .into_iter()
+            .map(|line| {
+                json!({
+                    "text":line.text,
+                    "confidence":line.confidence/(100.*f64::from(line.count)),
+                    "x":(f64::from(line.left)+f64::from(line.right))/(2.*w),
+                    "y":(f64::from(line.top)+f64::from(line.bottom))/(2.*h),
+                    "width":f64::from(line.right-line.left)/w,
+                    "height":f64::from(line.bottom-line.top)/h,
+                })
+            })
+            .collect(),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn ocr_dialect_groups_words_and_normalizes_top_left_coordinates() {
+    let text = concat!(
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+        "4\t1\t1\t1\t1\t0\t0\t0\t10\t10\t-1\t\n",
+        "5\t1\t1\t1\t1\t1\t100\t50\t80\t30\t90\tCapture\n",
+        "5\t1\t1\t1\t1\t2\t190\t50\t110\t50\t80\tStudio\n",
+        "5\t1\t2\t1\t1\t1\t200\t200\t200\t60\t77.7\tOther\n",
+        "5\t1\t2\t1\t1\t2\t100\t200\t100\t40\tNaN\tInvalid\n"
+    );
+    let v = parse_tesseract(text, 1000, 500).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(
+        v[0],
+        json!({"text":"Capture Studio","confidence":0.85,"x":0.2,"y":0.15,"width":0.2,"height":0.1})
+    );
+    assert_eq!(v[1]["text"], "Other");
+    assert!(parse_tesseract("bad", 100, 100).is_err());
 }
 fn change(a: &image::RgbImage, b: &image::RgbImage) -> f64 {
     if a.dimensions() != b.dimensions() {
@@ -290,7 +416,7 @@ fn hash(p: &std::path::Path) -> Result<String> {
     std::io::copy(&mut f, &mut h)?;
     Ok(format!("{:x}", h.finalize()))
 }
-static FILES: Mutex<()> = Mutex::new(());
+pub(super) static FILES: Mutex<()> = Mutex::new(());
 fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
     let _lock = FILES
         .try_lock()
@@ -308,7 +434,7 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
         let st = s.data.lock().unwrap();
         (
             st.combo.context("Connect Orbit Combo")?,
-            st.access.mask & EXTENDED != 0,
+            st.access.mask & v["_mask"].as_u64().unwrap_or(0) as u32 & EXTENDED != 0,
         )
     };
     let path = arg(v, "path")?;
@@ -318,6 +444,11 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
             && drive::exchange_path(path),
     )?;
     let worker = s.clone();
+    let progress = s.clone();
+    d.progress = Some(Box::new(move |n, total| {
+        let mut state = progress.data.lock().unwrap();
+        state.manager.copy_bytes = Some((n, total));
+    }));
     d.authorize(extended, move || guard(&worker, ep, bits).is_ok());
     let result = match op {
         "list_directory" => {
@@ -384,9 +515,18 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
     };
     Ok(result)
 }
+pub(super) fn current(st: &State, v: &Value) -> Result<()> {
+    ensure!(
+        v.get("_epoch")
+            .is_none_or(|t| t.as_u64() == Some(st.access.epoch)),
+        "Permissions changed"
+    );
+    Ok(())
+}
 pub(super) fn handle(s: &Shared, op: &str, v: &Value) -> Result<Vec<u8>> {
     let ep = {
         let mut st = s.data.lock().unwrap();
+        current(&st, v)?;
         st.access.last = op.chars().take(40).collect();
         st.access.epoch
     };
@@ -398,7 +538,9 @@ pub(super) fn handle(s: &Shared, op: &str, v: &Value) -> Result<Vec<u8>> {
             let prev = {
                 let mut st = s.data.lock().unwrap();
                 ensure!(st.access.epoch == ep, "Revoked");
-                st.access.baseline.replace(now.clone())
+                st.access
+                    .baseline
+                    .insert(v["_pid"].as_u64().unwrap_or_default(), now.clone())
             };
             json!({"baseline":prev.is_none(),"changed_fraction":prev.map(|p|change(&p,&now))})
         }

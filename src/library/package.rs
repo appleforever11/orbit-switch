@@ -40,7 +40,12 @@ pub struct Plan {
 }
 fn receipt(d: &Drive, path: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let id = Sha256::digest(format!("{:?}/{}/{}/{}", d.source, d.id, d.capacity, path).as_bytes());
+    // Combo does not expose a card serial or geometry. Scope receipts to a
+    // single attachment so a second card never inherits asset overwrite rights.
+    let id = match &d.source {
+        Source::Orbit(token) => Sha256::digest(format!("orbit/{token}/{path}").as_bytes()),
+        _ => Sha256::digest(format!("{:?}/{}/{}/{}", d.source, d.id, d.capacity, path).as_bytes()),
+    };
     crate::config()
         .with_file_name("Package Receipts")
         .join(format!("{id:x}.json"))
@@ -80,12 +85,39 @@ fn record(plan: &Plan) -> Result<()> {
     if let Some(sum) = &row.new {
         owned.insert(main.clone(), sum.clone());
     }
+    write_receipt(&file, &owned)
+}
+fn write_receipt(file: &Path, owned: &BTreeMap<String, String>) -> Result<()> {
     let dir = file.parent().unwrap();
     fs::create_dir_all(dir)?;
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&tmp, &owned)?;
+    serde_json::to_writer(&tmp, owned)?;
     tmp.persist(file)?;
     Ok(())
+}
+
+/// A verified NRO-only update can carry forward existing file ownership.
+/// Never adopt a missing receipt or assets associated with another build.
+pub(super) fn refresh_main_receipt(
+    drive: &Drive,
+    target: &str,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let main = target
+        .strip_prefix('/')
+        .context("Expected an absolute app path")?;
+    ensure!(
+        valid(main) && main.starts_with("switch/") && main.to_ascii_lowercase().ends_with(".nro"),
+        "Invalid application path"
+    );
+    let file = receipt(drive, main);
+    let mut owned = read_receipt(&file)?;
+    if old == new || owned.get(main).map(String::as_str) != Some(old) {
+        return Ok(());
+    }
+    owned.insert(main.to_owned(), new.to_owned());
+    write_receipt(&file, &owned)
 }
 pub fn vault() -> PathBuf {
     crate::config().with_file_name("Package Recovery")
@@ -615,17 +647,26 @@ async fn lookup(fs: &Fs<'_>, path: &str, create: bool) -> Result<Option<(Folder,
             if !create {
                 return Ok(None);
             }
-            if let Fs::Remote(s) = fs {
-                s.create_folder(dir.parent, part).await?;
+            match fs {
+                Fs::Remote(s) => {
+                    s.create_folder(dir.parent, part).await?;
+                }
+                Fs::Orbit(link) => link.mkdir(&orbit::path(&dir, part)?)?,
+                Fs::Local(_) => unreachable!(),
             }
             entries = list(fs, &dir).await?;
         }
         let mut matches = entries.iter().filter(|e| e.name.eq_ignore_ascii_case(part));
         let found = matches.next().context("Missing directory")?;
         ensure!(
-            found.folder && found.id.is_some() && matches.next().is_none(),
+            found.folder
+                && (matches!(fs, Fs::Orbit(_)) || found.id.is_some())
+                && matches.next().is_none(),
             "Ambiguous directory"
         );
+        if matches!(fs, Fs::Orbit(_)) {
+            dir.local.push(&found.name);
+        }
         dir.parent = found.id;
     }
     let mut entries = list(fs, &dir)
@@ -816,6 +857,14 @@ pub(super) async fn run(fs: &Fs<'_>, drive: Drive, job: Job, p: &Progress<'_>) -
             Ok(Output::Review(Box::new(plan)))
         }
         Job::Review(mut plan) => {
+            if matches!(fs, Fs::Orbit(_)) {
+                ensure!(
+                    plan.rows
+                        .iter()
+                        .all(|r| orbit::target(&r.path) && r.new.is_some()),
+                    "This release requires files outside the Homebrew folders. Use a mounted card or MTP."
+                );
+            }
             let owned = if let Some((path, Some(sha))) = &plan.primary {
                 let old = read_receipt(&receipt(&drive, path))?;
                 if old.get(path) == Some(sha) {
@@ -881,6 +930,29 @@ pub(super) async fn run(fs: &Fs<'_>, drive: Drive, job: Job, p: &Progress<'_>) -
     }
 }
 impl Plan {
+    // Simple installs require the named executable. Component bundles
+    // can install a subset but must never clear a reminder on partial success.
+    pub fn includes_main(&self) -> bool {
+        self.primary.as_ref().is_none_or(|(target, _)| {
+            self.rows.iter().any(|row| {
+                row.path == *target && (row.old == row.new || (row.selected && !row.locked))
+            })
+        })
+    }
+    pub fn complete_selection(&self) -> bool {
+        self.includes_main()
+            && self
+                .rows
+                .iter()
+                .all(|r| r.old == r.new || (r.selected && !r.locked))
+    }
+    pub fn store_action(&self) -> &'static str {
+        match &self.primary {
+            Some((_, Some(_))) => "Update",
+            Some((_, None)) => "Install",
+            None => "Install selected files",
+        }
+    }
     pub fn destination(&self) -> Option<String> {
         self.drive.as_ref().map(|d| match &d.source {
             Source::Local(path) => path.display().to_string(),
@@ -893,6 +965,60 @@ impl Plan {
 mod tests {
     use super::*;
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
+    fn receipt_drive(root: &Path) -> Drive {
+        Drive {
+            source: Source::Local(root.to_owned()),
+            title: "microSD".into(),
+            id: 0,
+            capacity: 1024,
+            free: 512,
+            writable: true,
+        }
+    }
+
+    #[test]
+    fn verified_update_preserves_only_previous_asset_ownership() -> Result<()> {
+        let card = tempfile::tempdir()?;
+        let drive = receipt_drive(card.path());
+        let main = "switch/demo/demo.nro";
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let file = receipt(&drive, main);
+        let mut owned = BTreeMap::from([
+            (main.to_owned(), old.clone()),
+            ("switch/demo/image.png".to_owned(), old.clone()),
+            ("switch/demo/font.dat".to_owned(), "c".repeat(64)),
+        ]);
+        write_receipt(&file, &owned)?;
+        refresh_main_receipt(&drive, "/switch/demo/demo.nro", &old, &new)?;
+        owned.insert(main.to_owned(), new);
+        assert_eq!(read_receipt(&file)?, owned);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_update_leaves_unmanaged_and_mismatched_receipts_alone() -> Result<()> {
+        let card = tempfile::tempdir()?;
+        let drive = receipt_drive(card.path());
+        let target = "/switch/demo/demo.nro";
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let file = receipt(&drive, &target[1..]);
+        refresh_main_receipt(&drive, target, &old, &new)?;
+        assert!(!file.try_exists()?);
+        let mut owned = BTreeMap::from([("switch/demo/icon.png".to_owned(), old.clone())]);
+        for with_main in [false, true] {
+            if with_main {
+                owned.insert(target[1..].to_owned(), "c".repeat(64));
+            }
+            write_receipt(&file, &owned)?;
+            let original = fs::read(&file)?;
+            refresh_main_receipt(&drive, target, &old, &new)?;
+            assert_eq!(fs::read(&file)?, original);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "downloads selected releases to disposable storage"]
     fn live_multifile() -> Result<()> {

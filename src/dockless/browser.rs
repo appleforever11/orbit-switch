@@ -1,5 +1,20 @@
 use super::*;
 use drive::{Drive, Entry, join};
+
+mod eclipse;
+pub(super) mod homebrew;
+mod receiver;
+mod stream;
+pub(super) use receiver::serve;
+pub(super) use stream::download;
+
+const OP: &str = "_desktop_files";
+#[derive(Clone, PartialEq)]
+enum Backend {
+    Direct(nusb::DeviceId),
+    Desktop(String),
+}
+
 enum Job {
     List,
     Get(String, PathBuf),
@@ -8,8 +23,110 @@ enum Job {
     Move(String, String),
 }
 type Update = Result<(String, Vec<Entry>, String)>;
+type Counter = Arc<Mutex<Option<(u64, u64)>>>;
+
+fn filter_exchange(rows: &mut Vec<Entry>, exchange: bool) {
+    if exchange {
+        rows.retain(|e| !e.dir && drive::exchange_path(&format!("/Orbit/{}", e.name)));
+    }
+}
+
+enum Files<'a> {
+    Direct(Drive),
+    Desktop(&'a str),
+}
+impl Files<'_> {
+    fn list(&mut self, path: &str, exchange: bool) -> Result<Vec<Entry>> {
+        let mut rows = match self {
+            Self::Direct(d) => d.list(path)?,
+            Self::Desktop(token) => {
+                let args = json!({"action":"list","path":path,"exchange":exchange});
+                serde_json::from_slice(&desktop::call(token, OP, args)?)?
+            }
+        };
+        filter_exchange(&mut rows, exchange);
+        Ok(rows)
+    }
+}
+
+fn run(source: Backend, path: String, exchange: bool, job: Job, counter: Counter) -> Update {
+    // Window-only sessions can also have a local MCP observer. Use the
+    // same USB lock even before the next GUI tick publishes browser_busy.
+    let _direct = if matches!(&source, Backend::Direct(_)) {
+        Some(
+            agent::FILES
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("USB file operation in progress"))?,
+        )
+    } else {
+        None
+    };
+    let progress = move |n, total| *counter.lock().unwrap() = Some((n, total));
+    let mut files = match &source {
+        Backend::Direct(id) => {
+            let mut d = Drive::open_for(Some(*id), exchange)?;
+            d.progress = Some(Box::new(progress.clone()));
+            Files::Direct(d)
+        }
+        Backend::Desktop(token) => Files::Desktop(token),
+    };
+    let message = match job {
+        Job::List => String::new(),
+        Job::Get(from, to) => {
+            match &mut files {
+                Files::Direct(d) => d.get(&from, &to)?,
+                Files::Desktop(token) => download(token, &from, exchange, &to, progress)?,
+            }
+            format!("Saved {}", to.display())
+        }
+        Job::Put(from, to) => {
+            match &mut files {
+                Files::Direct(d) => d.put(&from, &to)?,
+                Files::Desktop(token) => stream::upload(token, &to, exchange, &from, progress)?,
+            }
+            format!("Uploaded {to}")
+        }
+        Job::Mkdir(to) => {
+            match &mut files {
+                Files::Direct(d) => d.mkdir(&to)?,
+                Files::Desktop(token) => {
+                    desktop::call(
+                        token,
+                        OP,
+                        json!({"action":"mkdir","path":to,"exchange":exchange}),
+                    )?;
+                }
+            }
+            format!("Created {to}")
+        }
+        Job::Move(from, to) => {
+            match &mut files {
+                Files::Direct(d) => d.rename(&from, &to)?,
+                Files::Desktop(token) => {
+                    desktop::call(
+                        token,
+                        OP,
+                        json!({"action":"move","path":from,"to":to,"exchange":exchange}),
+                    )?;
+                }
+            }
+            format!("Moved to {to}")
+        }
+    };
+    match files.list(&path, exchange) {
+        Ok(rows) => Ok((path, rows, message)),
+        // A new request can be refused after a completed transfer. Preserve the
+        // successful outcome and remove stale rows so a retry is never implied.
+        Err(e) if !message.is_empty() => {
+            Ok((path, vec![], format!("{message}. Refresh failed. {e:#}")))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
+    source: Option<Backend>,
     open: bool,
     exchange: bool,
     path: String,
@@ -18,68 +135,61 @@ pub(super) struct Browser {
     folder: String,
     moving: Option<(String, String)>,
     task: Option<thread::JoinHandle<Update>>,
+    progress: Counter,
+    panes: eclipse::Panes,
 }
 impl Browser {
     pub(super) fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
-    fn start(&mut self, id: nusb::DeviceId, path: String, job: Job) {
-        self.status = "Working…".into();
+
+    fn start(&mut self, path: String, job: Job) {
+        if self.task.is_some() || !self.open {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        self.panes.starting(&job);
+        self.status = match &job {
+            Job::Get(from, _) => format!("Downloading {from}…"),
+            Job::Put(_, to) => format!("Uploading {to}…"),
+            _ => "Working…".into(),
+        };
         let exchange = self.exchange;
+        self.progress = Counter::default();
+        let counter = self.progress.clone();
         self.task = Some(thread::spawn(move || {
-            let mut d = Drive::open_for(Some(id), exchange)?;
-            let message = match job {
-                Job::List => "".into(),
-                Job::Get(from, to) => {
-                    d.get(&from, &to)?;
-                    format!("Saved {}", to.display())
-                }
-                Job::Put(from, to) => {
-                    d.put(&from, &to)?;
-                    format!("Uploaded {to}")
-                }
-                Job::Mkdir(to) => {
-                    d.mkdir(&to)?;
-                    format!("Created {to}")
-                }
-                Job::Move(from, to) => {
-                    d.rename(&from, &to)?;
-                    format!("Moved to {to}")
-                }
-            };
-            let rows = d
-                .list(&path)
-                .with_context(|| format!("{message}  Could not refresh {path}"))?;
-            Ok((path, rows, message))
+            run(source, path, exchange, job, counter)
         }));
     }
-    pub(super) fn buttons(&mut self, ui: &mut Ui, id: nusb::DeviceId) {
-        ui.add_enabled_ui(!self.busy(), |ui| {
-            for (title, root, exchange) in [
-                ("USB file exchange", "/Orbit", true),
-                ("Browse microSD…", "/", false),
-            ] {
-                if ui.button(title).clicked() {
-                    self.open = true;
-                    self.exchange = exchange;
-                    self.path = root.into();
-                    self.rows.clear();
-                    self.moving = None;
-                    self.start(id, root.into(), Job::List);
-                }
-            }
-        });
-    }
-    pub(super) fn show(&mut self, ui: &mut Ui, id: nusb::DeviceId, legacy: bool) {
+
+    fn bind(&mut self, source: Backend) {
+        if self.source.as_ref() != Some(&source) {
+            // Keep an outstanding worker until it finishes, but discard its
+            // result. No path, pending move or row crosses a receiver session.
+            *self = Self {
+                source: Some(source),
+                task: self.task.take(),
+                ..Default::default()
+            };
+        }
         if self.task.as_ref().is_some_and(|t| t.is_finished()) {
-            match self
+            let result = self
                 .task
                 .take()
                 .unwrap()
                 .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Transfer interrupted")))
-            {
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Transfer interrupted")));
+            if !self.open {
+                return;
+            }
+            self.panes.completed(&result);
+            match result {
                 Ok((path, rows, message)) => {
+                    if self.path != path {
+                        self.folder.clear();
+                    }
                     self.path = path;
                     self.rows = rows;
                     self.status = message;
@@ -88,14 +198,78 @@ impl Browser {
                 Err(e) => self.status = format!("{e:#}"),
             }
         }
+    }
+
+    pub(super) fn shared(&mut self, ui: &mut Ui, token: &str, legacy: bool) {
+        self.bind(Backend::Desktop(token.to_owned()));
+        ui.horizontal_wrapped(|ui| self.open_buttons(ui));
+        self.panel(ui, legacy);
+    }
+    pub(super) fn buttons(&mut self, ui: &mut Ui, id: nusb::DeviceId) {
+        self.bind(Backend::Direct(id));
+        self.open_buttons(ui);
+    }
+    fn open_buttons(&mut self, ui: &mut Ui) {
+        ui.add_enabled_ui(self.task.is_none(), |ui| {
+            for (title, root, exchange) in [
+                ("USB file exchange", "/Orbit", true),
+                ("Browse microSD…", "/", false),
+            ] {
+                if ui.button(title).clicked() {
+                    self.open = true;
+                    self.exchange = exchange;
+                    self.path = root.into();
+                    self.folder.clear();
+                    self.rows.clear();
+                    self.moving = None;
+                    self.start(root.into(), Job::List);
+                }
+            }
+        });
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui, id: nusb::DeviceId, legacy: bool) {
+        self.bind(Backend::Direct(id));
+        self.panel(ui, legacy);
+    }
+
+    fn panel(&mut self, ui: &mut Ui, legacy: bool) {
+        if self.task.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+        }
         if !self.open {
             return;
         }
         let mut job = None;
         let mut visible = true;
         ui.group(|ui| {
-            if ui.button("Close microSD browser").clicked() {
+            if ui
+                .add_enabled(
+                    self.task.is_none(),
+                    egui::Button::new("Close microSD browser"),
+                )
+                .clicked()
+            {
                 visible = false;
+            }
+            if self.task.is_some() {
+                if let Some((done, total)) = *self.progress.lock().unwrap() {
+                    let fraction = if total == 0 {
+                        1.0
+                    } else {
+                        done as f32 / total as f32
+                    };
+                    let label = if done == total {
+                        format!("Finishing · {total} bytes")
+                    } else {
+                        format!("{:.0}% · {done} of {total} bytes", fraction * 100.0)
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).text(label));
+                } else {
+                    ui.spinner();
+                }
+            }
+            if !self.status.is_empty() {
+                ui.label(&self.status);
             }
             if legacy && !self.exchange {
                 ui.label("Keep Orbit SD Live open on the console during transfers.");
@@ -106,7 +280,7 @@ impl Browser {
                 &self.path
             }
             .to_string();
-            ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.add_enabled_ui(self.task.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!self.exchange && path != "/", egui::Button::new("Up"))
@@ -175,11 +349,8 @@ impl Browser {
                     "New destinations only. System, game and save folders have write restrictions.",
                 );
                 ui.separator();
-                if !self.status.is_empty() {
-                    ui.label(&self.status);
-                }
                 egui::ScrollArea::vertical()
-                    .id_salt("sd-browser")
+                    .id_salt(("sd-browser", &path, self.exchange))
                     .max_height(420.)
                     .show(ui, |ui| {
                         for e in &self.rows {
@@ -213,14 +384,47 @@ impl Browser {
                         }
                     });
             });
-            if self.busy() {
-                ui.spinner();
-                ui.ctx().request_repaint_after(Duration::from_millis(80));
-            }
         });
-        self.open = visible || self.busy();
-        if let Some((path, j)) = job {
-            self.start(id, path, j);
+        self.open = visible || self.task.is_some();
+        if visible && let Some((path, j)) = job {
+            self.start(path, j);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_listing_cannot_cross_sessions_or_overlap_navigation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut browser = Browser {
+            source: Some(Backend::Desktop("old".into())),
+            open: true,
+            moving: Some(("/old/item".into(), "/other".into())),
+            path: "/old".into(),
+            task: Some(thread::spawn(move || {
+                rx.recv().unwrap();
+                Ok(("/old/next".into(), vec![], "old".into()))
+            })),
+            ..Default::default()
+        };
+        assert!(browser.busy());
+        let original = browser.task.as_ref().unwrap().thread().id();
+        browser.start("/".into(), Job::List);
+        assert_eq!(original, browser.task.as_ref().unwrap().thread().id());
+        let new = Backend::Desktop("new".into());
+        browser.bind(new.clone());
+        assert!(!browser.open && browser.moving.is_none() && browser.path.is_empty());
+        tx.send(()).unwrap();
+        let started = Instant::now();
+        while browser.busy() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        browser.bind(new);
+        assert!(!browser.open && browser.task.is_none());
+        assert!(browser.status.is_empty() && browser.path.is_empty());
     }
 }

@@ -5,13 +5,22 @@ use crate::homebrew::{Installed, Package};
 use crate::panels::{brief, primary};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+mod actions;
 mod art;
+mod progress;
+#[cfg(test)]
+mod ui_tests;
+pub(crate) mod updates;
+mod usb;
 mod views;
+#[cfg(test)]
+mod workflow_tests;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
     stars: BTreeSet<String>,
+    // Retain selections made in older versions until that exact release is verified.
     queue: BTreeMap<String, String>,
     downloads: BTreeMap<String, Download>,
     profiles: Vec<Profile>,
@@ -27,10 +36,14 @@ struct Download {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Profile {
+    #[serde(default)]
+    generation: Option<Generation>,
     name: String,
     key: String,
     date: u64,
     apps: Vec<Installed>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    thumbnails: BTreeMap<String, String>,
 }
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -66,11 +79,28 @@ fn profile_key(d: &Drive) -> String {
     use sha2::{Digest, Sha256};
     let label = match &d.source {
         Source::Local(root) => root.display().to_string(),
+        Source::Orbit(_) => "last-orbit-usb-scan".into(),
         Source::Usb { product, pid, .. } => format!("{product}-{pid}-{}-{}", d.title, d.capacity),
     };
     format!("{:x}", Sha256::digest(label.as_bytes()))
 }
 impl Saved {
+    fn clear_verified(&mut self, id: &str, sha: &str) -> bool {
+        if self.queue.get(id).is_some_and(|queued| queued == sha) {
+            self.queue.remove(id);
+            return true;
+        }
+        false
+    }
+    fn clear_verified_changes(&mut self, changes: &[library::manage::Change]) -> bool {
+        let mut changed = false;
+        for change in changes {
+            if let library::manage::Action::Release(pkg) = &change.action {
+                changed |= self.clear_verified(pkg.id(), &pkg.asset.sha256);
+            }
+        }
+        changed
+    }
     fn persist(&self) -> anyhow::Result<()> {
         let path = store_file();
         let dir = path.parent().unwrap();
@@ -96,17 +126,25 @@ impl Saved {
             .position(|p| p.key == key)
             .unwrap_or_else(|| {
                 self.profiles.push(Profile {
+                    generation: d.source.generation(),
                     name,
                     key,
                     date: 0,
                     apps: vec![],
+                    thumbnails: BTreeMap::new(),
                 });
                 self.profiles.len() - 1
             });
         let profile = &mut self.profiles[i];
+        profile.generation = d.source.generation();
         profile.apps = apps.to_vec();
+        for app in &mut profile.apps {
+            app.icon = None;
+        }
+        profile.thumbnails = art::thumbnails(apps);
         profile.date = now();
         self.selected = i;
+        self.limit_thumbnails();
     }
 }
 #[derive(Default, PartialEq, Eq, Copy, Clone, Debug)]
@@ -135,29 +173,53 @@ pub(super) struct Store {
     initialized: bool,
     pub(super) status: String,
     pub(super) message: String,
+    pub(super) receipt: Option<String>,
     active: Option<(String, library::Cancel)>,
     waiting: VecDeque<Package>,
     progress: String,
     art: art::Art,
     pub(super) reviewing: Option<String>,
     pub(super) applying: Option<String>,
-    pub(super) prompt: bool,
+    reviewed_release: Option<(&'static str, String)>,
     refreshed: u64,
+    checking_downloads: bool,
+    recheck_downloads: bool,
     saved_error: bool,
+}
+// Carry the operation through completion, even if the user changes tabs while
+// the worker runs. Package plans can hold thousands of rows, so avoid cloning them.
+pub(super) enum Operation {
+    Inventory,
+    Manage { advanced: bool },
+    Review,
+    Apply { complete: bool },
+    Other,
 }
 pub(super) enum Event {
     Progress(String),
     Notice(String),
+    ArchivesChecked,
     Finished(Box<Package>, Result<(), String>),
     Art(String, Option<ColorImage>),
     Details(String, art::Details),
 }
 impl Store {
+    pub(super) fn capture_page(&mut self, view: &str) {
+        self.manage = view == "manager";
+        self.page = if view == "updates" {
+            Page::Updates
+        } else {
+            Page::Library
+        };
+    }
     pub(super) fn load() -> Self {
         let mut s = Self::default();
         match fs::read(store_file()) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(data) => s.data = data,
+            Ok(bytes) => match serde_json::from_slice::<Saved>(&bytes) {
+                Ok(mut data) => {
+                    data.limit_thumbnails();
+                    s.data = data;
+                }
                 Err(_) => s.saved_error = true,
             },
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => s.saved_error = true,
@@ -176,28 +238,59 @@ impl Store {
         self.data.remember(d, apps);
         self.save();
     }
-    pub(super) fn connected(&mut self) {
-        self.prompt = !self.data.queue.is_empty();
-    }
-    pub(super) fn applying(&mut self, task: &Task) {
-        if matches!(
-            task,
-            Task::Manage(..) | Task::Package(library::package::Job::Apply(_))
-        ) {
-            self.applying = self.reviewing.take();
+    pub(super) fn begin(&mut self, task: &Task) -> Operation {
+        use library::{manage::Action, package::Job};
+        if !matches!(task, Task::Package(Job::Apply(_))) {
+            self.reviewed_release = None;
+            self.reviewing = None;
+        }
+        if matches!(task, Task::Manage(..) | Task::Package(_)) {
+            self.receipt = None;
+            self.message.clear();
+        }
+        match task {
+            Task::Inventory(_) => Operation::Inventory,
+            Task::Manage(..) => Operation::Manage {
+                advanced: self.manage,
+            },
+            Task::Package(Job::Apply(plan)) => {
+                self.applying = self.reviewing.take();
+                Operation::Apply {
+                    complete: plan.complete_selection(),
+                }
+            }
+            Task::Package(job) => {
+                let release = match job {
+                    Job::Component(pkg) => Some(pkg.as_ref()),
+                    Job::Release(change) => match &change.action {
+                        Action::Release(pkg) => Some(pkg),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                // Advanced also permits an assets-only review. Its UI does not
+                // require the main executable selection used by store installs.
+                self.reviewing = release.filter(|_| !self.manage).map(|p| p.id().into());
+                self.reviewed_release = release.map(|p| (p.id(), p.asset.sha256.clone()));
+                Operation::Review
+            }
+            _ => Operation::Other,
         }
     }
-    pub(super) fn installed(&mut self, success: bool) {
-        if let Some(id) = self.applying.take()
-            && success
-        {
-            self.data.queue.remove(&id);
+    pub(super) fn verified_changes(&mut self, changes: &[library::manage::Change]) {
+        if self.data.clear_verified_changes(changes) {
             self.save();
-            self.prompt = !self.data.queue.is_empty();
         }
     }
-    pub(super) fn has_queue(&self) -> bool {
-        !self.data.queue.is_empty()
+    pub(super) fn finish_package(&mut self, complete: bool) {
+        self.reviewing = None;
+        self.applying = None;
+        if let Some((id, sha)) = self.reviewed_release.take()
+            && complete
+            && self.data.clear_verified(id, &sha)
+        {
+            self.save();
+        }
     }
     pub(super) fn catalog_seen(&mut self, catalog: &[Package]) {
         for pkg in catalog {
@@ -210,20 +303,48 @@ impl Store {
     }
 }
 impl App {
+    pub(super) fn announce_updates(&mut self) {
+        if !self.prefs.daily || !self.can_install() {
+            return;
+        }
+        let count = self.update_count();
+        if count == 0 {
+            return;
+        }
+        self.notice = if count == 1 {
+            "Homebrew · 1 update available".into()
+        } else {
+            format!("Homebrew · {count} updates available")
+        };
+        #[cfg(target_os = "macos")]
+        if self.prefs.notifications {
+            thread::spawn(|| {
+                let _ = std::process::Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        r#"display notification "Homebrew updates available" with title "Orbit""#,
+                    ])
+                    .status();
+            });
+        }
+    }
     pub(super) fn open_store(&mut self) {
+        let live = self.live().is_some();
         let s = &mut self.store;
         s.manage = false;
         s.cached = None;
         s.detail = None;
-        s.reviewing = None;
-        s.page = if s.prompt {
-            Page::Downloads
-        } else {
-            Page::Discover
-        };
-        s.prompt = false;
+        if !self.browser.busy {
+            s.reviewing = None;
+        }
         if !s.initialized {
             s.initialized = true;
+            s.page = if live || self.bench.homebrew_token().is_some() || !s.data.profiles.is_empty()
+            {
+                Page::Updates
+            } else {
+                Page::Discover
+            };
             if self.browser.catalog.as_ref().is_none_or(Result::is_err) {
                 let packages = if self.shot.is_some() {
                     homebrew::merge(vec![])
@@ -234,10 +355,52 @@ impl App {
                 s.status = "Local catalog".into();
             }
         }
-        if self.shot.is_none() && now().saturating_sub(s.refreshed) > 900 && !self.browser.fetching
-        {
+        let refresh = now().saturating_sub(s.refreshed) > 900;
+        self.check_saved_archives();
+        if self.shot.is_none() && refresh && !self.browser.fetching {
             self.refresh_store();
         }
+    }
+    pub(crate) fn check_saved_archives(&mut self) {
+        if self.store.checking_downloads {
+            self.store.recheck_downloads = true;
+            return;
+        }
+        let Some(Ok(catalog)) = &self.browser.catalog else {
+            return;
+        };
+        let local: Vec<_> = catalog
+            .iter()
+            .filter(|p| {
+                p.archive()
+                    && p.executable_sha256.is_none()
+                    && p.cached()
+                    && (self
+                        .store
+                        .data
+                        .downloads
+                        .get(p.id())
+                        .is_some_and(|d| d.sha == p.asset.sha256)
+                        || self.store.data.queue.get(p.id()) == Some(&p.asset.sha256)
+                        || self
+                            .installed()
+                            .iter()
+                            .any(|a| p.matches(a) && a.checksum.is_some()))
+            })
+            .cloned()
+            .collect();
+        if local.is_empty() {
+            return;
+        }
+        self.store.checking_downloads = true;
+        self.background(move || {
+            for pkg in local {
+                // Missing or damaged files cannot supply a trusted match.
+                // Saving, installing or exporting always verifies again.
+                let _ = pkg.check_saved_archive();
+            }
+            Message::Store(Event::ArchivesChecked)
+        });
     }
     fn refresh_store(&mut self) {
         if self.browser.fetching {
@@ -254,6 +417,17 @@ impl App {
         match event {
             Event::Progress(text) => s.progress = text,
             Event::Notice(text) => s.message = text,
+            Event::ArchivesChecked => {
+                s.checking_downloads = false;
+                if let Some(Ok(packages)) = &mut self.browser.catalog {
+                    for p in packages {
+                        p.recall_archive();
+                    }
+                }
+                if std::mem::take(&mut s.recheck_downloads) {
+                    self.check_saved_archives();
+                }
+            }
             Event::Finished(pkg, result) => {
                 s.active = None;
                 s.progress.clear();
@@ -273,23 +447,16 @@ impl App {
                     Err(e) => format!("{} · {e}", pkg.title),
                 };
                 s.save();
+                self.check_saved_archives();
                 self.start_next();
             }
             Event::Art(url, pixels) => s.art.received(&self.ui_ctx, url, pixels),
             Event::Details(id, info) => s.art.details.insert(id, info).map(drop).unwrap_or(()),
         }
     }
-    fn download(&mut self, p: &Package, queue: bool) {
+    fn download(&mut self, p: &Package) {
         if !p.downloadable() {
             return;
-        }
-        if queue {
-            self.store
-                .data
-                .queue
-                .insert(p.id().into(), p.asset.sha256.clone());
-            self.store.message = format!("{} added to the install queue", p.title);
-            self.store.save();
         }
         if self.store.waiting.iter().all(|q| q.id() != p.id())
             && !self
@@ -338,28 +505,14 @@ impl App {
             return;
         };
         let Some(apps) = &list.installed else { return };
-        if !self.can_install() || !p.available() {
-            return;
-        }
-        let mut matches = apps.iter().filter(|a| p.matches(a));
-        let current = matches.next().cloned();
-        if matches.next().is_some()
-            || current
-                .as_ref()
-                .is_some_and(|a| !p.identity(&a.title) || p.status(a) != "Update available")
-        {
-            self.store.message =
-                "This app is already present. Use Library → Manage to review its installed files."
-                    .into();
+        if !self.quick_ready() || self.offer(p) != actions::Offer::Install {
             return;
         }
         let change = Change {
-            current,
+            current: apps.iter().find(|a| p.matches(a)).cloned(),
             action: Action::Release(p.clone()),
         };
-        self.store.manage = true;
-        self.store.reviewing = Some(p.id().into());
-        if !p.components().is_empty() && p.available() {
+        if !p.components().is_empty() {
             self.run(Task::Package(library::package::Job::Component(Box::new(
                 p.clone(),
             ))));
@@ -393,4 +546,102 @@ fn export(file: PathBuf, dest: PathBuf, sha: &str) -> anyhow::Result<()> {
     );
     tmp.persist_noclobber(dest)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use library::{
+        manage::{Action, Change},
+        package::Job,
+    };
+
+    fn release(id: &str) -> Package {
+        homebrew::bundled()
+            .into_iter()
+            .find(|p| p.id() == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn verified_release_only_consumes_the_exact_legacy_selection() {
+        let pkg = release("akira");
+        let mut saved: Saved = serde_json::from_value(serde_json::json!({
+            "queue": {"akira": "0".repeat(64), "another": pkg.asset.sha256},
+            "stars": ["akira"],
+            "downloads": {"akira": {
+                "title": "Akira", "version": pkg.version,
+                "sha": pkg.asset.sha256, "filename": pkg.asset.asset
+            }}
+        }))
+        .unwrap();
+        let changes = [Change {
+            current: None,
+            action: Action::Release(pkg.clone()),
+        }];
+        assert!(!saved.clear_verified_changes(&changes));
+        assert_eq!(saved.queue.len(), 2);
+        saved
+            .queue
+            .insert(pkg.id().into(), pkg.asset.sha256.clone());
+        assert!(saved.clear_verified_changes(&changes));
+        let saved: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(saved.queue.len(), 1);
+        assert_eq!(saved.queue["another"], pkg.asset.sha256);
+        assert!(saved.stars.contains(pkg.id()));
+        assert_eq!(saved.downloads[pkg.id()].sha, pkg.asset.sha256);
+    }
+
+    #[test]
+    fn package_cleanup_requires_complete_selection_and_reviewed_digest() {
+        let pkg = release("sphaira");
+        let mut store = Store {
+            saved_error: true,
+            ..Default::default()
+        };
+        store
+            .data
+            .queue
+            .insert(pkg.id().into(), pkg.asset.sha256.clone());
+        let review = Task::Package(Job::Release(Box::new(Change {
+            current: None,
+            action: Action::Release(pkg.clone()),
+        })));
+        assert!(matches!(store.begin(&review), Operation::Review));
+        assert_eq!(store.reviewing.as_deref(), Some(pkg.id()));
+        store.finish_package(false);
+        assert!(store.data.queue.contains_key(pkg.id()));
+        assert!(store.reviewed_release.is_none());
+        store.begin(&review);
+        store.data.queue.insert(pkg.id().into(), "1".repeat(64));
+        store.finish_package(true);
+        assert_eq!(store.data.queue[pkg.id()], "1".repeat(64));
+        store.manage = true;
+        store
+            .data
+            .queue
+            .insert(pkg.id().into(), pkg.asset.sha256.clone());
+        store.begin(&review);
+        assert!(store.reviewing.is_none());
+        store.finish_package(true);
+        assert!(store.data.queue.is_empty());
+    }
+
+    #[test]
+    fn cancelled_package_cannot_clear_an_unrelated_selection() {
+        let pkg = release("hbmenu");
+        let mut store = Store {
+            saved_error: true,
+            ..Default::default()
+        };
+        store
+            .data
+            .queue
+            .insert(pkg.id().into(), pkg.asset.sha256.clone());
+        store.begin(&Task::Package(Job::Component(Box::new(pkg.clone()))));
+        assert_eq!(store.reviewing.as_deref(), Some(pkg.id()));
+        store.begin(&Task::Package(Job::Undo(PathBuf::from("example"))));
+        store.finish_package(true);
+        assert!(store.data.queue.contains_key(pkg.id()));
+    }
 }

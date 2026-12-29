@@ -1,9 +1,11 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 pub(super) struct Art {
     cache: HashMap<String, Option<TextureHandle>>,
+    saved: HashMap<[u8; 32], Option<TextureHandle>>,
     active: usize,
     pub details: HashMap<String, Details>,
 }
@@ -12,6 +14,98 @@ pub(crate) struct Details {
     pub notes: String,
     pub images: Vec<String>,
     pub loading: bool,
+}
+
+// Only the already-decoded, downsampled app icon is saved. Re-encoding
+// strips original metadata and keeps local art separate from publisher URLs.
+const ICON_PX: u32 = 72;
+const MAX_ICON: usize = 16 * 1024;
+const MAX_THUMBNAILS: usize = 2 * 1024 * 1024;
+
+pub(super) fn thumbnails(apps: &[Installed]) -> BTreeMap<String, String> {
+    let mut images = BTreeMap::new();
+    let mut remaining = MAX_THUMBNAILS;
+    for app in apps {
+        let Some(bytes) = app.icon.as_deref() else {
+            continue;
+        };
+        if bytes.len() != (ICON_PX * ICON_PX * 4) as usize {
+            continue;
+        }
+        let mut jpeg = Vec::new();
+        let rgb: Vec<_> = bytes
+            .chunks_exact(4)
+            .flat_map(|rgba| rgba[..3].iter().copied())
+            .collect();
+        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 86)
+            .encode(&rgb, ICON_PX, ICON_PX, image::ExtendedColorType::Rgb8)
+            .is_err()
+        {
+            continue;
+        }
+        let data = STANDARD.encode(jpeg);
+        if data.len() > MAX_ICON {
+            continue;
+        }
+        let Some(next) = remaining.checked_sub(app.path.len() + data.len()) else {
+            break;
+        };
+        remaining = next;
+        images.insert(app.path.clone(), data);
+    }
+    images
+}
+
+impl Saved {
+    pub(super) fn limit_thumbnails(&mut self) {
+        // Favor the active scan and then recent scans. Only thumbnails can
+        // be evicted here. App and profile metadata are always preserved.
+        let mut budget = MAX_THUMBNAILS;
+        let mut order: Vec<_> = (0..self.profiles.len()).collect();
+        order.sort_by_key(|&i| (i != self.selected, std::cmp::Reverse(self.profiles[i].date)));
+        for i in order {
+            self.profiles[i].thumbnails.retain(|path, data| {
+                if data.is_empty() || data.len() > MAX_ICON {
+                    return false;
+                }
+                let Some(next) = budget.checked_sub(path.len() + data.len()) else {
+                    return false;
+                };
+                budget = next;
+                true
+            });
+        }
+    }
+}
+
+fn decode_thumbnail(text: &str) -> Option<ColorImage> {
+    if text.len() > MAX_ICON {
+        return None;
+    }
+    let bytes = STANDARD.decode(text).ok()?;
+    use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
+    let decoder = JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    if decoder.dimensions() != (ICON_PX, ICON_PX) {
+        return None;
+    }
+    let rgb = image::DynamicImage::from_decoder(decoder).ok()?.into_rgb8();
+    Some(ColorImage::from_rgb([ICON_PX as usize; 2], rgb.as_raw()))
+}
+
+impl Art {
+    pub(super) fn saved_icon(&mut self, ctx: &Context, encoded: &str) -> Option<TextureHandle> {
+        let key: [u8; 32] = Sha256::digest(encoded.as_bytes()).into();
+        if self.saved.len() >= 256 && !self.saved.contains_key(&key) {
+            self.saved.clear();
+        }
+        self.saved
+            .entry(key)
+            .or_insert_with(|| {
+                decode_thumbnail(encoded)
+                    .map(|img| ctx.load_texture("Saved app icon", img, TextureOptions::LINEAR))
+            })
+            .clone()
+    }
 }
 
 fn trusted(url: &str) -> bool {

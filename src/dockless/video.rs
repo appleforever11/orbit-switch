@@ -41,16 +41,23 @@ impl Drop for Decoder {
         let _ = self.child.wait();
     }
 }
+pub(super) fn ffmpeg() -> Result<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    [
+        #[cfg(target_os = "macos")]
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ]
+    .into_iter()
+    .find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+    .context("Install FFmpeg with H.264 support for game capture")
+}
 impl Decoder {
     fn new(state: Shared) -> Result<Self> {
-        let exe = [
-            "/opt/homebrew/bin/ffmpeg",
-            "/usr/local/bin/ffmpeg",
-            "/usr/bin/ffmpeg",
-        ]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .context("Install FFmpeg for H.264 game capture")?;
+        let exe = ffmpeg()?;
         let mut child = Command::new(exe)
             .args([
                 "-nostdin",

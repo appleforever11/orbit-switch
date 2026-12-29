@@ -4,9 +4,6 @@ cd "$(dirname "$0")/.."
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || { echo 'Build on an Apple silicon Mac.' >&2; exit 1; }
 mode="${1:-development}"
 [[ "$mode" == development || "$mode" == release ]] || { echo "Usage: $0 [development|release]" >&2; exit 1; }
-for gen in 1 2; do
-  test -s "target/companions/OrbitLink-Switch$gen.nro" || { echo 'Run scripts/build-link.sh first.' >&2; exit 1; }
-done
 version="$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
@@ -16,18 +13,20 @@ mkdir -p dist
 # Stage and verify outside the checkout, then export only the clean archive.
 stage="$(mktemp -d "${TMPDIR:-/tmp}/orbit-package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-source scripts/sparkle.sh
 icons="$stage/Orbit.iconset"
 app="$stage/Orbit.app"
 resources="$app/Contents/Resources"
-mkdir -p "$icons" "$resources/Orbit Link" "$resources/Notices" "$app/Contents/MacOS"
+mkdir -p "$resources/Orbit"
+(cd packaging/console && shasum -a 256 -c SHA256SUMS.txt)
+install -m644 packaging/console/Orbit-Switch{1,2}.nro "$resources/Orbit/"
+source scripts/sparkle.sh
+mkdir -p "$icons" "$resources/Notices" "$app/Contents/MacOS"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" assets/Orbit.png --out "$icons/icon_${size}x${size}.png" >/dev/null
   sips -z "$((size * 2))" "$((size * 2))" assets/Orbit.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$resources/Orbit.icns"
 install -m755 target/release/orbit-switch "$app/Contents/MacOS/Orbit"
-install -m644 target/companions/OrbitLink-Switch{1,2}.nro "$resources/Orbit Link/"
 install -m644 companion/licenses/*.txt assets/*LICENSE.txt "$resources/Notices/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,7 +53,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>SUSendsSystemProfile</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSUSBUsageDescription</key><string>Orbit uses USB for console video, game audio, controller input, file transfers and Orbit Link colors.</string>
+    <key>NSUSBUsageDescription</key><string>Orbit uses USB to find your console, copy files you choose, read controller colors, preview dockless video and send controller input when enabled.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>Orbit looks for Switch SD cards and copies the files you choose.</string>
 </dict>
 </plist>
@@ -70,16 +69,23 @@ zip="dist/Orbit-$version-macOS-arm64.zip"
 if [[ $mode == release ]]; then
   notarize
 else
-  zip="dist/Orbit-$version-macOS-arm64-development.zip"
-  echo "Local development build only. Ad hoc signed, no notarization."
+  zip="${ORBIT_DEVELOPMENT_OUTPUT:-dist}/Orbit-$version-macOS-arm64-development.zip"
+  echo "Signed local development build. No notarization."
 fi
 ditto -c -k --norsrc --keepParent "$app" "$stage/final.zip"
 ditto -x -k "$stage/final.zip" "$stage/export"
 codesign --verify --deep --strict --verbose=2 "$stage/export/Orbit.app"
+for model in 1 2; do
+  name="Orbit-Switch$model.nro"
+  cmp "$resources/Orbit/$name" "$stage/export/Orbit.app/Contents/Resources/Orbit/$name"
+done
 if [[ $mode == release ]]; then
   xcrun stapler validate "$stage/export/Orbit.app"
   spctl --assess -vv --type execute "$stage/export/Orbit.app"
 fi
 mv "$stage/final.zip" "$zip"
-if [[ $mode == release ]]; then make_feed; fi
+if [[ $mode == release && ${ORBIT_LOCAL_ONLY:-0} != 1 ]]; then
+  make_feed
+  scripts/clean-macos-packages.sh "$zip"
+fi
 echo "Created $zip"

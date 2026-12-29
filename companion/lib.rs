@@ -8,7 +8,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod https;
 #[cfg(all(feature = "online", target_os = "none"))]
 mod install;
+#[cfg(all(feature = "unified", any(feature = "preview", feature = "online")))]
+compile_error!("The unified companion is offline only");
 #[cfg(target_os = "none")]
+mod capture;
+#[cfg(all(target_os = "none", not(feature = "unified")))]
 mod orbit;
 pub mod screen;
 #[cfg(feature = "online")]

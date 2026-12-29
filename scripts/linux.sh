@@ -8,10 +8,18 @@ dir=dist/Orbit-linux-x86_64
 deb="$(mktemp -d)"
 trap 'rm -rf "$deb"' EXIT
 mkdir -p "$dir" "$deb/DEBIAN"
+# Same offline helper pair as the signed macOS build. The desktop never
+# installs them on a console without the user's explicit selection.
+(cd packaging/console && sha256sum -c SHA256SUMS.txt)
+for model in 1 2; do
+  name="Orbit-Switch$model.nro"
+  install -Dm644 "packaging/console/$name" "$dir/Orbit/$name"
+  install -Dm644 "packaging/console/$name" "$deb/usr/share/orbit-switch/Orbit/$name"
+done
 install -m755 target/release/orbit-switch "$dir/orbit-switch"
 cp assets/Orbit.png assets/*LICENSE.txt README.md "$dir/"
 mkdir -p "$dir/docs/screenshots" "$dir/assets" "$dir/companion/licenses"
-cp docs/privacy.md docs/releasing.md "$dir/docs/"
+cp docs/{privacy,releasing,Orbit-2.0.0,orbit-agent,capture-studio,usb-compatibility}.md "$dir/docs/"
 cp assets/Orbit-192.png assets/*LICENSE.txt "$dir/assets/"
 cp companion/licenses/*.txt "$dir/companion/licenses/"
 cp docs/screenshots/*.jpg "$dir/docs/screenshots/"
@@ -30,8 +38,8 @@ Architecture: amd64
 Maintainer: appleforever11 <125943047+appleforever11@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0 | libx11-6
-Recommends: xdg-desktop-portal, xdg-utils, mesa-vulkan-drivers, gvfs-backends, gvfs-fuse, libglib2.0-bin
+Depends: ffmpeg, tesseract-ocr, tesseract-ocr-eng, xdg-utils, libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1, libwayland-client0 | libx11-6
+Recommends: xdg-desktop-portal, mesa-vulkan-drivers, gvfs-backends, gvfs-fuse, libglib2.0-bin
 Description: Interactive gallery and USB homebrew companion for Switch and Switch 2
 CONTROL
 chmod 755 "$deb" "$deb/DEBIAN"

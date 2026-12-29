@@ -125,6 +125,7 @@ impl Underlay {
         }
         let scale = frame.size.width / f64::from(layout.window.width());
         for (i, (pane, rect)) in self.panes.iter().zip(layout.panes).enumerate() {
+            pane.setHidden(rect == eframe::egui::Rect::ZERO);
             let origin = CGPoint::new(
                 f64::from(rect.left()) * scale,
                 frame.size.height - f64::from(rect.bottom()) * scale,
@@ -134,8 +135,8 @@ impl Underlay {
                 f64::from(rect.height()) * scale,
             );
             pane.setFrame(CGRect::new(origin, size));
-            pane.setCornerRadius(if i == 0 {
-                29. * scale
+            pane.setCornerRadius(if i == 0 || rect.height() > 100. {
+                21. * scale
             } else {
                 size.width.min(size.height) * 0.5
             });

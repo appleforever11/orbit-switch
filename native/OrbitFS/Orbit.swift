@@ -8,8 +8,8 @@ import Foundation
 final class OrbitSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
   let id = FSContainerIdentifier()
   func probeResource(resource: FSResource) async throws -> FSProbeResult {
-    guard Channel(resource) != nil else { return .notRecognized }
-    return .recognized(name: "Switch 2 microSD", containerID: id)
+    guard let channel = Channel(resource) else { return .notRecognized }
+    return .recognized(name: channel.volumeName, containerID: id)
   }
   func loadResource(resource: FSResource, options: FSTaskOptions) async throws -> FSVolume {
     guard let channel = Channel(resource) else { throw POSIXError(.EINVAL) }
@@ -80,7 +80,7 @@ final class Volume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations,
 
   init(_ channel: Channel, _ id: FSVolume.Identifier) throws {
     self.channel = channel
-    super.init(volumeID: id, volumeName: FSFileName(string: "Switch 2 microSD"))
+    super.init(volumeID: id, volumeName: FSFileName(string: channel.volumeName))
     let info = try JSONDecoder().decode([UInt64].self, from: channel.call("info", []))
     guard info.count == 2 else { throw POSIXError(.EIO) }
     volumeStatistics.blockSize = 4096

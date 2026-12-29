@@ -17,6 +17,10 @@ pub(super) async fn slice(
     );
     let mut bytes = vec![0u8; len];
     match fs {
+        Fs::Orbit(link) => {
+            bytes = link.range(&orbit::path(folder, &e.name)?, offset, len, e.size)?;
+            ensure!(bytes.len() == len, "Short Orbit USB read");
+        }
         Fs::Local(_) => {
             let path = folder.local.join(&e.name);
             ensure!(path.symlink_metadata()?.is_file(), "Not a regular file");
@@ -55,19 +59,48 @@ pub(super) async fn inspect(
     inspect_with_icon(fs, dir, file, &mut None, false).await
 }
 fn thumbnail(bytes: &[u8]) -> Option<Arc<[u8]>> {
-    use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
-    let decoder = JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let (w, h) = decoder.dimensions();
-    if w != h || !(1..=512).contains(&w) {
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(format, image::ImageFormat::Jpeg | image::ImageFormat::Png) {
         return None;
     }
-    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    decoder.limits(limits);
+    let img = decoder.decode().ok()?;
+    if img.width() != img.height() || img.width() == 0 {
+        return None;
+    }
     Some(
         img.resize_exact(72, 72, image::imageops::FilterType::Triangle)
             .into_rgba8()
             .into_raw()
             .into(),
     )
+}
+fn buffered_metadata(
+    data: &[u8],
+    icon: &mut Option<Arc<[u8]>>,
+    load_icon: bool,
+) -> Option<(String, String)> {
+    let size = data.len() as u64;
+    let end = homebrew::image_end(data, size)?;
+    let assets = data.get(end as usize..)?;
+    let pos = homebrew::control_offset(assets, end, size)? as usize;
+    if load_icon {
+        let offset = u64::from_le_bytes(assets[8..16].try_into().ok()?);
+        let len = u64::from_le_bytes(assets[16..24].try_into().ok()?);
+        if offset >= 40
+            && (1..=262144).contains(&len)
+            && let Some(stop) = offset.checked_add(len)
+            && stop <= assets.len() as u64
+        {
+            *icon = thumbnail(&assets[offset as usize..stop as usize]);
+        }
+    }
+    homebrew::metadata(data.get(pos..pos + homebrew::CONTROL_LEN)?)
 }
 async fn inspect_with_icon(
     fs: &Fs<'_>,
@@ -79,7 +112,40 @@ async fn inspect_with_icon(
     if file.size < 128 {
         return Ok(None);
     }
-    let head = slice(fs, dir, file, 0, 128).await?;
+    let head = match slice(fs, dir, file, 0, 128).await {
+        Ok(head) => head,
+        Err(err)
+            if err
+                .downcast_ref::<mtp_rs::Error>()
+                .is_some_and(crate::transfer::rejected_range) =>
+        {
+            let Fs::Remote(s) = fs else { return Err(err) };
+            // Some Haze versions advertise partial reads but reject the first range.
+            // Read one object for all metadata, with a hard memory limit.
+            if file.size > 128 * 1024 * 1024 {
+                return Ok(None);
+            }
+            let mut dl = s
+                .download_with_pacing(
+                    file.id.context("Missing handle")?,
+                    ByteRange::Full,
+                    mtp_rs::mtp::DownloadPacing::HeldOpen,
+                )
+                .await?;
+            let mut data = Vec::new();
+            while let Some(chunk) = dl.next_chunk().await {
+                let chunk = chunk?;
+                ensure!(
+                    (data.len() + chunk.len()) as u64 <= file.size,
+                    "NRO grew during scan"
+                );
+                data.extend_from_slice(&chunk);
+            }
+            ensure!(data.len() as u64 == file.size, "Incomplete NRO");
+            return Ok(buffered_metadata(&data, icon, load_icon));
+        }
+        Err(err) => return Err(err),
+    };
     let Some(end) = homebrew::image_end(&head, file.size) else {
         return Ok(None);
     };
@@ -113,7 +179,7 @@ pub(super) async fn checksum(
     ensure!(!e.folder && allowed_name(&e.name), "Invalid executable");
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    let mut meter = meter(p, "Checking SHA-256", e.size);
+    let mut report = meter(p, "Checking SHA-256", e.size);
     let mut consume = |chunk: &[u8]| -> Result<()> {
         p.check()?;
         ensure!(
@@ -122,10 +188,18 @@ pub(super) async fn checksum(
         );
         size += chunk.len() as u64;
         hasher.update(chunk);
-        meter(size);
+        report(size);
         Ok(())
     };
     match fs {
+        Fs::Orbit(link) => {
+            let path = orbit::path(dir, &e.name)?;
+            p.check()?;
+            (p.update)(format!("Reading {} over Orbit USB-C", units(e.size)));
+            let result = link.checksum(&path, e.size, meter(p, "Checking USB SHA-256", e.size))?;
+            p.check()?;
+            return Ok(result);
+        }
         Fs::Local(_) => {
             let path = dir.local.join(&e.name);
             ensure!(path.symlink_metadata()?.is_file(), "Expected a regular NRO");
@@ -140,9 +214,7 @@ pub(super) async fn checksum(
             }
         }
         Fs::Remote(s) => {
-            let mut dl = s
-                .download(e.id.context("Missing handle")?, ByteRange::Full)
-                .await?;
+            let mut dl = crate::transfer::whole(s, e.id.context("Missing handle")?).await?;
             while let Some(bytes) = dl.next_chunk().await {
                 if let Err(err) = consume(&bytes?) {
                     let _ = dl.cancel(Duration::from_secs(2)).await;
@@ -175,7 +247,18 @@ pub(super) async fn scan(
                     format!("{path}/{}", e.name),
                 ));
             } else if !e.folder && e.is_app() {
-                (progress.update)(format!("Scanning  ·  {} apps found", apps.len()));
+                if matches!(fs, Fs::Orbit(_)) && e.size > orbit::MAX_NRO_BYTES {
+                    apps.push(Installed {
+                        checksum: None,
+                        icon: None,
+                        title: e.name.clone(),
+                        version: "Large app · Use a mounted card".into(),
+                        size: e.size,
+                        path: format!("{path}/{}", e.name),
+                    });
+                    continue;
+                }
+                (progress.update)(format!("Scanning {} · {} apps found", e.name, apps.len()));
                 let mut icon = None;
                 let (title, version) = inspect_with_icon(fs, &dir, &e, &mut icon, true)
                     .await?
@@ -288,9 +371,19 @@ fn connected_diagnostics() -> Result<()> {
 #[test]
 #[ignore = "Read-only storage scan of a single connected Switch 2"]
 fn connected_storage() -> Result<()> {
+    check_storage(crate::model::Generation::Two)
+}
+#[cfg(test)]
+#[test]
+#[ignore = "Read-only original Switch storage scan"]
+fn connected_oled_storage() -> Result<()> {
+    check_storage(crate::model::Generation::Switch)
+}
+#[cfg(test)]
+fn check_storage(model: crate::model::Generation) -> Result<()> {
     let sources = discover()?
         .into_iter()
-        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch 2"))
+        .filter(|s| s.generation() == Some(model))
         .collect::<Vec<_>>();
     ensure!(sources.len() == 1, "Connect one console");
     let source = sources[0].clone();
@@ -327,6 +420,28 @@ fn connected_storage() -> Result<()> {
         "{} files · {} folders · {} skipped",
         report.files, report.folders, report.skipped
     );
+    assert_eq!(
+        report.nodes[0].bytes,
+        report.categories.values().sum::<u64>()
+    );
+    println!(
+        "Mapped {} remaining {} interrupted {}",
+        report.nodes[0].bytes,
+        report
+            .capacity
+            .saturating_sub(report.free)
+            .saturating_sub(report.nodes[0].bytes),
+        report.interrupted
+    );
+    for (name, size) in &report.categories {
+        println!("category {name} {size}");
+    }
+    if let Some(paths) = report.findings.get("Unreadable") {
+        println!(
+            "OunceTube log unreadable: {}",
+            paths.iter().any(|p| p.starts_with("switch/ouncetube/log/"))
+        );
+    }
     for (group, items) in &report.findings {
         println!("{group} · {}", items.len());
     }
@@ -337,11 +452,21 @@ fn connected_storage() -> Result<()> {
 #[test]
 #[ignore = "Read-only Switch 2 speed test and verified settings backup to temporary storage"]
 fn connected_settings() -> Result<()> {
+    check_settings(crate::model::Generation::Two)
+}
+#[cfg(test)]
+#[test]
+#[ignore = "Original Switch read-only settings backup and restore preview"]
+fn connected_oled_settings() -> Result<()> {
+    check_settings(crate::model::Generation::Switch)
+}
+#[cfg(test)]
+fn check_settings(model: crate::model::Generation) -> Result<()> {
     let devices = discover()?
         .into_iter()
-        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch 2"))
+        .filter(|s| s.generation() == Some(model))
         .collect::<Vec<_>>();
-    ensure!(devices.len() == 1, "Connect one Switch 2");
+    ensure!(devices.len() == 1, "Connect one matching console");
     let source = devices[0].clone();
     let cancel = Cancel::default();
     let p = Progress {
@@ -384,5 +509,118 @@ fn connected_settings() -> Result<()> {
         "Verified {} files via restore preview without applying changes",
         plan.rows.len()
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Read-only original Switch / OLED USB checks, even with Switch 2 attached"]
+fn connected_switch1() -> Result<()> {
+    let mut sources = discover()?
+        .into_iter()
+        .filter(|s| matches!(s,Source::Usb{product,..} if product=="Nintendo Switch"));
+    let source = sources.next().context("Open USB File Transfer on Switch")?;
+    ensure!(sources.next().is_none(), "Ambiguous Switch");
+    let cancel = Cancel::default();
+    let p = Progress {
+        cancel: &cancel,
+        update: &|_| {},
+    };
+    let Output::Drives(drives) = perform(source.clone(), None, Task::Probe, &p)? else {
+        bail!("No drives")
+    };
+    for d in &drives {
+        println!(
+            "{} capacity {} free {} writable {}",
+            d.title, d.capacity, d.free, d.writable
+        );
+    }
+    let mut cards = drives.into_iter().filter(Drive::is_sd);
+    let sd = cards.next().context("Missing SD")?;
+    ensure!(cards.next().is_none());
+    for task in [
+        Task::List(vec![]),
+        Task::Inventory(vec![]),
+        Task::Storage(storage::Request::Benchmark),
+    ] {
+        match perform(source.clone(), Some(sd.clone()), task, &p)? {
+            Output::Folder(f) => println!(
+                "{} entries, {:?} apps",
+                f.entries.len(),
+                f.installed
+                    .map(|i| (i.len(), i.iter().filter(|a| !a.version.is_empty()).count()))
+            ),
+            Output::StorageResult(message) => println!("{message}"),
+            _ => bail!("Unexpected hardware response"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn buffered_nro_bounds() {
+    let mut bytes = vec![0; 128 + 40 + homebrew::CONTROL_LEN];
+    bytes[16..20].copy_from_slice(b"NRO0");
+    bytes[24..28].copy_from_slice(&128u32.to_le_bytes());
+    bytes[128..132].copy_from_slice(b"ASET");
+    bytes[152..160].copy_from_slice(&40u64.to_le_bytes());
+    bytes[160..168].copy_from_slice(&(homebrew::CONTROL_LEN as u64).to_le_bytes());
+    bytes[168..172].copy_from_slice(b"Test");
+    bytes[136..144].copy_from_slice(&u64::MAX.to_le_bytes());
+    bytes[144..152].copy_from_slice(&99u64.to_le_bytes());
+    let mut icon = None;
+    assert_eq!(
+        buffered_metadata(&bytes, &mut icon, true).unwrap().0,
+        "Test"
+    );
+    assert!(icon.is_none());
+    bytes.pop();
+    assert!(buffered_metadata(&bytes, &mut icon, true).is_none());
+}
+
+#[test]
+fn app_icon_from_local_inventory_without_catalog() -> Result<()> {
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpg).encode(
+        &[34, 121, 235].repeat(16 * 16),
+        16,
+        16,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    let offset = 40 + jpg.len();
+    let mut nro = vec![0; 128 + offset + homebrew::CONTROL_LEN];
+    nro[16..20].copy_from_slice(b"NRO0");
+    nro[24..28].copy_from_slice(&128u32.to_le_bytes());
+    let a = &mut nro[128..];
+    a[..4].copy_from_slice(b"ASET");
+    a[8..16].copy_from_slice(&40u64.to_le_bytes());
+    a[16..24].copy_from_slice(&(jpg.len() as u64).to_le_bytes());
+    a[24..32].copy_from_slice(&(offset as u64).to_le_bytes());
+    a[32..40].copy_from_slice(&(homebrew::CONTROL_LEN as u64).to_le_bytes());
+    a[40..offset].copy_from_slice(&jpg);
+    a[offset..offset + 6].copy_from_slice(b"Sample");
+
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("switch"))?;
+    fs::write(dir.path().join("switch/Sample.nro"), &nro)?;
+    let Output::Folder(list) = perform(
+        Source::Local(dir.path().into()),
+        None,
+        Task::Inventory(vec![]),
+        &Progress {
+            cancel: &Default::default(),
+            update: &|_| {},
+        },
+    )?
+    else {
+        bail!("Expected app inventory")
+    };
+    let apps = list.installed.unwrap();
+    let pixels = apps[0].icon.as_ref().unwrap();
+    assert_eq!(pixels.len(), 72 * 72 * 4);
+    assert!(pixels[2] > 200 && pixels[0] < 50);
+    let mut buffered = None;
+    buffered_metadata(&nro, &mut buffered, true).unwrap();
+    assert_eq!(buffered, apps[0].icon);
     Ok(())
 }

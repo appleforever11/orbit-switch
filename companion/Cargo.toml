@@ -8,15 +8,18 @@ path = "lib.rs"
 crate-type = ["staticlib", "rlib"]
 
 [features]
+unified = ["dep:miniz_oxide"]
 switch2 = []
 preview = ["switch2"]
 online = ["dep:ed25519-dalek", "dep:sha2"]
 
 [dependencies]
+miniz_oxide = { version = "0.8.9", default-features = false, optional = true }
 ed25519-dalek = { version = "2.2", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 [build-dependencies]
+miniz_oxide = { version = "0.8.9", optional = true }
 base64 = "0.22"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }

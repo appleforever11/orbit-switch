@@ -87,14 +87,21 @@ impl Updater {
         })
     }
 
+    pub fn automatic(&self) -> bool {
+        // SAFETY: retained SPUUpdater, accessed from the main thread.
+        unsafe { msg_send![&*self.updater, automaticallyChecksForUpdates] }
+    }
+
+    pub fn set_automatic(&self, enabled: bool) {
+        // SAFETY: SPUUpdater accepts a BOOL on its documented setter.
+        unsafe {
+            let _: () = msg_send![&*self.updater, setAutomaticallyChecksForUpdates: enabled];
+        }
+    }
+
     pub fn controls(&self, ui: &mut eframe::egui::Ui, busy: bool) {
-        // SAFETY: retained SPUUpdater, only accessed from eframe's main thread.
-        let (ready, mut automatic): (bool, bool) = unsafe {
-            (
-                msg_send![&*self.updater, canCheckForUpdates],
-                msg_send![&*self.updater, automaticallyChecksForUpdates],
-            )
-        };
+        // SAFETY: the controller retains the updater until the application exits.
+        let ready: bool = unsafe { msg_send![&*self.updater, canCheckForUpdates] };
         if ui
             .add_enabled(
                 ready && !busy,
@@ -105,15 +112,6 @@ impl Updater {
             // SAFETY: SPUUpdater permits a manual check when ready.
             unsafe {
                 let _: () = msg_send![&*self.updater, checkForUpdates];
-            }
-        }
-        if ui
-            .checkbox(&mut automatic, "Automatically check for updates")
-            .changed()
-        {
-            // SAFETY: this is the documented BOOL setter on SPUUpdater.
-            unsafe {
-                let _: () = msg_send![&*self.updater, setAutomaticallyChecksForUpdates: automatic];
             }
         }
     }

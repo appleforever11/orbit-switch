@@ -1,4 +1,10 @@
 //! Framebuffer coordinates and colors are RGBA8, like the native display.
+#[cfg(feature = "unified")]
+#[path = "dashboard.rs"]
+pub mod dashboard;
+#[cfg(feature = "unified")]
+#[path = "theme.rs"]
+pub mod theme;
 pub const W: usize = 1280;
 pub const H: usize = 720;
 const BACKGROUND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/studio.rgba"));

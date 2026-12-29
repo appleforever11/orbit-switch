@@ -1,0 +1,2 @@
+60da8dcc7bdf4b0ba3e93b32c076882a5b65023b2a05fd94ac19d1b390ea7587  Orbit-Switch1.nro
+e3d5e68510076fd9fcf3f9cf91d072477a8fff1ff8f835d6b91afa8dc58af624  Orbit-Switch2.nro

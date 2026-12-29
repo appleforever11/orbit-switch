@@ -292,11 +292,13 @@ pub fn browsing_catalog() -> Vec<Package> {
     merge(saved)
 }
 pub fn merge(mut latest: Vec<Package>) -> Vec<Package> {
-    for mut pkg in bundled() {
+    for pkg in bundled() {
         if !latest.iter().any(|p| p.id() == pkg.id()) {
-            pkg.recall_archive();
             latest.push(pkg);
         }
+    }
+    for pkg in &mut latest {
+        pkg.recall_archive();
     }
     latest.sort_by_cached_key(|pkg| pkg.title.to_lowercase());
     latest
@@ -398,6 +400,19 @@ fn archives() -> &'static ArchiveCache {
     CACHE.get_or_init(Default::default)
 }
 impl Package {
+    /// Reuse a local download after relaunch. Verify the full archive and
+    /// inspect the pinned Switch 2 executable, even for multi-platform ZIPs.
+    pub fn check_saved_archive(mut self) -> Result<()> {
+        ensure!(self.archive() && self.cached(), "No saved archive");
+        self.offline_only = true;
+        let cancel = Default::default();
+        let progress = crate::library::Progress {
+            cancel: &cancel,
+            update: &|_| {},
+        };
+        self.download(&progress)?;
+        Ok(())
+    }
     pub fn recall_archive(&mut self) {
         if self.archive()
             && self.executable_sha256.is_none()
@@ -483,7 +498,7 @@ impl Package {
             return "Community · Standalone NRO".into();
         }
         format!(
-            "Community ZIP · {} files · Review package files",
+            "Community ZIP · {} files · Updates replace the app only",
             self.pin.files
         )
     }

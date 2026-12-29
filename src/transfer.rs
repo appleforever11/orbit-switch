@@ -11,6 +11,47 @@ use std::{
 // This is a buffer size, never a file size. Keep offsets and totals as u64.
 pub const CHUNK: usize = 1024 * 1024;
 
+// Keep windowed reads on responders that support them. Some Haze builds
+// advertise partial reads but refuse the very first window. Only retry a
+// read before delivering any bytes. Never replay the preceding upload.
+pub(crate) struct WholeRead {
+    first: Option<bytes::Bytes>,
+    stream: mtp_rs::mtp::FileDownload,
+}
+impl WholeRead {
+    pub async fn next_chunk(&mut self) -> Option<Result<bytes::Bytes, mtp_rs::Error>> {
+        if let Some(first) = self.first.take() {
+            return Some(Ok(first));
+        }
+        self.stream.next_chunk().await
+    }
+    pub async fn cancel(&mut self, timeout: Duration) -> Result<(), mtp_rs::Error> {
+        self.stream.cancel(timeout).await
+    }
+}
+pub(crate) fn rejected_range(err: &mtp_rs::Error) -> bool {
+    matches!(err,mtp_rs::Error::Other{detail} if detail=="GeneralError")
+}
+pub(crate) async fn whole(storage: &Storage, handle: ObjectHandle) -> Result<WholeRead> {
+    let mut stream = storage.download(handle, ByteRange::Full).await?;
+    let first = match stream.next_chunk().await.transpose() {
+        Ok(chunk) => chunk,
+        Err(e) if rejected_range(&e) => {
+            drop(stream);
+            stream = storage
+                .download_with_pacing(
+                    handle,
+                    ByteRange::Full,
+                    mtp_rs::mtp::DownloadPacing::HeldOpen,
+                )
+                .await?;
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(WholeRead { first, stream })
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -238,8 +279,7 @@ pub async fn upload_new(
         .await
         .context("USB transfer failed. Check the destination for a partial copy.")?;
     let mut verify = src.verifier(progress)?;
-    let mut readback = storage
-        .download(handle, ByteRange::Full)
+    let mut readback = crate::transfer::whole(storage, handle)
         .await
         .context("Sent, but could not verify the copy")?;
     while let Some(chunk) = readback.next_chunk().await {

@@ -5,10 +5,10 @@ struct Scene {
     pose: vec4f,    // yaw, tilt, controller separation, generation
     left: vec4f,
     right: vec4f,
-    studio: vec4f,  // environment, display power, display mode, half width
+    studio: vec4f,  // environment, display power, wallpaper/photo/live (0/1/2), half width
     keys_l: vec4f,
     keys_r: vec4f,
-    canvas: vec4f, // logical width and height, stage inset fraction, native material
+    canvas: vec4f, // logical width and height, inset fraction, standard/native/Eclipse (0/1/2)
     panes: array<vec4f,6>,
 };
 @group(0) @binding(0) var<uniform> s: Scene;
@@ -39,6 +39,13 @@ struct Surface {
     if inst==0u {v.y=-2.*s.view.w-v.y; normal.y=-normal.y;}
     v=rx(v,camera);
     normal=rx(normal,camera);
+    if s.canvas.w>1.5 {
+        // A light bank in perspective. Straight-on previews stay level.
+        let angle=-.055*sin(s.pose.x);
+        let roll=mat2x2f(vec2f(cos(angle),sin(angle)),vec2f(-sin(angle),cos(angle)));
+        v=vec3f(roll*v.xy,v.z);
+        normal=vec3f(roll*normal.xy,normal.z);
+    }
     let w=1.-v.z/distance;
     let ndc=vec4f(v.xy*s.view.xy+vec2f(s.canvas.z,s.view.z)*w,.4-v.z/520.,w);
     return Surface(ndc,v,normal,uv,vec3f(m,side,f32(inst)),p);
@@ -51,12 +58,22 @@ fn noise(p:vec2f)->f32 {
     return fract((x.x+x.y)*x.z)-.5;
 }
 fn blue()->vec3f{
+    if s.canvas.w>1.5 {
+        if s.studio.x==1. {return vec3f(.20,.90,.72);}
+        if s.studio.x==2. {return vec3f(.90,.27,.62);}
+        return vec3f(.10,.57,1.);
+    }
     if s.studio.x==1. {return vec3f(.17,.76,.66);}
     if s.studio.x==2. {return vec3f(.8,.85,.9);}
     if s.studio.x==3. {return vec3f(.54,.64,.88);}
     return vec3f(.23,.46,1.);
 }
 fn pink()->vec3f{
+    if s.canvas.w>1.5 {
+        if s.studio.x==1. {return vec3f(.18,.48,1.);}
+        if s.studio.x==2. {return vec3f(1.,.66,.16);}
+        return vec3f(1.,.38,.145);
+    }
     if s.studio.x==1. {return vec3f(.17,.43,.98);}
     if s.studio.x==2. {return vec3f(.94,.87,.8);}
     if s.studio.x==3. {return vec3f(.79,.76,.81);}
@@ -93,8 +110,44 @@ fn wallpaper(uv:vec2f)->vec3f{
     c+=.16*vec3f(.92,.18,1.)*exp(-sq((x-.6)*4.)-sq((y-.44)*5.));
     return c;
 }
+fn eclipse_wallpaper(uv:vec2f)->vec3f {
+    let x=uv.x;
+    let y=uv.y;
+    let cool=blue();
+    let hot=pink();
+    let ink=mix(cool,hot,smoothstep(.06,.98,x));
+    var c=mix(vec3f(.013,.022,.12),vec3f(.12,.018,.19),x);
+    c+=.44*cool*exp(-sq(3.*x)-sq((y-.22)*4.));
+    c+=.28*hot*exp(-sq(3.*(1.-x))-sq((y-.61)*4.));
+    for (var i=0;i<5;i++) {
+        let layer=f32(i);
+        let d=y-.24-.13*layer-.22*sin(4.8*x-1.4+layer*.56)+.32*x;
+        c=mix(c,c*.25+ink*(.21+.28*exp(-abs(d)*6.)),smoothstep(-.005,.004,d));
+        c+=ink*exp(-abs(d)*23.)*.34+vec3f(.92,.77,1.)*.32*exp(-abs(d)*150.);
+    }
+    let a=(uv-.5)*vec2f(4.45,2.47)+.5;
+    if all(a>vec2f(0.)) && all(a<vec2f(1.)) {
+        let mask=textureSampleLevel(markings,linear_sampler,vec2f(a.x*.5+select(.5,0.,s.pose.w>.5),a.y),0.).a;
+        c=mix(c,vec3f(1.),mask);
+    }
+    return c;
+}
+fn live_pixel(uv:vec2f)->vec3f {
+    // USB preview images and NRO textures are already in display space.
+    // Fit nonstandard streams without cutting off the original frame.
+    let size=vec2f(textureDimensions(photo));
+    let aspect=size.x*9./(size.y*16.);
+    let coord=(uv-.5)*max(vec2f(1.),vec2f(1./aspect,aspect))+.5;
+    if any(coord<vec2f(0.)) || any(coord>vec2f(1.)) {return vec3f(0.);}
+    return textureSampleLevel(photo,linear_sampler,coord,0.).rgb;
+}
 @fragment fn shade(f:Surface)->@location(0) vec4f {
     let surface=i32(f.attrs.x);
+    // Only the physical display receives live video. Bypass the glass
+    // highlights, wallpaper and logo so dark scenes and small text stay true.
+    if surface==2 && s.studio.z>1.5 && s.studio.y>.5 {
+        return vec4f(live_pixel(f.uv),1.);
+    }
     let n=normalize(f.n);
     let v=normalize(vec3f(0.,0.,distance)-f.pos);
     let rd=reflect(-v,n);
@@ -128,6 +181,16 @@ fn wallpaper(uv:vec2f)->vec3f{
             if a<.48 {discard;}
             paint=vec3f(.88,.9,.948);gloss=.18;
         }
+        case 19: {
+            // Open just the top shell into the modeled USB-C recess.
+            if f.local.y>56. && length(vec2f(max(abs(f.uv.x)-3.,0.),f.uv.y))<2.22 {discard;}
+        }
+        case 20: {paint=vec3f(.44,.46,.51);gloss=.85;spec=1.35;grain=.012;}
+        case 21: {paint=vec3f(.84,.61,.32);gloss=.72;spec=1.15;grain=.006;}
+        case 18: {
+            if s.left.w>.5 {discard;}
+            paint=vec3f(.145,.151,.168);gloss=.64;
+        }
         case 16,17: {
             if s.left.w<.5{discard;}
             paint=select(vec3f(.21,.22,.24),vec3f(.14,.15,.17),surface==17);
@@ -144,6 +207,11 @@ fn wallpaper(uv:vec2f)->vec3f{
         let radius=length(vec2f(adjacent,elev));
         if f.local.z>6.5 { col*=1.-.33*exp(-max(radius-9.,0.)*.52); }
         if f.local.z< -6.5 {
+            // A strip light picks up the changing normals as the shoulder
+            // curves from the release recess into the broad back of the grip.
+            let wrap=smoothstep(22.,35.,f.local.y)*smoothstep(6.8,9.5,-f.local.z);
+            let strip=pow(sat(dot(rd,normalize(vec3f(.52*sign(rd.x),.12,1.)))),13.);
+            col+=vec3f(.14,.155,.18)*strip*wrap;
             let tag=abs(f.local.x)-108.;
             let oval=length(vec2f(tag,max(abs(f.local.y-15.)-6.1,0.)));
             if abs(oval-1.9)<.19 {col*=.4;}
@@ -159,9 +227,15 @@ fn wallpaper(uv:vec2f)->vec3f{
         let env=vec3f(.76,.83,1.)*(.02+.15*strip+.09*strip2+.062*smoothstep(-.44,.54,d)+.16*edge+.065*sat(rd.y))+.018*rim;
         col=vec3f(.009,.016,.036)+env+grain*.25*noise(f.clip.xy);
         if surface==2 && s.studio.y>0.5 {
-            var display=wallpaper(f.uv);
-            if s.studio.z>0.5 { display=textureSampleLevel(photo,linear_sampler,f.uv,0.).rgb; }
-            if s.studio.z<.5 && s.studio.x==3. {
+            var display:vec3f;
+            if s.studio.z>0.5 {
+                display=textureSampleLevel(photo,linear_sampler,f.uv,0.).rgb;
+            } else if s.canvas.w>1.5 {
+                display=eclipse_wallpaper(f.uv);
+            } else {
+                display=wallpaper(f.uv);
+            }
+            if s.canvas.w<1.5 && s.studio.z<.5 && s.studio.x==3. {
                 let coord=(f.uv-.5)*vec2f(4.45,2.47)+.5;
                 display=mix(display*.76,vec3f(.018,.021,.048),.20);
                 let textuv=vec2f(coord.x*.5+select(.5,0.,s.pose.w>.5),coord.y);
@@ -187,7 +261,8 @@ fn wallpaper(uv:vec2f)->vec3f{
     if s.canvas.z>0. {
         for(var i=0;i<6;i++){
             let pane=s.panes[i];
-            let radius=select(min(pane.z,pane.w),29.,i==0);
+            if pane.z<=0. || pane.w<=0. { continue; }
+            let radius=select(min(pane.z,pane.w),21.,i==0 || pane.w>50.);
             let coord=point-pane.xy;
             let q=abs(coord)-pane.zw+radius;
             let d=length(max(q,vec2f(0.)))+min(0.,max(q.x,q.y))-radius;
@@ -246,7 +321,7 @@ fn wallpaper(uv:vec2f)->vec3f{
         let ground_h=exp(-sq((f+.035)*9.4));
         let stage=exp(-sq(centered*2.46));
         let wall_glow=exp(-sq((uv.y-.466)*3.3)-sq(centered*2.43));
-        bg=vec3f(.087,.093,.101)+vec3f(.12,.126,.14)*wall_glow;
+        bg=vec3f(.061,.073,.102)+vec3f(.117,.153,.217)*wall_glow;
         bg+=vec3f(.172,.192,.23)*stage*ground_h;
         let rim = exp(-sq((f+.134)*4.15));
         let cyan = vec3f(.018,.137,.19)*exp(-sq((centered+.257)*4.7));
@@ -254,7 +329,8 @@ fn wallpaper(uv:vec2f)->vec3f{
         bg+=(cyan+coral)*(.50*rim+.28*ground_h);
         bg*=1.-.79*exp(-sq(span/.120)-sq(shadow/.035));
         bg*=1.-.47*exp(-sq(span/.082)-sq(shadow/.014));
-        bg+=vec3f(.00,.042,.079)*exp(-sq((uv.x-.12)*3.4)-sq((uv.y-.39)*2.9));
+        bg+=vec3f(.018,.062,.106)*exp(-sq((uv.x-.12)*3.4)-sq((uv.y-.39)*2.9));
+        bg+=vec3f(.090,.024,.065)*exp(-sq((uv.x-.95)*3.7)-sq((uv.y-.44)*3.2));
     }else{
         bg+=cool*.205*exp(-sq((uv.x-.15)*2.7)-sq((uv.y-.44)*2.7));
         bg+=warm*.082*exp(-sq((uv.x-.06)*3.9)-sq((uv.y-.85)*3.3));

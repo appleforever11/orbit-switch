@@ -1,9 +1,12 @@
-#[cfg(target_os = "macos")]
-mod dockless;
-#[cfg(target_os = "macos")]
-mod orbit_mcp;
+mod bench;
 mod colors;
+mod companion;
+mod connections;
 mod decals;
+#[cfg(target_os = "macos")]
+mod dns;
+mod dockless;
+mod eclipse;
 #[cfg(target_os = "macos")]
 mod finder;
 mod glass;
@@ -13,13 +16,19 @@ mod library;
 mod link;
 mod model;
 mod mount;
+mod orbit_mcp;
 mod package_ui;
 mod panels;
+#[cfg(target_os = "macos")]
+mod preferences;
 mod render;
 mod service;
+mod shell;
 mod storage_ui;
 mod store;
 mod support;
+mod theme_panel;
+mod themes;
 mod transfer;
 mod ui;
 #[cfg(target_os = "macos")]
@@ -46,6 +55,10 @@ use support::Event as Diagnostic;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
+    CaptureStudio,
+    Library,
+    Agents,
+    Bench,
     Welcome,
     Privacy,
     Support,
@@ -57,13 +70,21 @@ enum Panel {
     Apps,
     Backups,
     Scene,
+    Themes,
     Colors,
+    #[cfg(not(target_os = "macos"))]
     Studio,
+    #[cfg(target_os = "macos")]
+    Dns,
     Link,
 }
 impl Panel {
     fn name(self) -> &'static str {
         match self {
+            Self::Bench => "Advanced control",
+            Self::CaptureStudio => "Capture Studio",
+            Self::Library => "Library",
+            Self::Agents => "Agents",
             Self::About => "About Orbit",
             Self::Privacy => "Usage privacy",
             Self::Welcome => "Getting started",
@@ -74,9 +95,13 @@ impl Panel {
             Self::Album => "Captures",
             Self::Apps => "Homebrew",
             Self::Backups => "Save backups",
+            Self::Themes => "Themes",
             Self::Scene => "Release notes",
             Self::Colors => "Joy-Con colors",
+            #[cfg(not(target_os = "macos"))]
             Self::Studio => "Studio controls",
+            #[cfg(target_os = "macos")]
+            Self::Dns => "Nintendo DNS check",
             Self::Link => "Connect a console",
         }
     }
@@ -90,7 +115,10 @@ impl Panel {
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
+    eclipse_light: u8,
+    reduced_motion: bool,
     finder_intro: bool,
+    auto_mount: bool,
     folders: Vec<PathBuf>,
     notifications: bool,
     daily: bool,
@@ -106,7 +134,10 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            eclipse_light: 0,
+            reduced_motion: false,
             finder_intro: false,
+            auto_mount: true,
             folders: vec![],
             notifications: false,
             daily: false,
@@ -158,6 +189,10 @@ impl Settings {
 }
 
 enum Message {
+    #[cfg(target_os = "macos")]
+    Dns(Result<dns::Report, String>),
+    #[cfg(target_os = "macos")]
+    Preference(i32, i32),
     Store(store::Event),
     #[cfg(target_os = "macos")]
     Finder(finder::Status),
@@ -169,8 +204,14 @@ enum Message {
     Report(bool),
     Devices(Result<Vec<Source>, String>),
     Mounted(Result<mount::Mount, String>),
-    Done(Result<Output, String>, Option<library::FinderLease>),
+    Done(
+        Result<Output, String>,
+        Option<library::FinderLease>,
+        store::Operation,
+    ),
     Progress(String),
+    ThemePhoto(Result<image::RgbaImage, String>),
+    ThemeSaved(Result<String, String>),
     Wallpaper(Result<image::RgbaImage, String>),
     Sample(Result<[Rgb; 2], String>),
     Release(usize, Result<String, String>),
@@ -182,6 +223,20 @@ struct Verification {
     problem: Option<String>,
     destination: String,
 }
+impl Verification {
+    fn summary(&self) -> String {
+        let title = match self.rows.as_slice() {
+            [row] => format!("{row} · Verified"),
+            _ => format!("{} apps updated and verified", self.verified),
+        };
+        let backups = match self.retained {
+            0 => String::new(),
+            1 => " · 1 backup saved".into(),
+            n => format!(" · {n} backups saved"),
+        };
+        format!("{title}{backups} · {}", self.destination)
+    }
+}
 #[derive(Default)]
 struct Browser {
     storage: storage_ui::View,
@@ -191,6 +246,7 @@ struct Browser {
     close_blocked: bool,
     verification: Option<Verification>,
     needs_check: bool,
+    notify_updates: bool,
     icons: std::collections::HashMap<String, TextureHandle>,
     active_job: Option<(Drive, Task)>,
     retry: Option<(Drive, Task)>,
@@ -219,17 +275,22 @@ struct Browser {
 }
 
 struct App {
+    eclipse: eclipse::State,
+    bench: bench::Bench,
     #[cfg(target_os = "macos")]
-    dockless: dockless::PanelState,
+    dns: dns::State,
     store: store::Store,
     #[cfg(target_os = "macos")]
     finder: finder::Setup,
     support: support::Support,
     #[cfg(target_os = "macos")]
     updater: Option<updater::Updater>,
+    #[cfg(target_os = "macos")]
+    settings: preferences::Window,
     material: glass::Material,
     logo: TextureHandle,
     studio: Studio,
+    editor: theme_panel::Editor,
     prefs: Settings,
     ui_ctx: Context,
     tx: Sender<Message>,
@@ -237,6 +298,7 @@ struct App {
     incoming: Receiver<Option<link::Reading>>,
     live: Option<link::Reading>,
     browser: Browser,
+    snapshot: storage_ui::snapshot::Viewer,
     panel: Option<Panel>,
     welcome_pending: bool,
     tick: Instant,
@@ -314,6 +376,9 @@ impl App {
             prefs.lighting = 1;
         }
         let mut app = Self {
+            eclipse: eclipse::State::new(&ctx),
+            #[cfg(target_os = "macos")]
+            dns: dns::State::load(),
             store: if shot.is_some() {
                 Default::default()
             } else {
@@ -328,8 +393,11 @@ impl App {
             } else {
                 None
             },
+            #[cfg(target_os = "macos")]
+            settings: preferences::Window::new(&tx, &ctx),
             material: glass::Material::new(cc, shot.is_none()),
             logo,
+            editor: theme_panel::Editor::default(),
             studio: Studio::new(cc.wgpu_render_state.clone().expect("GPU render state")),
             prefs,
             incoming: if offline {
@@ -341,9 +409,9 @@ impl App {
             ui_ctx: ctx,
             tx,
             rx,
-            #[cfg(target_os = "macos")]
-            dockless: Default::default(),
             browser: Browser::default(),
+            snapshot: Default::default(),
+            bench: Default::default(),
             panel: None,
             welcome_pending: false,
             tick: Instant::now(),
@@ -376,6 +444,16 @@ impl App {
         match view.as_str() {
             "about" => app.open(Panel::About),
             "welcome" => app.open(Panel::Welcome),
+            #[cfg(target_os = "macos")]
+            "dns" if app.shot.is_some() => app.open(Panel::Dns),
+            "agents" => app.open(Panel::Agents),
+            "bench" => app.open(Panel::Bench),
+            "studio" => app.open(Panel::CaptureStudio),
+            "media" => app.open(Panel::Library),
+            "themes" => app.open(Panel::Themes),
+            "theme-model" => app.show_theme_model(),
+            "backups" => app.open(Panel::Backups),
+            "captures" => app.open(Panel::Album),
             "connection" => app.open(Panel::Link),
             "privacy" => app.open(Panel::Privacy),
             "support" => app.open(Panel::Support),
@@ -390,14 +468,21 @@ impl App {
                 app.open(Panel::Apps);
                 app.store.detail = Some("sphaira".into());
             }
-            "updates" if app.shot.is_some() && !offline => {
+            "manager" | "library" | "updates" if app.shot.is_some() => {
                 app.open(Panel::Apps);
-                app.browser.section = 2;
-                app.store.manage = true;
-                app.browser.fetching = true;
-                app.background(|| Message::Catalog(homebrew::catalog().map_err(|e| e.to_string())));
+                app.store.capture_page(&view);
+                if offline && let Some(root) = std::env::var_os("ORBIT_STORAGE_FIXTURE") {
+                    app.connect(Source::Local(root.into()));
+                }
+                if !offline {
+                    app.browser.fetching = true;
+                    app.background(|| {
+                        Message::Catalog(homebrew::catalog().map_err(|e| e.to_string()))
+                    });
+                }
             }
-            "studio" => app.open(Panel::Studio),
+            #[cfg(not(target_os = "macos"))]
+            "classic-studio" => app.open(Panel::Studio),
             "colors" => app.open(Panel::Colors),
             "scene" => app.open(Panel::Scene),
             _ => {}
@@ -426,13 +511,32 @@ impl App {
         if self.browser.busy {
             return;
         }
-        self.store.applying(&task);
+        let operation = if matches!(task, Task::Package(_)) && self.panel != Some(Panel::Apps) {
+            // The storage panel shares the package engine for migrations and restores.
+            store::Operation::Other
+        } else {
+            self.store.begin(&task)
+        };
+        if matches!(operation, store::Operation::Inventory) {
+            // The previous scan must not become live again if this one fails.
+            self.browser.listing = None;
+            if self.notice.starts_with("Orbit USB connection changed.")
+                || self.notice.starts_with("Could not scan homebrew · ")
+                || self.notice.starts_with("Homebrew · ")
+            {
+                self.notice.clear();
+            }
+        }
         if matches!(task, Task::Probe) {
             self.browser.failed_probe = Some(source.clone());
         }
         if matches!(
             task,
-            Task::Queue(_) | Task::Export(..) | Task::Manage(..) | Task::Install(_)
+            Task::Queue(_)
+                | Task::Export(..)
+                | Task::Manage(..)
+                | Task::Install(_)
+                | Task::Companion(_)
         ) {
             self.browser.active_job = drive.clone().map(|d| (d, task.clone()));
             if matches!(task, Task::Queue(_) | Task::Export(..)) {
@@ -448,7 +552,7 @@ impl App {
             Task::List(_) => "Directory read started",
             Task::Export(..) => "Export started",
             Task::Queue(_) | Task::Upload(..) => "Upload started",
-            Task::Install(_) => "Homebrew copy started",
+            Task::Install(_) | Task::Companion(_) => "Homebrew copy started",
             Task::CreateDir(..) => "Folder creation started",
         }));
         self.browser.busy = true;
@@ -462,6 +566,7 @@ impl App {
                 | Task::Export(..)
                 | Task::Upload(..)
                 | Task::Install(_)
+                | Task::Companion(_)
         );
         self.browser.status = match task {
             Task::Package(_) => "Preparing files…",
@@ -496,12 +601,30 @@ impl App {
                 library::perform(source, drive, task, &progress)
             })()
             .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Message::Done(result, lease));
+            let _ = tx.send(Message::Done(result, lease, operation));
             ctx.request_repaint();
         }));
     }
     fn run(&mut self, mut task: Task) {
-        if let Task::Inventory(packages) = &mut task
+        if self.orbit_card()
+            && (self.panel != Some(Panel::Apps)
+                || !self.orbit_ready(&self.browser.drives[self.browser.active].source))
+        {
+            self.notice = "Orbit USB connection changed. Reconnect and rescan the card.".into();
+            self.leave_orbit_card();
+            return;
+        }
+        if self.browser.busy {
+            return;
+        }
+        let original = self
+            .browser
+            .drives
+            .get(self.browser.active)
+            .is_some_and(|d| d.source.generation() == Some(Generation::Switch));
+        if original && matches!(task, Task::Inventory(_)) {
+            self.browser.needs_check = false;
+        } else if let Task::Inventory(packages) = &mut task
             && let Some(Ok(catalog)) = &mut self.browser.catalog
         {
             for pkg in catalog.iter_mut() {
@@ -518,6 +641,24 @@ impl App {
         if self.browser.busy || self.browser.mounting {
             return;
         }
+        if let Some(mounted) = &self.browser.mount
+            && matches!(source, Source::Usb { .. } | Source::Orbit(_))
+            && mounted.drive.source != source
+        {
+            self.notice = format!(
+                "Eject {} in Finder before selecting {}.",
+                mounted.drive.source.label(),
+                source.label()
+            );
+            return;
+        }
+        if self.live.is_none()
+            && self.shot.is_none()
+            && let Some(model) = source.generation()
+        {
+            self.prefs.model = model;
+        }
+        self.browser.waiting = None;
         if let Some(mounted) = &self.browser.mount
             && mounted.drive.source == source
         {
@@ -544,8 +685,14 @@ impl App {
         });
     }
     fn load_panel(&mut self) {
+        if !self.panel.is_some_and(Panel::uses_files) {
+            return;
+        }
         self.browser.listing = None;
         if self.panel == Some(Panel::Storage) {
+            if self.snapshot.active() {
+                return;
+            }
             self.browser.storage = Default::default();
             if self.shot.is_some()
                 && std::env::var_os("ORBIT_LIVE_CAPTURE").is_none()
@@ -556,10 +703,20 @@ impl App {
                 } else {
                     self.run(Task::Storage(library::storage::Request::Scan(true)));
                 }
+            } else if self
+                .browser
+                .drives
+                .get(self.browser.active)
+                .is_some_and(|d| d.is_sd() && matches!(d.source, Source::Usb { .. }))
+            {
+                self.run(Task::Storage(library::storage::Request::Scan(false)));
             }
             return;
         }
         if self.panel == Some(Panel::Apps) {
+            if self.orbit_card() && self.browser.fetching {
+                return;
+            }
             self.run(Task::Inventory(vec![]))
         } else {
             self.run(Task::List(vec![]))
@@ -573,14 +730,52 @@ impl App {
         }
     }
     fn open(&mut self, p: Panel) {
+        if self.orbit_scan_busy() {
+            self.notice =
+                "Wait for the Homebrew operation to finish or stop it before switching tools."
+                    .into();
+            return;
+        }
+        if p != Panel::Apps {
+            self.leave_orbit_card();
+        }
+        if self.snapshot.exchange_busy() && p != Panel::Storage {
+            self.notice = "Finish the USB file exchange before leaving Storage.".into();
+            return;
+        }
+        self.ui_ctx.request_repaint();
+        if p.is_workspace() {
+            self.full = false;
+        }
+        self.eclipse.focus = false;
         self.support.opening(p);
         self.panel = Some(p);
+        self.sample = None;
+        #[cfg(target_os = "macos")]
+        if p == Panel::Dns {
+            self.start_dns();
+        }
         if p == Panel::Apps {
             self.open_store();
         }
         self.notice.clear();
         self.browser.query.clear();
         self.browser.waiting = None;
+        if p == Panel::Storage
+            && (self.shot.is_none() || std::env::var_os("ORBIT_LIVE_CAPTURE").is_some())
+        {
+            self.snapshot.open(&self.ui_ctx);
+            if self.snapshot.active() {
+                return;
+            }
+        }
+        if p == Panel::Transfer
+            && self.bench.can_share_files()
+            && self.browser.drives.is_empty()
+            && self.browser.sources.is_empty()
+        {
+            return;
+        }
         if p.uses_files() {
             if self.browser.busy {
                 self.browser.dirty = true;
@@ -597,7 +792,9 @@ impl App {
     }
     fn process(&mut self) {
         while let Ok(read) = self.incoming.try_recv() {
-            if let Some(r) = read {
+            if let Some(r) = read
+                && self.live.is_none_or(|previous| previous.model != r.model)
+            {
                 self.prefs.model = r.model;
             }
             if self.live.is_some() != read.is_some() {
@@ -607,6 +804,10 @@ impl App {
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                #[cfg(target_os = "macos")]
+                Message::Dns(report) => self.dns.finish(report),
+                #[cfg(target_os = "macos")]
+                Message::Preference(key, value) => self.preference_changed(key, value),
                 Message::Store(event) => self.store_event(event),
                 #[cfg(target_os = "macos")]
                 Message::Finder(status) => self.finder_result(status),
@@ -614,6 +815,12 @@ impl App {
                 Message::Devices(Ok(list)) => {
                     self.support.event(Diagnostic::Discovery(true));
                     let old = std::mem::replace(&mut self.browser.sources, list);
+                    if self.browser.failed_probe.as_ref().is_some_and(|s| {
+                        matches!(s, Source::Usb { .. }) && !self.browser.sources.contains(s)
+                    }) {
+                        self.browser.failed_probe = None;
+                        self.browser.status.clear();
+                    }
                     if self
                         .browser
                         .mount
@@ -644,15 +851,11 @@ impl App {
                         self.browser.waiting = None;
                         self.browser.status = "Storage was disconnected.".into();
                     }
-                    if self.shot.is_none()
-                        && self.browser.sources.len() == 1
-                        && let Source::Usb { product, .. } = &self.browser.sources[0]
-                    {
-                        if product.contains("Switch 2") {
-                            self.prefs.model = Generation::Two;
-                        } else if product == "Nintendo Switch" {
-                            self.prefs.model = Generation::Switch;
-                        }
+                    if self.orbit_card() || self.orbit_scan_busy() {
+                        continue;
+                    }
+                    if self.panel == Some(Panel::Storage) && self.snapshot.active() {
+                        continue;
                     }
                     // Auto-mount only an unambiguous Nintendo USB device, never
                     // a local directory or a volume inferred from its size.
@@ -725,48 +928,22 @@ impl App {
                 Message::Catalog(result) => {
                     self.store.cached = None;
                     self.browser.fetching = false;
-                    if let Ok(entries) = &result
-                        && self.prefs.daily
-                    {
-                        let count = self
-                            .browser
-                            .listing
-                            .as_ref()
-                            .and_then(|l| l.installed.as_ref())
-                            .map_or(0, |apps| {
-                                apps.iter()
-                                    .filter(|a| {
-                                        entries.iter().any(|p| {
-                                            p.enabled()
-                                                && p.matches(a)
-                                                && p.identity(&a.title)
-                                                && p.newer(a)
-                                        })
-                                    })
-                                    .count()
-                            });
-                        if count > 0 {
-                            self.notice =
-                                format!("{count} possible homebrew updates. Review in Homebrew.");
-                            #[cfg(target_os = "macos")]
-                            if self.prefs.notifications {
-                                thread::spawn(|| {
-                                    let _=std::process::Command::new("/usr/bin/osascript").args(["-e",r#"display notification "Homebrew updates available" with title "Orbit""#]).status();
-                                });
-                            }
-                        }
-                    }
+                    // A manual check must also rescan local files when the feed is offline.
+                    self.browser.needs_check = true;
                     match result {
                         Ok(entries) => {
                             let entries = homebrew::merge(entries);
                             if self.shot.is_none() {
                                 self.store.catalog_seen(&entries);
                             }
+                            if self.store.message.starts_with("Refresh unavailable · ") {
+                                self.store.message.clear();
+                            }
                             self.store.status = "Catalog refreshed".into();
-                            self.browser.needs_check = true;
                             self.browser.catalog = Some(Ok(entries));
                         }
                         Err(err) => {
+                            self.browser.notify_updates = false;
                             self.store.status = "Offline catalog".into();
                             self.store.message = format!("Refresh unavailable · {err}");
                             if self.browser.catalog.as_ref().is_none_or(Result::is_err) {
@@ -776,11 +953,8 @@ impl App {
                     }
                 }
                 Message::Progress(s) => self.browser.status = s,
-                Message::Done(result, lease) => {
-                    self.store.installed(matches!(
-                        &result,
-                        Ok(Output::Saved(_) | Output::StorageResult(_))
-                    ));
+                Message::Done(result, lease, operation) => {
+                    use store::Operation;
                     self.support.event(Diagnostic::Complete(result.is_ok()));
                     self.browser.worker.take();
                     if self.browser.close_blocked {
@@ -790,7 +964,55 @@ impl App {
                     self.browser.busy = false;
                     self.browser.status.clear();
                     let reload = std::mem::take(&mut self.browser.dirty);
+                    let changed = matches!(
+                        operation,
+                        Operation::Manage { .. } | Operation::Apply { .. }
+                    );
+                    if changed {
+                        // The worker may have written files before a later verification,
+                        // cancellation, rollback or USB close error.
+                        self.browser.listing = None;
+                    }
+                    match operation {
+                        Operation::Apply { complete } => {
+                            let saved = matches!(&result, Ok(Output::Saved(_)));
+                            self.store.finish_package(complete && saved);
+                            match &result {
+                                Ok(Output::Saved(summary)) => {
+                                    self.store.receipt = Some(summary.clone());
+                                    if self.store.manage {
+                                        self.notice = summary.clone();
+                                    }
+                                }
+                                Err(e) => {
+                                    self.store.message =
+                                        format!("Could not finish applying the package · {e}");
+                                    if self.store.manage {
+                                        self.notice = self.store.message.clone();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Operation::Review => {
+                            if let Err(e) = &result {
+                                self.store.finish_package(false);
+                                self.store.message = format!("Could not prepare the package · {e}");
+                            }
+                        }
+                        Operation::Inventory => {
+                            if let Err(e) = &result {
+                                self.notice = format!("Could not scan homebrew · {e}");
+                            }
+                        }
+                        _ => {}
+                    }
                     if let Some((drive, mut task)) = self.browser.active_job.take() {
+                        if matches!(task, Task::Companion(_))
+                            && let Ok(Output::Saved(message)) = &result
+                        {
+                            self.notice = message.clone();
+                        }
                         if let Task::Manage(changes, keep, count) = &task
                             && changes.iter().all(|c| {
                                 !matches!(
@@ -800,8 +1022,11 @@ impl App {
                                 )
                             })
                         {
-                            let verified = count.load(std::sync::atomic::Ordering::Acquire);
-                            let rows = changes
+                            let verified = count
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                .min(changes.len());
+                            self.store.verified_changes(&changes[..verified]);
+                            let rows: Vec<_> = changes
                                 .iter()
                                 .map(|c| {
                                     let before = c
@@ -817,7 +1042,14 @@ impl App {
                                         .unwrap_or("New");
                                     match &c.action {
                                         library::manage::Action::Release(pkg) => {
-                                            format!("{}   {before} → {}", pkg.title, pkg.version)
+                                            if c.current.is_none() {
+                                                format!("Installed {} {}", pkg.title, pkg.version)
+                                            } else {
+                                                format!(
+                                                    "{}   {before} → {}",
+                                                    pkg.title, pkg.version
+                                                )
+                                            }
                                         }
                                         library::manage::Action::Restore(s) => {
                                             format!("{}   {before} → {}", s.path, s.version)
@@ -826,7 +1058,7 @@ impl App {
                                     }
                                 })
                                 .collect();
-                            self.browser.verification = Some(Verification {
+                            let report = Verification {
                                 rows,
                                 verified,
                                 retained: if *keep {
@@ -840,7 +1072,15 @@ impl App {
                                 },
                                 problem: result.as_ref().err().cloned(),
                                 destination: drive.source.label(),
-                            });
+                            };
+                            if matches!(operation, Operation::Manage { advanced: false })
+                                && matches!(result, Ok(Output::Saved(_)))
+                                && verified == changes.len()
+                            {
+                                self.store.receipt = Some(report.summary());
+                            } else {
+                                self.browser.verification = Some(report);
+                            }
                         }
                         if let Err(err) = &result {
                             self.browser.recent.insert(0, format!("Incomplete · {err}"));
@@ -853,8 +1093,10 @@ impl App {
                             }
                             if matches!(task, Task::Queue(_) | Task::Export(..)) {
                                 self.browser.retry = Some((drive, task));
-                            } else if matches!(task, Task::Manage(..)) {
-                                self.refresh_backups();
+                            } else if matches!(task, Task::Manage(..))
+                                && self.browser.verification.is_none()
+                            {
+                                self.notice = format!("Homebrew action incomplete · {err}");
                             }
                         }
                         if self.prefs.notifications {
@@ -924,14 +1166,10 @@ impl App {
                                 && sd.is_sd()
                                 && matches!(sd.source, Source::Usb { .. })
                                 && self.browser.sources.contains(&sd.source)
+                                && self.prefs.auto_mount
                                 && !self.browser.ejected
                             {
                                 self.mount_card(sd.clone(), lease);
-                            }
-                            if v.iter().any(|d| d.is_sd() && d.writable) && self.store.has_queue() {
-                                self.store.connected();
-                                self.notice =
-                                    "Queued homebrew ready for review · Open Homebrew".into();
                             }
                             self.browser.drives = v;
                             if self.browser.drives.is_empty() {
@@ -992,7 +1230,16 @@ impl App {
                                 }
                             }
                             self.browser.listing = Some(listing);
+                            if matches!(operation, Operation::Inventory) {
+                                self.check_saved_archives();
+                            }
                             self.browser.query.clear();
+                            if matches!(operation, Operation::Inventory)
+                                && !self.browser.needs_check
+                                && std::mem::take(&mut self.browser.notify_updates)
+                            {
+                                self.announce_updates();
+                            }
                         }
                         Ok(Output::Saved(s)) => {
                             if self.panel == Some(Panel::Storage) {
@@ -1010,9 +1257,21 @@ impl App {
                                 self.run(Task::List(list.path.clone()));
                             }
                         }
-                        Err(e) => self.browser.status = e,
+                        Err(e) => {
+                            self.browser.status = e;
+                            if changed {
+                                self.refresh_backups();
+                                if self.panel == Some(Panel::Apps) {
+                                    self.run(Task::Inventory(vec![]));
+                                } else if reload {
+                                    self.load_panel();
+                                }
+                            }
+                        }
                     }
                 }
+                Message::ThemePhoto(r) => self.editor.imported(r),
+                Message::ThemeSaved(r) => self.editor.saved(r),
                 Message::Wallpaper(r) => {
                     self.browser.loading = false;
                     match r {
@@ -1040,6 +1299,11 @@ impl App {
             }
         }
         if self.browser.needs_check
+            && !self
+                .browser
+                .drives
+                .get(self.browser.active)
+                .is_some_and(|d| d.source.generation() == Some(Generation::Switch))
             && !self.browser.busy
             && self.panel == Some(Panel::Apps)
             && !self.browser.drives.is_empty()
@@ -1064,262 +1328,6 @@ impl App {
             return c;
         }
         self.prefs.colors[self.prefs.model.index()]
-    }
-    fn sidebar(&mut self, ui: &mut Ui, side: Rect) {
-        let p = ui.painter();
-        let width = side.width();
-        let x = side.left() + 15.;
-        let mark_center = pos2(x + 19., side.top() + 24.);
-        let about = hit(
-            ui,
-            Rect::from_min_size(side.min, vec2(140., 52.)),
-            "About Orbit",
-        )
-        .on_hover_text("About Orbit");
-        p.image(
-            self.logo.id(),
-            Rect::from_center_size(mark_center, Vec2::splat(54.)),
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
-        );
-        txt(
-            p,
-            mark_center + vec2(34., 0.),
-            Align2::LEFT_CENTER,
-            "Orbit",
-            26.,
-            INK,
-            true,
-        );
-        let help = hit(
-            ui,
-            Rect::from_center_size(pos2(side.right() - 63., mark_center.y), Vec2::splat(36.)),
-            "Help & feedback",
-        )
-        .on_hover_text("Help & feedback · F1");
-        if help.hovered() {
-            p.circle_filled(help.rect.center(), 18., CARD);
-        }
-        icon(
-            p,
-            help.rect.center(),
-            "info",
-            20.,
-            if help.hovered() { INK } else { MUTED },
-        );
-        let setup = hit(
-            ui,
-            Rect::from_center_size(pos2(side.right() - 23., mark_center.y), Vec2::splat(39.)),
-            "Studio settings",
-        )
-        .on_hover_text("Studio controls");
-        if setup.hovered() {
-            p.circle_filled(setup.rect.center(), 19., CARD);
-        }
-        icon(
-            p,
-            setup.rect.center(),
-            "settings",
-            20.,
-            if setup.hovered() { INK } else { MUTED },
-        );
-        let y = side.top() + (side.height() * 0.096).clamp(59., 82.);
-        let model = self.prefs.model;
-        let title = &self.prefs.names[model.index()];
-        let t = if title.is_empty() {
-            model.title()
-        } else {
-            title
-        };
-        let heading = hit(
-            ui,
-            Rect::from_min_size(pos2(x, y), vec2(width - 14., 43.)),
-            "Choose console",
-        );
-        let mut size = if width < 272. { 21.0 } else { 24.0 };
-        while size > 12. && p.layout_no_wrap(t.to_owned(), bold(size), INK).size().x > width - 47. {
-            size -= 1.;
-        }
-        let bound = txt(p, pos2(x, y + 19.), Align2::LEFT_CENTER, t, size, INK, true);
-        icon(
-            p,
-            pos2((bound.right() + 21.).min(side.right() - 6.), y + 19.),
-            "chevron-down",
-            21.,
-            MUTED,
-        );
-        let online = self
-            .browser
-            .sources
-            .iter()
-            .any(|s| matches!(s, Source::Usb { .. }));
-        let live = self.active_live();
-        let (text, col) = if let Some(r) = live {
-            (
-                if let Some(pct) = r.battery {
-                    format!("{pct}%    ·    Orbit Link")
-                } else {
-                    "Orbit Link connected".into()
-                },
-                OK,
-            )
-        } else if matches!(
-            self.browser
-                .drives
-                .get(self.browser.active)
-                .map(|d| &d.source),
-            Some(Source::Local(_))
-        ) {
-            ("Local folder or card".into(), OK)
-        } else if self.browser.status.contains("USB is busy") {
-            ("USB busy · Retry".into(), Color32::LIGHT_YELLOW)
-        } else if self.browser.mount.is_some() {
-            (format!("microSD in {}", mount::MANAGER), OK)
-        } else if online && self.browser.drives.is_empty() {
-            ("USB detected · Check mode".into(), SKY)
-        } else if online {
-            ("USB storage connected".into(), OK)
-        } else if !self.browser.sources.is_empty() {
-            ("SD card mounted".into(), OK)
-        } else {
-            ("Gallery mode".into(), MUTED)
-        };
-        let mut label_x = x + 18.;
-        if let Some(pct) = live.and_then(|l| l.battery) {
-            p.rect_stroke(
-                Rect::from_min_size(pos2(x, y + 48.), vec2(28., 13.)),
-                3,
-                Stroke::new(1.3_f32, MUTED),
-                StrokeKind::Inside,
-            );
-            p.rect_filled(
-                Rect::from_min_size(pos2(x + 29., y + 52.), vec2(2., 5.)),
-                1,
-                MUTED,
-            );
-            p.rect_filled(
-                Rect::from_min_size(pos2(x + 2., y + 50.), vec2(24. * pct as f32 / 100., 9.)),
-                2,
-                col,
-            );
-            label_x = x + 40.;
-        } else {
-            p.circle_filled(pos2(x + 5., y + 54.), 4., col);
-        }
-        txt(
-            p,
-            pos2(label_x, y + 54.),
-            Align2::LEFT_CENTER,
-            &text,
-            14.,
-            MUTED,
-            true,
-        );
-        if text == "USB busy · Retry"
-            && let Some(source) = self.browser.failed_probe.clone()
-            && hit(
-                ui,
-                Rect::from_min_size(pos2(x, y + 43.), vec2(width - 14., 24.)),
-                "Retry USB connection",
-            )
-            .clicked()
-        {
-            self.connect(source);
-        }
-        let top = side.top() + (side.height() * 0.236).clamp(146., 198.);
-        let step = ((side.bottom() - top - 68.) / 6.).clamp(49., 100.);
-        let mut chosen = heading.clicked().then_some(Panel::Model);
-        if help.clicked() {
-            chosen = Some(Panel::Support);
-        }
-        if about.clicked() {
-            chosen = Some(Panel::About);
-        }
-        if setup.clicked() {
-            chosen = Some(Panel::Studio);
-        }
-        for (i, (tab, ico, title, desc)) in [
-            (
-                Panel::Transfer,
-                "arrow-left-right",
-                "File transfer",
-                "USB & SD card",
-            ),
-            (Panel::Album, "images", "Captures", "Screenshots & videos"),
-            (
-                Panel::Apps,
-                "layout-grid",
-                "Homebrew",
-                "Apps on your console",
-            ),
-            (
-                Panel::Backups,
-                "archive",
-                "Save backups",
-                "JKSV & Checkpoint",
-            ),
-            (Panel::Storage, "gauge", "Storage", "Analyze & maintain"),
-            (
-                Panel::Scene,
-                "file-text",
-                "Release notes",
-                "Community projects",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let r = Rect::from_min_size(
-                pos2(side.left(), top + step * i as f32),
-                vec2(width, step - 9.),
-            );
-            if i != 0 {
-                p.hline(
-                    r.left() + 66.0..=r.right() - 16.,
-                    r.top() - 4.,
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
-                );
-            }
-            if command(ui, r, ico, title, desc) {
-                chosen = Some(tab);
-            }
-        }
-        let foot = Rect::from_min_size(pos2(side.left(), side.bottom() - 48.), vec2(width, 45.));
-        let status = hit(ui, foot, "Connection settings");
-        p.hline(
-            side.x_range(),
-            foot.top() - 9.,
-            Stroke::new(1.0_f32, Color32::from_white_alpha(23)),
-        );
-        icon(
-            p,
-            foot.left_center() + vec2(25., 0.),
-            "cable",
-            20.,
-            if status.hovered() { INK } else { MUTED },
-        );
-        txt(
-            p,
-            foot.left_center() + vec2(48., 0.),
-            Align2::LEFT_CENTER,
-            "Connection & Orbit Link",
-            14.,
-            if status.hovered() { INK } else { MUTED },
-            true,
-        );
-        icon(
-            p,
-            foot.right_center() - vec2(21., 0.),
-            "chevron-right",
-            16.,
-            MUTED,
-        );
-        if status.clicked() {
-            chosen = Some(Panel::Link);
-        }
-        if let Some(tab) = chosen {
-            self.open(tab);
-        }
     }
     fn studio_ui(&mut self, ui: &mut Ui, layout: glass::Layout, dt: f32) {
         let area = layout.stage;
@@ -1416,127 +1424,7 @@ impl App {
                 self.turn_quarter();
             }
         } else {
-            let [_, header, bar, dock, options, flip] = layout.panes;
-            let mut pick = None;
-            for (i, side) in [-1., 1.].into_iter().enumerate() {
-                let at = header.center() + vec2(side * 113., 0.);
-                let label = if i == 0 {
-                    "Left Joy-Con"
-                } else {
-                    "Right Joy-Con"
-                };
-                let r = hit(ui, Rect::from_center_size(at, vec2(157., 42.)), label);
-                if r.hovered() {
-                    p.rect_filled(r.rect, 21, Color32::from_white_alpha(20));
-                }
-                let swatch = rgb(colors[i]);
-                let ball = at - vec2(if i == 0 { 53. } else { 58. }, 0.);
-                p.circle_filled(ball, 11., swatch.gamma_multiply(0.16));
-                p.circle(
-                    ball,
-                    6.5,
-                    swatch,
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(86)),
-                );
-                txt(
-                    p,
-                    at + vec2(12., 0.),
-                    Align2::CENTER_CENTER,
-                    label,
-                    14.,
-                    INK,
-                    true,
-                );
-                p.vline(
-                    header.center().x + side * 32.,
-                    at.y - 11.0..=at.y + 11.0,
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
-                );
-                if r.clicked() {
-                    pick = Some(Panel::Colors);
-                }
-            }
-            let toggle = hit(
-                ui,
-                Rect::from_center_size(header.center(), Vec2::splat(43.)),
-                "Toggle console display",
-            )
-            .on_hover_text("Toggle the model’s screen");
-            if toggle.hovered() {
-                p.circle_filled(header.center(), 20., Color32::from_white_alpha(22));
-            }
-            icon(
-                p,
-                header.center(),
-                "power",
-                22.,
-                if self.prefs.display { INK } else { MUTED },
-            );
-            if toggle.clicked() {
-                self.prefs.display = !self.prefs.display;
-            }
-            for (i, (s, t)) in [
-                ("plus", "Zoom in"),
-                ("minus", "Zoom out"),
-                ("maximize", "Expand gallery"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let pos = dock.center() + vec2(0., (i as f32 - 1.) * 40.);
-                let r = hit(ui, Rect::from_center_size(pos, Vec2::splat(37.)), t).on_hover_text(t);
-                icon(p, pos, s, 18., if r.hovered() { INK } else { MUTED });
-                if r.clicked() {
-                    match i {
-                        0 => self.zoom = (self.zoom + 0.1).min(1.55),
-                        1 => self.zoom = (self.zoom - 0.1).max(0.62),
-                        _ => self.full = true,
-                    }
-                }
-            }
-            let spacing = (bar.width() - 25.) * 0.25;
-            let y = bar.center().y;
-            for (i, (name, sym)) in [
-                ("Turn 90°", "rotate-cw"),
-                if self.apart {
-                    ("Attach", "chevrons-right-left")
-                } else {
-                    ("Detach", "chevrons-left-right")
-                },
-                ("Colors", "palette"),
-                ("Reset view", "rotate-ccw"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if plain(
-                    ui,
-                    pos2(center.x + (i as f32 - 1.5) * spacing, y),
-                    name,
-                    sym,
-                ) {
-                    match i {
-                        0 => self.turn_quarter(),
-                        1 => self.apart = !self.apart,
-                        2 => pick = Some(Panel::Colors),
-                        _ => self.reset(),
-                    }
-                }
-            }
-            if outline(ui, options, "Studio controls", "sliders-horizontal") {
-                pick = Some(Panel::Studio);
-            }
-            if outline(ui, flip, "Change view", "flip-horizontal-2") {
-                self.tilt = 0.04;
-                self.angle = if self.angle.cos() > 0. {
-                    std::f32::consts::PI
-                } else {
-                    0.
-                };
-            }
-            if let Some(tab) = pick {
-                self.open(tab);
-            }
+            self.gallery_controls(ui, layout, colors);
         }
         if interactive && self.gap != target {
             ui.ctx().request_repaint_after(Duration::from_millis(14));
@@ -1546,10 +1434,25 @@ impl App {
         self.angle = (self.angle + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
     }
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.panel.is_some() {
+        if self.eclipse.enabled && self.eclipse_shortcuts(ctx) {
+            return;
+        }
+        if let Some(panel) = self.panel {
+            if panel.is_workspace()
+                && !ctx.wants_keyboard_input()
+                && !Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.leave_panel();
+            }
+
             return;
         }
         let key = |k| ctx.input(|i| i.key_pressed(k));
+        if key(Key::T) {
+            self.open(Panel::Themes);
+            return;
+        }
         if key(Key::F1) {
             self.open(Panel::Support);
             return;
@@ -1581,8 +1484,6 @@ impl eframe::App for App {
         [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        #[cfg(target_os = "macos")]
-        if self.panel != Some(Panel::Link) { self.dockless = Default::default(); }
         let dt = self.tick.elapsed().as_secs_f32().min(0.065);
         self.tick = Instant::now();
         self.frames += 1;
@@ -1618,13 +1519,22 @@ impl eframe::App for App {
                 self.prefs.checked = now;
                 let _ = self.prefs.save();
                 self.browser.fetching = true;
+                self.browser.notify_updates = true;
                 self.background(|| {
                     Message::Catalog(homebrew::load_catalog(false).map_err(|e| e.to_string()))
                 });
             }
             ctx.request_repaint_after(Duration::from_secs(60));
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.browser.busy {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && self.bench.transferring() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.notice = "Wait for the microSD transfer to finish before closing Orbit.".into();
+        } else if closing && self.snapshot.exchange_busy() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.panel = Some(Panel::Storage);
+            self.notice = "Wait for the USB file exchange to finish before closing Orbit.".into();
+        } else if closing && self.browser.busy {
             self.browser.close_blocked = true;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.notice="A file operation is running. Wait for it to finish or stop it before closing Orbit.".into();
@@ -1633,14 +1543,33 @@ impl eframe::App for App {
             }
         }
         self.shortcuts(ctx);
+        if self.shot.is_none() {
+            if self.eclipse.enabled {
+                self.poll_eclipse(ctx);
+            } else {
+                self.bench
+                    .poll_receiver(ctx, self.panel == Some(Panel::Bench));
+            }
+            self.sync_homebrew_usb();
+        }
         CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                if self.eclipse.enabled {
+                    self.eclipse_ui(ui, dt);
+                    return;
+                }
                 let rect = ui.max_rect();
-                let layout = glass::Layout::new(rect, self.full);
-                self.studio_ui(ui, layout, dt);
+                let workspace = self.panel.filter(|p| p.is_workspace());
+                let layout =
+                    glass::Layout::new(rect, self.full && workspace.is_none(), workspace.is_some());
+                if let Some(panel) = workspace {
+                    self.workspace(ui, layout, panel);
+                } else {
+                    self.studio_ui(ui, layout, dt);
+                }
                 if !layout.expanded {
-                    self.sidebar(ui, layout.panes[0].shrink2(vec2(10., 13.)));
+                    self.sidebar(ui, layout.panes[0]);
                 }
                 let drag = ui.interact(
                     Rect::from_min_max(pos2(80., 0.), pos2(rect.right(), 27.)),
@@ -1651,9 +1580,27 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
             });
-        if let Some(panel) = self.panel {
+        if !self.eclipse.enabled && self.panel.is_none() && !self.notice.is_empty() && !self.full {
+            Area::new(Id::new("Gallery notice"))
+                .anchor(Align2::CENTER_TOP, vec2(0., 123.))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(430.);
+                        ui.horizontal(|ui| {
+                            if image_button(ui, "x", "Dismiss gallery notice") {
+                                self.notice.clear();
+                            }
+                            ui.label(&self.notice);
+                        });
+                    });
+                });
+        }
+        if let Some(panel) = self.panel.filter(|p| !p.is_workspace()) {
             self.overlay(ctx, panel);
         }
+        #[cfg(target_os = "macos")]
+        self.settings
+            .sync(&self.prefs, self.browser.loading, self.updater.as_ref());
         if let Some(shot) = &self.shot {
             // A timed capture closes the app. Let the MTP session finish first.
             if self.frames >= self.capture_frame && !self.browser.busy && !self.browser.fetching {
@@ -1683,6 +1630,7 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self) {
         // Native Quit can bypass window-close handling. Allow USB cleanup to finish.
+        self.snapshot.shutdown();
         if let Some(worker) = self.browser.worker.take() {
             self.browser
                 .stop
@@ -1698,9 +1646,22 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result {
-    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--background-agent")) {
+        dockless::background();
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
-        if let Err(e) = orbit_mcp::run() { eprintln!("Orbit MCP: {e}"); }
+        if let Err(e) = orbit_mcp::run() {
+            eprintln!("Orbit MCP: {e}");
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--check-dns") {
+        if let Err(e) = dns::diagnostic() {
+            eprintln!("{e:#}");
+            std::process::exit(1)
+        }
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -1729,14 +1690,27 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let small = std::env::var_os("ORBIT_COMPACT").is_some();
+    // Background restarts must not transfer activation away from another
+    // application. The Dock and Open Orbit still reveal this same window.
+    // Preserve the ordinary GUI argument list for the receiver's role check.
+    let background = cfg!(target_os = "macos")
+        && std::env::var_os("ORBIT_START_HIDDEN").as_deref() == Some(std::ffi::OsStr::new("1"));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Orbit-192.png"))
         .expect("bundled app icon");
     let options = eframe::NativeOptions {
+        #[cfg(target_os = "macos")]
+        event_loop_builder: background.then(|| {
+            Box::new(|el: &mut eframe::EventLoopBuilder<eframe::UserEvent>| {
+                use winit::platform::macos::EventLoopBuilderExtMacOS;
+                el.with_activate_ignoring_other_apps(false);
+            }) as eframe::EventLoopBuilderHook
+        }),
         viewport: ViewportBuilder::default()
+            .with_active(!background)
             .with_transparent(cfg!(target_os = "macos"))
             .with_app_id("orbit-switch")
             .with_icon(icon)
-            .with_inner_size(if small { [920., 650.] } else { [1200., 814.] })
+            .with_inner_size(if small { [920., 650.] } else { [1280., 816.] })
             .with_min_inner_size([916., 650.])
             .with_fullsize_content_view(true)
             .with_title_shown(false)
@@ -1744,7 +1718,18 @@ fn main() -> eframe::Result {
         centered: true,
         ..Default::default()
     };
-    eframe::run_native("Orbit", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(
+        "Orbit",
+        options,
+        Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            if background {
+                let mtm = objc2::MainThreadMarker::new().expect("UI thread");
+                objc2_app_kit::NSApplication::sharedApplication(mtm).hide(None);
+            }
+            Ok(Box::new(App::new(cc)))
+        }),
+    )
 }
 
 #[test]

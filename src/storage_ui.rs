@@ -1,3 +1,5 @@
+mod map;
+pub(crate) mod snapshot;
 use super::*;
 use library::storage::{Report, Request};
 use library::units;
@@ -8,6 +10,7 @@ pub(super) struct View {
     pub selected: std::collections::HashSet<String>,
     pub message: String,
     section: usize,
+    map: map::Map,
 }
 impl View {
     pub fn set(&mut self, report: Report) {
@@ -15,6 +18,7 @@ impl View {
         self.selected.clear();
         self.message.clear();
         self.section = 0;
+        self.map = map::Map::default();
     }
 }
 impl App {
@@ -26,17 +30,25 @@ impl App {
             );
             return;
         }
-        if d.writable
-            && let Some(job) = package_ui::utilities(ui)
-        {
-            self.run(Task::Package(job));
-            return;
-        }
+        ui.spacing_mut().item_spacing.y = 5.;
+        let mut install = None;
+        let mut package = None;
         let mut run = None;
         let mut confirm = None;
         let v = &mut self.browser.storage;
         ui.horizontal_wrapped(|ui|{
-            if panels::primary(ui,"Scan storage"){run=Some(Request::Scan(false))}
+            if panels::primary(ui,if v.report.is_some(){"Rescan"}else{"Scan storage"}){run=Some(Request::Scan(false))}
+            if v.report.is_some(){
+                for (n,label) in ["Map","Findings","Settings","Mac metadata","File types"].iter().enumerate(){
+                    ui.selectable_value(&mut v.section,n,*label);
+                }
+            }
+            ui.menu_button("Tools",|ui|{
+            if d.writable {package=package_ui::utilities(ui);}
+            if let Some(review) = panels::companion_install(ui, d, self.prefs.model) {
+                install = Some(review);
+                ui.close();
+            }
             if ui.button("Duplicates & dependencies").on_hover_text("Compares SHA-256 and checks NRO shared-library references at the card root. This may take several minutes over USB.").clicked(){run=Some(Request::Scan(true))}
             if ui.button("Speed test…").clicked(){
                 confirm=Some((Request::Benchmark,if matches!(d.source,Source::Local(_))&&d.writable{"Write, read and remove a temporary 32 MiB sample on this volume?"}else{"Measure read and hash speed using an existing NRO? No data is written."}.to_owned()));
@@ -44,32 +56,7 @@ impl App {
             if let Source::Local(root)=&d.source && library::storage::ejectable(root) && ui.button("Eject card…").clicked(){
                 confirm=Some((Request::Eject,format!("Eject {}? Close open files on this volume first.",root.display())));
             }
-        });
-        if matches!(d.source, Source::Usb { .. }) {
-            note(
-                ui,
-                "USB scans skip extracted KaiDump archives. Use a card reader to include them. File transfers are unaffected.",
-            );
-        }
-        if !v.message.is_empty() {
-            ui.colored_label(OK, &v.message);
-        }
-        if let Some(report) = &v.report {
-            note(
-                ui,
-                format!(
-                    "{} · {} files · {} folders · {} skipped",
-                    report.filesystem, report.files, report.folders, report.skipped
-                ),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for (n, label) in ["Usage", "Findings", "Settings", "Mac metadata"]
-                    .iter()
-                    .enumerate()
-                {
-                    ui.selectable_value(&mut v.section, n, *label);
-                }
-                if ui
+            if let Some(report)=&v.report && ui
                     .button("Save report…")
                     .on_hover_text("Includes local file paths.")
                     .clicked()
@@ -87,10 +74,57 @@ impl App {
                         Err(e) => format!("Choose an unused file name. {e}"),
                     };
                 }
+            if run.is_some() || confirm.is_some() || package.is_some(){ui.close();}
             });
+            if let Some(r)=&v.report {note(ui,format!("{} files  ·  {} folders  ·  {} skipped",r.files,r.folders,r.skipped));}
+        });
+        if !v.message.is_empty() {
+            ui.colored_label(OK, &v.message);
+        }
+        if let Some(report) = &v.report {
+            if report
+                .findings
+                .contains_key("Incomplete system folder totals")
+            {
+                note(
+                    ui,
+                    "Partial map · System folder scan interrupted. Launch Orbit on the console to measure it directly.",
+                );
+            } else if report
+                .categories
+                .keys()
+                .any(|name| name.starts_with("emuMMC/"))
+            {
+                note(
+                    ui,
+                    "USB file transfer can undercount files over 4 GiB. For full sizes, eject and launch Orbit on the console.",
+                );
+            }
+            if let Some(paths) = report.findings.get("Unreadable") {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 191, 134),
+                        if report.interrupted {
+                            "Partial map  ·  USB timed out before all folders could be read"
+                                .to_string()
+                        } else {
+                            format!(
+                                "Partial map  ·  Couldn’t read {}",
+                                panels::brief(paths[0].split(" · ").next().unwrap_or_default(), 64)
+                            )
+                        },
+                    );
+                    if ui.small_button("Review").clicked() {
+                        v.section = 1;
+                    }
+                });
+            }
             ui.separator();
             match v.section {
-                0 => {
+                0 => v
+                    .map
+                    .show(ui, report, d.name(), matches!(d.source, Source::Usb { .. })),
+                4 => {
                     let sum = report.categories.values().sum::<u64>();
                     ui.strong(format!("{} in visible files", units(sum)));
                     for (name, size) in &report.categories {
@@ -135,11 +169,13 @@ impl App {
                         ui.label("No findings for this scan.");
                     }
                     for (group, paths) in &report.findings {
-                        ui.collapsing(format!("{group} ({})", paths.len()), |ui| {
-                            for path in paths {
-                                ui.label(path);
-                            }
-                        });
+                        CollapsingHeader::new(format!("{group} ({})", paths.len()))
+                            .default_open(group == "Unreadable")
+                            .show(ui, |ui| {
+                                for path in paths {
+                                    ui.label(path);
+                                }
+                            });
                     }
                 }
                 2 => {
@@ -221,7 +257,7 @@ impl App {
             }
         } else if !self.browser.busy {
             ui.add_space(16.);
-            ui.strong("Storage report");
+            ui.strong("Storage map");
             note(
                 ui,
                 "Start with a read-only scan of the selected card or folder. Review file sizes, empty folders, partial transfers, app headers and possible missing assets.",
@@ -230,6 +266,14 @@ impl App {
                 ui,
                 "Speed tests and metadata cleanup require separate confirmation. Duplicate files are never deleted automatically.",
             );
+        }
+        if let Some(review) = install {
+            self.browser.waiting = Some(review);
+            return;
+        }
+        if let Some(job) = package {
+            self.run(Task::Package(job));
+            return;
         }
         if let Some(op) = run {
             self.run(Task::Storage(op));

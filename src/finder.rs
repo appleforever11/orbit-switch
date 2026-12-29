@@ -111,7 +111,7 @@ fn settings() -> bool {
 
 #[derive(Default)]
 pub struct Setup {
-    status: Status,
+    pub(super) status: Status,
     checking: bool,
     retry: bool,
     next: Option<Instant>,

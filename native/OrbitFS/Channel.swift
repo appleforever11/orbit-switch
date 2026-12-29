@@ -5,6 +5,7 @@ import Foundation
 struct Channel {
   let port: UInt16
   let key: String
+  let volumeName: String
   init?(_ resource: FSResource) {
     guard let url = (resource as? FSGenericURLResource)?.url,
       url.scheme == "orbitfs", url.host == "127.0.0.1",
@@ -13,6 +14,11 @@ struct Channel {
     else { return nil }
     self.port = port
     key = url.lastPathComponent
+    switch url.deletingLastPathComponent().lastPathComponent {
+    case "1": volumeName = "Switch microSD"
+    case "2": volumeName = "Switch 2 microSD"
+    default: volumeName = "Orbit microSD"
+    }
   }
   func call(
     _ op: String, _ path: [String], _ offset: Int64 = 0, _ count: Int = 0, body: Data = Data()

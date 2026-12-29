@@ -93,7 +93,7 @@ pub(super) fn app_root(fs: &Fs<'_>) -> Vec<String> {
         vec!["switch".into()]
     }
 }
-async fn rename(fs: &Fs<'_>, dir: &Folder, e: &Entry, to: &str) -> Result<()> {
+pub(super) async fn rename(fs: &Fs<'_>, dir: &Folder, e: &Entry, to: &str) -> Result<()> {
     ensure!(
         !list(fs, dir)
             .await?
@@ -102,6 +102,7 @@ async fn rename(fs: &Fs<'_>, dir: &Folder, e: &Entry, to: &str) -> Result<()> {
         "Destination already exists"
     );
     match fs {
+        Fs::Orbit(link) => link.rename(&orbit::path(dir, &e.name)?, &orbit::path(dir, to)?)?,
         Fs::Local(_) => fs::rename(dir.local.join(&e.name), dir.local.join(to))?,
         Fs::Remote(s) => s
             .rename(e.id.context("Missing handle")?, to)
@@ -113,6 +114,7 @@ async fn rename(fs: &Fs<'_>, dir: &Folder, e: &Entry, to: &str) -> Result<()> {
 pub(super) async fn remove(fs: &Fs<'_>, dir: &Folder, e: &Entry) -> Result<()> {
     ensure!(!e.folder, "Refusing to remove a folder");
     match fs {
+        Fs::Orbit(link) => link.recover(&orbit::path(dir, &e.name)?)?,
         Fs::Local(_) => fs::remove_file(dir.local.join(&e.name))?,
         Fs::Remote(s) => s.delete(e.id.context("Missing handle")?).await?,
     }
@@ -183,6 +185,7 @@ async fn apply(
                 "App folder changed"
             );
             match fs {
+                Fs::Orbit(link) => link.mkdir(&orbit::path(&dir, sub)?)?,
                 Fs::Local(_) => fs::create_dir(dir.local.join(sub))?,
                 Fs::Remote(s) => {
                     s.create_folder(dir.parent, sub).await?;
@@ -248,6 +251,9 @@ pub(super) async fn swap(
     p: &Progress<'_>,
 ) -> Result<()> {
     p.check()?;
+    if let Fs::Orbit(link) = fs {
+        return orbit::swap(link, dir, name, old, original_hash, upload, p);
+    }
     if let Fs::Local(_) = fs {
         let dst = dir.local.join(name);
         if old.is_none() {
@@ -359,7 +365,9 @@ pub(super) async fn prepare(changes: &mut [Change], p: &Progress<'_>) -> Result<
             } else {
                 ensure!(pkg.identity(&title), "Wrong application in download");
             }
-            if pkg.curated
+            // A package tag alone cannot identify the file inside a ZIP.
+            // Validate the executable before touching the destination.
+            if (pkg.curated || c.current.as_ref().is_some_and(|app| pkg.newer(app)))
                 && semver::Version::parse(pkg.version.trim_start_matches('v'))
                     .is_ok_and(|v| v.pre.is_empty())
             {
@@ -368,7 +376,9 @@ pub(super) async fn prepare(changes: &mut [Change], p: &Progress<'_>) -> Result<
                     "Unexpected embedded version"
                 )
             }
-            c.action = Action::Verified(pkg.clone(), Arc::new(file));
+            let mut checked = pkg.clone();
+            checked.recall_archive();
+            c.action = Action::Verified(checked, Arc::new(file));
         }
     }
     Ok(())
@@ -430,6 +440,10 @@ pub(super) async fn run(
         };
         if let Some(path) = &source {
             Upload::homebrew(path)?;
+            if matches!(c.action, Action::Replace(_) | Action::Restore(_)) {
+                // The manual replacement and restore paths can also carry an Orbit NRO.
+                crate::companion::manual(path, drive)?;
+            }
             total = total
                 .checked_add(path.metadata()?.len())
                 .context("Size overflow")?;
@@ -477,6 +491,12 @@ pub(super) async fn run(
                 .await
                 .with_context(|| format!("Could not verify {} after installation", c.target()))?;
             verified.store(i + 1, Ordering::Release);
+            if matches!(c.action, Action::Verified(..))
+                && let Some(old) = c.current.as_ref().and_then(|a| a.checksum.as_deref())
+            {
+                package::refresh_main_receipt(drive, &c.target(), old, &expected)
+                    .context("App verified, but Orbit could not update the package receipt")?;
+            }
         }
     }
     Ok(Output::Saved(if changes.len() == 1 {

@@ -4,6 +4,14 @@ use ab_glyph::{Font, FontRef, ScaleFont, point};
 use image::{Rgba, RgbaImage};
 use std::{env, fs, path::PathBuf};
 
+#[cfg(feature = "unified")]
+mod build_themes;
+#[cfg(feature = "unified")]
+#[path = "../src/icons.rs"]
+mod icons;
+#[cfg(feature = "unified")]
+#[path = "../src/themes/palettes.rs"]
+mod palettes;
 fn atlas(dir: &std::path::Path) {
     let mut data = Vec::new();
     let mut index = Vec::new();
@@ -169,6 +177,43 @@ fn grip(x: f32, y: f32, right: bool, mut c: Color) -> Color {
     }
     mix(c, body, 0.5 - d)
 }
+// The foreground companion has three related surfaces on a continuous
+// background. Composite the static parts here so idle USB polling is cheap.
+fn dashboard(x: f32, y: f32) -> Color {
+    let mut c = [10., 17., 32.];
+    c = mix(
+        c,
+        [30., 88., 109.],
+        glow((x - 160.) / 690., (y + 40.) / 430.),
+    );
+    c = mix(
+        c,
+        [71., 48., 114.],
+        glow((x - 1230.) / 570., (y - 340.) / 390.),
+    );
+    let band = y - 375. + 160. * (x / 355.).sin();
+    c = mix(c, [76., 170., 231.], 0.36 * glow(0., band / 118.));
+    let panel = if y < 484. {
+        dist((x - 640.).abs() - 298., y - 310., 286., 163., 28.)
+    } else {
+        dist(x - 640., y - 551., 584., 56., 28.)
+    };
+    let fill = mix([14., 23., 42.], c, (0.40 - 0.00045 * y).max(0.1));
+    c = mix(c, fill, 0.5 - panel);
+    c = mix(
+        c,
+        [211., 238., 255.],
+        0.17 * (1. - (panel + 0.5).abs()).max(0.),
+    );
+    if (231.0..405.0).contains(&y) {
+        for (cx, right) in [(809., false), (1068., true)] {
+            if (x - cx).abs() < 38. {
+                c = grip((x - cx) * 1.52, (y - 316.) * 1.52, right, c);
+            }
+        }
+    }
+    c
+}
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../assets");
@@ -188,10 +233,27 @@ fn main() {
             .collect();
         fs::write(out.join("version.rs"), format!("{version:?}")).unwrap();
     }
+    #[cfg(feature = "unified")]
+    {
+        for file in [
+            "build_themes.rs",
+            "../src/themes/palettes.rs",
+            "../src/themes/draw.rs",
+            "../src/icons.rs",
+        ] {
+            println!("cargo:rerun-if-changed={file}");
+        }
+        build_themes::build(&out);
+    }
     atlas(&out);
     let mut img = RgbaImage::from_fn(1280, 720, |x, y| {
-        let mut color = studio(x as f32, y as f32);
-        if (292..560).contains(&y) {
+        let unified = cfg!(feature = "unified");
+        let mut color = if unified {
+            dashboard(x as f32, y as f32)
+        } else {
+            studio(x as f32, y as f32)
+        };
+        if !unified && (292..560).contains(&y) {
             for center in [143, 755] {
                 if x.abs_diff(center) < 64 {
                     color = grip(
