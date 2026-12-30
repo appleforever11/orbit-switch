@@ -2,7 +2,7 @@ name: Linux
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'Cargo.*', '.github/workflows/linux.yml', 'scripts/linux.sh', 'assets/**', 'packaging/**']
+    paths: ['src/**', 'Cargo.*', '.github/workflows/linux.yml', 'scripts/linux.sh', 'scripts/appimage.sh', 'assets/**', 'packaging/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libudev-dev libx11-dev libxi-dev libxrandr-dev xvfb xauth mesa-vulkan-drivers libvulkan1
-          sudo apt-get install -y --no-install-recommends gvfs-backends gvfs-daemons dbus-x11 libglib2.0-bin ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils
+          sudo apt-get install -y --no-install-recommends gvfs-backends gvfs-daemons dbus-x11 libglib2.0-bin squashfs-tools zip unzip ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils
           rustup update stable --no-self-update
           rustup default stable
       - name: Build and package
@@ -34,7 +34,7 @@ jobs:
           test -s "$ORBIT_CAPTURE"
           ORBIT_CAPTURE="$RUNNER_TEMP/later.png" ORBIT_CAPTURE_FRAME=89 timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' ./dist/Orbit-linux-x86_64/orbit-switch
           cmp "$ORBIT_CAPTURE" "$RUNNER_TEMP/later.png"
-          for view in privacy welcome support rear; do
+          for view in privacy welcome support rear onboarding demo; do
             ORBIT_VIEW="$view" ORBIT_COMPACT=1 ORBIT_CAPTURE="$RUNNER_TEMP/$view.png" timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' ./dist/Orbit-linux-x86_64/orbit-switch
             test -s "$RUNNER_TEMP/$view.png"
           done
@@ -46,6 +46,27 @@ jobs:
             cmp "packaging/console/$name" "$RUNNER_TEMP/installed/usr/share/orbit-switch/Orbit/$name"
             cmp "packaging/console/$name" "dist/Orbit-linux-x86_64/Orbit/$name"
           done
+          unzip -q dist/*.zip -d "$RUNNER_TEMP/zip"
+          linux="$RUNNER_TEMP/zip/Orbit-linux-x86_64"
+          test -x "$linux/orbit-switch"
+          cmp "$linux/orbit-switch" dist/Orbit-linux-x86_64/orbit-switch
+          export XDG_CACHE_HOME="$RUNNER_TEMP/appcache"
+          for kind in zip AppImage; do
+            program="$linux/orbit-switch"
+            if [[ "$kind" == AppImage ]]; then
+              program=$(realpath dist/*.AppImage)
+              export APPIMAGE_EXTRACT_AND_RUN=1
+            fi
+            ORBIT_CAPTURE="$RUNNER_TEMP/$kind.png" timeout 160s xvfb-run -a -s '-screen 0 1440x900x24' "$program"
+            cmp "$ORBIT_CAPTURE" "$RUNNER_TEMP/$kind.png"
+          done
+          cached=$(find "$XDG_CACHE_HOME/orbit-switch/appimage" -type f -name orbit-switch)
+          cmp "$cached" "$linux/orbit-switch"
+          for model in 1 2; do
+            name=Orbit-Switch$model.nro
+            cmp "$linux/Orbit/$name" "$(dirname "$cached")/Orbit/$name"
+            cmp "$linux/Orbit/$name" "packaging/console/$name"
+          done
           cp "$ORBIT_CAPTURE" dist/linux-preview.png
           cp "$RUNNER_TEMP/rear.png" dist/linux-rear.png
       - name: Run the hardware-independent tests
@@ -54,7 +75,7 @@ jobs:
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" ORBIT_CAPTURE=headless WGPU_BACKEND=vulkan
           export ORBIT_ECLIPSE_TEST_OUTPUT="$RUNNER_TEMP/parity"
           cargo test --locked --release --bin orbit-switch eclipse_offscreen_routes -- --ignored
-          cp "$RUNNER_TEMP"/parity/{full-*,small-*,rear,connector,rocker}.jpg dist/
+          cp "$RUNNER_TEMP"/parity/{full-*,small-*,rear,connector,rocker,detached,joy-*,intro-*,demo-*}.jpg dist/
           node --test services/google/test.cjs
       - name: Exercise the file manager through a private GVfs session
         run: |
@@ -65,7 +86,8 @@ jobs:
           name: Orbit-linux-x86_64
           path: |
             dist/*.deb
-            dist/*.tar.gz
+            dist/*.zip
+            dist/*.AppImage
             dist/*.jpg
             dist/linux-preview.png
             dist/linux-rear.png

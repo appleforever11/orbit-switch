@@ -24,7 +24,13 @@ fn surface(
             app.shortcuts(ctx);
             CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| app.eclipse_ui(ui, 1. / 60.));
+                .show(ctx, |ui| {
+                    if let Some(t) = &mut app.tour {
+                        let _ = t.show(ui, &mut app.studio, &mut app.eclipse);
+                    } else {
+                        app.eclipse_ui(ui, 1. / 60.)
+                    }
+                });
         },
     );
     let mut rr = gpu.renderer.write();
@@ -225,6 +231,16 @@ fn eclipse_offscreen_routes() -> anyhow::Result<()> {
     image_file(&im, &dest, "gallery")?;
     app.prefs.reduced_motion = true;
     app.full = true;
+    for (yaw, tilt, name) in [
+        (0., 0.145, "front"),
+        (-0.47, -0.16, "perspective"),
+        (2.62, -0.65, "shoulder-angle"),
+    ] {
+        app.angle = yaw;
+        app.tilt = tilt;
+        app.eclipse.goal = None;
+        image_file(&surface(&mut app, &gpu, [2000, 1170], vec![])?, &dest, name)?;
+    }
     app.pose(2);
     image_file(
         &surface(&mut app, &gpu, [1792, 1050], vec![])?,
@@ -252,6 +268,26 @@ fn eclipse_offscreen_routes() -> anyhow::Result<()> {
             label,
         )?;
     }
+    app.angle = std::f32::consts::PI;
+    app.tilt = -0.145;
+    app.eclipse.goal = None;
+    app.zoom = 5.7;
+    app.studio.detail_center = Some([-116., 39.]);
+    let release = surface(&mut app, &gpu, [1500, 1100], vec![])?;
+    image_file(
+        &image::imageops::crop_imm(&release, 130, 154, 1240, 800).to_image(),
+        &dest,
+        "joy-release",
+    )?;
+    app.studio.detail_center = None;
+    app.zoom = 1.;
+    app.angle = 2.93;
+    app.tilt = 0.72;
+    image_file(
+        &surface(&mut app, &gpu, [3000, 1660], vec![])?,
+        &dest,
+        "joy-bottom",
+    )?;
     app.angle = 2.89;
     app.tilt = -0.52;
     image_file(
@@ -295,6 +331,33 @@ fn eclipse_offscreen_routes() -> anyhow::Result<()> {
         &dest,
         "detached",
     )?;
+    for (side, label) in [(-1., "left"), (1., "right")] {
+        for (spread, view) in [(true, "rail"), (false, "face")] {
+            app.apart = spread;
+            app.angle = 0.;
+            app.tilt = 0.145;
+            app.eclipse.goal = None;
+            app.zoom = if spread { 3.41 } else { 2.88 };
+            app.studio.detail_center = Some([side * if spread { 144. } else { 116. }, 0.]);
+            let shot = surface(&mut app, &gpu, [1400, 1900], vec![])?;
+            let area = image::imageops::crop_imm(&shot, 318, 135, 764, 1670).to_image();
+            image_file(&area, &dest, &format!("joy-{label}-{view}"))?;
+        }
+        app.tilt = std::f32::consts::FRAC_PI_2 + 0.145;
+        app.studio.detail_center = Some([side * 124.8, 6.]);
+        app.zoom = 5.8;
+        let shot = surface(&mut app, &gpu, [1440, 900], vec![])?;
+        let area = image::imageops::crop_imm(&shot, 60, 158, 1320, 636).to_image();
+        image_file(&area, &dest, &format!("joy-{label}-top"))?;
+        app.tilt = 0.145 - 1.06;
+        app.zoom = 2.45;
+        app.studio.detail_center = Some([side * 117., 6.]);
+        let shot = surface(&mut app, &gpu, [1440, 1120], vec![])?;
+        let area = image::imageops::crop_imm(&shot, 327, 165, 786, 860).to_image();
+        image_file(&area, &dest, &format!("joy-{label}-low"))?;
+    }
+    app.studio.detail_center = None;
+    app.pose(1);
     app.full = false;
     for sheet in [
         Sheet::Tools,
@@ -315,5 +378,37 @@ fn eclipse_offscreen_routes() -> anyhow::Result<()> {
         )?;
         app.eclipse.sheet = None;
     }
+    for (demo, count) in [(false, 4), (true, 6)] {
+        for i in 0..count {
+            let mut t = tour::Tour::new(true, demo);
+            if demo {
+                t.tab = i;
+            } else {
+                t.step = i;
+            }
+            app.tour = Some(t);
+            let label = if demo { "demo" } else { "intro" };
+            for size in [[916, 650], [1280, 816]] {
+                let _ = surface(&mut app, &gpu, size, vec![])?;
+                let im = surface(&mut app, &gpu, size, vec![])?;
+                image_file(&im, &dest, &format!("{label}-{i}-{}", size[0]))?;
+            }
+        }
+    }
+    app.tour = None;
+    app.full = true;
+    app.apart = false;
+    app.eclipse.goal = None;
+    app.studio.isolate_right();
+    app.angle = std::f32::consts::FRAC_PI_2;
+    app.tilt = 0.;
+    app.zoom = 7.2;
+    app.studio.detail_center = Some([-1.4, 18.0]);
+    let side = surface(&mut app, &gpu, [1740, 1630], vec![])?;
+    image_file(
+        &image::imageops::crop_imm(&side, 230, 175, 1280, 1370).to_image(),
+        &dest,
+        "joy-side",
+    )?;
     Ok(())
 }

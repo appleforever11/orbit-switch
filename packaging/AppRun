@@ -1,0 +1,24 @@
+#!/bin/bash
+# FUSE mount paths change on every launch. Give the UI, receiver and MCP
+# one stable executable inode per payload, even after the mount disappears.
+set -euo pipefail
+umask 077
+src="$(cd "$(dirname "$0")" && pwd)/usr/lib/orbit"
+base="${XDG_CACHE_HOME:-$HOME/.cache}/orbit-switch/appimage"
+mkdir -p "$base"
+[[ -O "$base" && ! -L "$base" ]]
+digest=$(sha256sum < "$src/manifest.sha256")
+dest="$base/${digest%% *}"
+if [[ ! -d "$dest" ]]; then
+  tmp=$(mktemp -d "$base/stage.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  cp -R "$src/." "$tmp/"
+  (cd "$tmp" && sha256sum --quiet -c manifest.sha256)
+  # A competing first launch may have completed the same install.
+  mv -T "$tmp" "$dest" 2>/dev/null || [[ -d "$dest" ]]
+  if [[ -d "$tmp" ]]; then rm -rf -- "$tmp"; fi
+  trap - EXIT
+fi
+[[ -O "$dest" && ! -L "$dest" && -x "$dest/orbit-switch" && ! -L "$dest/orbit-switch" ]]
+(cd "$dest" && sha256sum --quiet -c "$src/manifest.sha256")
+exec "$dest/orbit-switch" "$@"

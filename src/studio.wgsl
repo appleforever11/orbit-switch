@@ -33,9 +33,12 @@ struct Surface {
 };
 @vertex fn mesh(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) m:f32,
     @location(3) uv:vec2f,@location(4) side:f32,@builtin(instance_index) inst:u32)->Surface {
-    let orig=p+vec3f(side*s.pose.z,0.,0.);
+    // Turn detached Joy-Con 2 inward to expose the rail without moving the screen.
+    let twist=side*smoothstep(5.,26.,s.pose.z)*select(0.,0.64,s.pose.w>.5);
+    let pivot=vec3f(side*118.,0.,0.);
+    let orig=ry(p-pivot,twist)+pivot+vec3f(side*s.pose.z,0.,0.);
     var v=ry(rx(orig,s.pose.y),s.pose.x);
-    var normal=ry(rx(n,s.pose.y),s.pose.x);
+    var normal=ry(rx(ry(n,twist),s.pose.y),s.pose.x);
     if inst==0u {v.y=-2.*s.view.w-v.y; normal.y=-normal.y;}
     v=rx(v,camera);
     normal=rx(normal,camera);
@@ -141,6 +144,25 @@ fn live_pixel(uv:vec2f)->vec3f {
     if any(coord<vec2f(0.)) || any(coord>vec2f(1.)) {return vec3f(0.);}
     return textureSampleLevel(photo,linear_sampler,coord,0.).rgb;
 }
+// Recessed legends on the curved shoulder paddles. Top view is +Y.
+fn segment_distance(pt:vec2f,a:vec2f,b:vec2f)->f32 {
+    let v=b-a;
+    return length(pt-a-v*clamp(dot(pt-a,v)/dot(v,v),0.,1.));
+}
+fn shoulder_letter(q:vec2f,right:bool)->f32{
+    let stem=segment_distance(q,vec2f(-.68,-1.),vec2f(-.68,1.));
+    if !right {return min(stem,segment_distance(q,vec2f(-.68,-1.),vec2f(.62,-1.)));}
+    let bowl=abs(length(vec2f(max(0.,q.x-.14),q.y-.50))-.5);
+    return min(stem,min(select(3.,bowl,q.x>=-.68),segment_distance(q,vec2f(-.06,0.),vec2f(.72,-1.))));
+}
+fn shoulder_legend(p:vec3f)->f32{
+    let rear=p.z< -5.37;
+    let q=vec2f(p.x-sign(p.x)*116.4,-p.z-select(1.50,11.25,rear));
+    if !rear {return shoulder_letter(q,p.x>0.);}
+    let z=q+vec2f(1.,0.);
+    let ends=segment_distance(vec2f(z.x,abs(z.y)),vec2f(-.7,1.),vec2f(.7,1.));
+    return min(shoulder_letter(q-vec2f(1.,0.),p.x>0.),min(ends,segment_distance(z,vec2f(-.7,-1.),vec2f(.7,1.))));
+}
 @fragment fn shade(f:Surface)->@location(0) vec4f {
     let surface=i32(f.attrs.x);
     // Only the physical display receives live video. Bypass the glass
@@ -182,10 +204,12 @@ fn live_pixel(uv:vec2f)->vec3f {
             paint=vec3f(.88,.9,.948);gloss=.18;
         }
         case 19: {
-            // Open just the top shell into the modeled USB-C recess.
+            // Recess both USB-C sockets through the tablet shell.
+            if f.local.y < -56. && length(vec2f(max(abs(f.local.x)-3.,0.),f.local.z))<2.22 {discard;}
             if f.local.y>56. && length(vec2f(max(abs(f.uv.x)-3.,0.),f.uv.y))<2.22 {discard;}
         }
         case 20: {paint=vec3f(.44,.46,.51);gloss=.85;spec=1.35;grain=.012;}
+        case 22: {paint=pair*.39;gloss=.23;spec=.18;}
         case 21: {paint=vec3f(.84,.61,.32);gloss=.72;spec=1.15;grain=.006;}
         case 18: {
             if s.left.w>.5 {discard;}
@@ -203,7 +227,7 @@ fn live_pixel(uv:vec2f)->vec3f {
     var col=paint*light+rim*(.22+edge*.85)*spec+gloss*(band+softbox+edge*.17);
     if surface==3 && s.pose.w>.5 {
         let adjacent=abs(f.local.x)-117.62;
-        let elev=f.local.y-select(27.94,-1.25,f.attrs.y>.0);
+        let elev=f.local.y-select(29.35,-0.72,f.attrs.y>.0);
         let radius=length(vec2f(adjacent,elev));
         if f.local.z>6.5 { col*=1.-.33*exp(-max(radius-9.,0.)*.52); }
         if f.local.z< -6.5 {
@@ -211,13 +235,41 @@ fn live_pixel(uv:vec2f)->vec3f {
             // curves from the release recess into the broad back of the grip.
             let wrap=smoothstep(22.,35.,f.local.y)*smoothstep(6.8,9.5,-f.local.z);
             let strip=pow(sat(dot(rd,normalize(vec3f(.52*sign(rd.x),.12,1.)))),13.);
-            col+=vec3f(.14,.155,.18)*strip*wrap;
+            col+=vec3f(.076,.081,.089)*strip*wrap;
             let tag=abs(f.local.x)-108.;
             let oval=length(vec2f(tag,max(abs(f.local.y-15.)-6.1,0.)));
             if abs(oval-1.9)<.19 {col*=.4;}
             if (abs(tag)<1. && abs(f.local.y-15.)<6. && fract(f.local.y*.95)>.38) ||
                (abs(tag)<3.5 && f.local.y<4. && f.local.y> -28. && fract(f.local.y*1.6)>.3 && sin(tag*3.)>-.18) {col*=.61;}
         }
+    }
+    if surface==5 && s.pose.w>.5 && f.local.y>30. && abs(f.local.x)>101. {
+        // Molded keys pick up a softer reflection than the bezel.
+        col=mix(col,paint*light+vec3f(.045)*edge+gloss*softbox,.57);
+    }
+    if s.pose.w>.5 && f.uv.y>=1. && f.local.z < -9. && abs(f.attrs.y)>.5 && surface!=7 {
+        // Grazing highlights on the rolled inner lip and the outer return.
+        let u=f.uv.x;
+        let highlight=.086*exp(-sq((u-.21)/.084))+.062*exp(-sq((u-.84)/.035));
+        let face=smoothstep(.09,.31,u)*(1.-smoothstep(.68,.76,u));
+        col+=vec3f(.96,.985,1.)*(highlight+.05*face)*(.75+.4*sat(n.z));
+    }
+    // A shallow engraved channel with a dark floor and opposed bevels.
+    if s.pose.w>.5 && f.uv.y>=1. && f.local.y>52. && abs(abs(f.local.x)-116.4)<3. && surface!=7 {
+        let dist=shoulder_legend(f.local);
+        let delta=vec3f(.026,0.,.043);
+        let slope=(shoulder_legend(f.local+delta)-shoulder_legend(f.local-delta))*10.;
+        let rim=smoothstep(.045,.115,dist)*(1.-smoothstep(.115,.19,dist));
+        col=mix(col,col*.38,1.-smoothstep(.07,.16,dist))+vec3f(.27)*rim*slope;
+    }
+    if surface==14 && s.pose.w>.5 && f.local.z < -7. && abs(f.local.x)<113. && f.local.y<43. {
+        col=paint*light+vec3f(.065)*edge+.36*softbox+.035;
+    }
+    if surface==6 && s.pose.w>.5 && f.local.z>13.4 {
+        let offset=abs(vec2f(abs(f.local.x)-117.62,f.local.y-select(29.35,-.72,f.attrs.y>0.)));
+        let d=length(offset);
+        if d>5.58 && d<7.73 {col*=.63+.37*smoothstep(.055,.149,min(offset.x,offset.y));}
+        if d<5.54 {col+=.042*sat(n.z);}
     }
     col+=grain*noise(f.clip.xy);
     if surface==1 || surface==2 {

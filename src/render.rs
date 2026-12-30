@@ -9,7 +9,7 @@ const MSAA: u32 = 4;
 pub type Rgb = [u8; 3];
 pub const DEFAULT_COLORS: [[Rgb; 2]; 2] = [
     [[0, 190, 222], [255, 65, 64]],
-    [[27, 199, 255], [255, 89, 55]],
+    [[27, 199, 255], [255, 103, 41]],
 ];
 
 pub struct View {
@@ -692,5 +692,27 @@ mod eclipse_tests {
         studio.draw(area, 1., &view);
         assert_eq!(read(&studio)?[0][3], 255);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Studio {
+    pub(crate) fn isolate_right(&mut self) {
+        let m = Mesh::isolated_right();
+        let buffer = |usage, contents: &[u8]| {
+            self.state
+                .device
+                .create_buffer_init(&gpu::util::BufferInitDescriptor {
+                    label: Some("Isolated right controller"),
+                    usage,
+                    contents,
+                })
+        };
+        self.data[1] = Geometry {
+            vertices: buffer(gpu::BufferUsages::VERTEX, bytemuck::cast_slice(&m.vertices)),
+            indices: buffer(gpu::BufferUsages::INDEX, bytemuck::cast_slice(&m.indices)),
+            count: m.indices.len() as u32,
+        };
+        self.last = None;
     }
 }
