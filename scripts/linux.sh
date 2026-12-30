@@ -19,11 +19,12 @@ done
 install -m755 target/release/orbit-switch "$dir/orbit-switch"
 cp assets/Orbit.png assets/*LICENSE.txt README.md "$dir/"
 mkdir -p "$dir/docs/screenshots" "$dir/assets" "$dir/companion/licenses"
-cp docs/{privacy,releasing,Orbit-2.0.0,orbit-agent,capture-studio,usb-compatibility}.md "$dir/docs/"
+cp docs/{privacy,releasing,Orbit-2.0.1,orbit-agent,capture-studio,usb-compatibility}.md "$dir/docs/"
 cp assets/Orbit-192.png assets/*LICENSE.txt "$dir/assets/"
 cp companion/licenses/*.txt "$dir/companion/licenses/"
 cp docs/screenshots/*.jpg "$dir/docs/screenshots/"
-tar -C dist -czf "dist/Orbit-$version-linux-x86_64.tar.gz" Orbit-linux-x86_64
+(cd dist && zip -q -r -X -FS "Orbit-$version-linux-x86_64.zip" Orbit-linux-x86_64)
+bash scripts/appimage.sh
 install -Dm755 "$dir/orbit-switch" "$deb/usr/bin/orbit-switch"
 install -Dm644 assets/Orbit.png "$deb/usr/share/icons/hicolor/1024x1024/apps/orbit-switch.png"
 install -Dm644 assets/Orbit-192.png "$deb/usr/share/icons/hicolor/192x192/apps/orbit-switch.png"

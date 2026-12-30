@@ -2,8 +2,8 @@
 <h1 align="center">Orbit 2.0 · Eclipse</h1>
 <p align="center">A 3D console gallery, capture studio and USB workspace for Switch and Switch 2</p>
 <p align="center">
-  <a href="https://github.com/appleforever11/orbit-switch/releases/tag/v2.0.0"><strong>Download for macOS and Linux</strong></a> ·
-  <a href="docs/Orbit-2.0.0.md">Release notes</a> ·
+  <a href="https://github.com/appleforever11/orbit-switch/releases/tag/v2.0.1"><strong>Download for macOS and Linux</strong></a> ·
+  <a href="docs/Orbit-2.0.1.md">Release notes</a> ·
   <a href="docs/capture-studio.md">Capture Studio</a> ·
   <a href="docs/orbit-agent.md">AI setup</a> ·
   <a href="https://github.com/appleforever11/orbit-switch/issues">Report a problem</a>
@@ -28,19 +28,20 @@ The gallery works offline. Live gameplay requires a compatible Switch 2 already 
 
 | Platform | Package | Installation |
 | --- | --- | --- |
-| Apple silicon, macOS 13 or later | [Orbit-2.0.0-macOS-arm64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.0/Orbit-2.0.0-macOS-arm64.zip) | Unzip and copy Orbit to Applications. |
-| Ubuntu 24.04, AMD64 | [orbit-switch_2.0.0_amd64.deb](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.0/orbit-switch_2.0.0_amd64.deb) | Install with your software center or run the command below from the download folder. |
-| Linux x86-64, glibc 2.39 or later | [Orbit-2.0.0-linux-x86_64.tar.gz](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.0/Orbit-2.0.0-linux-x86_64.tar.gz) | Extract the entire folder and run `./orbit-switch` from inside it. |
+| Apple silicon, macOS 13 or later | [Orbit-2.0.1-macOS-arm64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.1/Orbit-2.0.1-macOS-arm64.zip) | Unzip and copy Orbit to Applications. |
+| Ubuntu 24.04, AMD64 | [orbit-switch_2.0.1_amd64.deb](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.1/orbit-switch_2.0.1_amd64.deb) | Install with your software center or run the command below from the download folder. |
+| Linux x86-64, AppImage | [Orbit-2.0.1-x86_64.AppImage](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.1/Orbit-2.0.1-x86_64.AppImage) | Make executable with `chmod +x Orbit-2.0.1-x86_64.AppImage` and run it. |
+| Linux x86-64, glibc 2.39 or later | [Orbit-2.0.1-linux-x86_64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.0.1/Orbit-2.0.1-linux-x86_64.zip) | Extract the entire folder and run `./orbit-switch` from inside it. |
 
 ```sh
-sudo apt install ./orbit-switch_2.0.0_amd64.deb
+sudo apt install ./orbit-switch_2.0.1_amd64.deb
 ```
 
-For Linux, install a working graphics driver and the X11 or Wayland libraries. FFmpeg supplies video tools, Tesseract with English language data supplies OCR, and `xdg-utils` opens local files. For the portable package on Ubuntu, install the runtime tools with `sudo apt install ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils libxkbcommon0 libxkbcommon-x11-0 libvulkan1`. Desktop mounting also uses GVfs. Keep the desktop, receiver and MCP registrations on the same installed build.
+For Linux, install a working graphics driver and the X11 or Wayland libraries. FFmpeg supplies video tools, Tesseract with English language data supplies OCR, and `xdg-utils` opens local files. The AppImage and ZIP target glibc 2.39 or newer. Without FUSE, launch with `APPIMAGE_EXTRACT_AND_RUN=1 ./Orbit-2.0.1-x86_64.AppImage`. The AppImage caches a verified copy in `$XDG_CACHE_HOME/orbit-switch/appimage` (default `~/.cache/orbit-switch/appimage`) so the receiver and desktop share an executable. For either portable package on Ubuntu, install the runtime tools with `sudo apt install ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils libxkbcommon0 libxkbcommon-x11-0 libvulkan1`. Desktop mounting also uses GVfs. Keep the desktop, receiver and MCP registrations on the same installed build.
 
 ## Getting started
 
-On first launch choose whether to share optional usage counts. Both choices open the same guide. After setup, use **1–6** to switch workspaces. Use **F** for focus mode and **Esc** to return.
+Choose **Set up Orbit**, **Try demo** or **Skip setup** at launch. The demo simulates all six workspaces without a Switch or an AI account. Reopen the guide or demo from the sliders menu. Entering the real workspace for the first time prompts you about optional usage counts. After setup, use **1–6** to switch workspaces. Use **F** for focus mode and **Esc** to return.
 
 | Goal | Connection |
 | --- | --- |
@@ -79,7 +80,7 @@ On macOS, Sparkle checks for signed releases and asks before installation. Use *
 
 Open **Help & feedback** from workspace settings or press **F1**. Choose **Bug report**, **Feature request** or **Feedback**. **Generate local log** lets you inspect, save or copy a session log. Including it is optional and off by default. **Review report** shows what will be shared. Send privately to the developer or copy the report and finish a public issue on GitHub.
 
-On first launch Orbit asks whether to share anonymous daily activity and tool counts. All tools work with sharing off. You can change the choice in **Help & feedback → Privacy**. [Read what Orbit sends and stores](docs/privacy.md).
+Before opening the real workspace Orbit asks whether to share anonymous daily activity and tool counts. All tools work with sharing off. You can change the choice in **Help & feedback → Privacy**. [Read what Orbit sends and stores](docs/privacy.md).
 
 ## Eclipse gallery
 

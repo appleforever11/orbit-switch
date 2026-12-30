@@ -300,7 +300,8 @@ struct App {
     browser: Browser,
     snapshot: storage_ui::snapshot::Viewer,
     panel: Option<Panel>,
-    welcome_pending: bool,
+    tour: Option<eclipse::tour::Tour>,
+    pending_destination: Option<Panel>,
     tick: Instant,
     angle: f32,
     tilt: f32,
@@ -325,22 +326,10 @@ impl App {
         let shot = std::env::var_os("ORBIT_CAPTURE").map(PathBuf::from);
         // Documentation captures must never enumerate a user's media.
         let offline = shot.is_some() && std::env::var_os("ORBIT_LIVE_CAPTURE").is_none();
+        let welcome = shot.is_none() && service::consent().is_none();
+        let offline = offline || welcome;
         if !offline {
-            let (events, ctx2) = (tx.clone(), ctx.clone());
-            thread::spawn(move || {
-                let mut prev = None;
-                loop {
-                    let current = library::poll_sources().map_err(|e| e.to_string());
-                    if prev.as_ref() != Some(&current) {
-                        prev = Some(current.clone());
-                        if events.send(Message::Devices(current)).is_err() {
-                            break;
-                        }
-                        ctx2.request_repaint();
-                    }
-                    thread::sleep(Duration::from_secs(3));
-                }
-            });
+            Self::watch_media(&tx, &ctx);
         }
         let mark = image::load_from_memory(include_bytes!("../assets/Orbit-192.png"))
             .expect("bundled Orbit mark")
@@ -388,7 +377,7 @@ impl App {
             finder: Default::default(),
             support: support::Support::new(shot.is_some()),
             #[cfg(target_os = "macos")]
-            updater: if shot.is_none() {
+            updater: if !offline {
                 updater::Updater::start()
             } else {
                 None
@@ -413,7 +402,8 @@ impl App {
             snapshot: Default::default(),
             bench: Default::default(),
             panel: None,
-            welcome_pending: false,
+            tour: None,
+            pending_destination: None,
             tick: Instant::now(),
             angle: match view.as_str() {
                 "rear" => 3.04,
@@ -493,11 +483,48 @@ impl App {
         {
             app.connect(Source::Local(root.into()));
         }
-        if app.shot.is_none() && app.support.consent.is_none() {
-            app.welcome_pending = true;
-            app.open(Panel::Privacy);
+        if welcome || (app.shot.is_some() && matches!(view.as_str(), "onboarding" | "demo")) {
+            app.tour = Some(eclipse::tour::Tour::new(welcome, view == "demo"));
         }
         app
+    }
+    fn watch_media(tx: &Sender<Message>, ctx: &Context) {
+        {
+            let (events, ctx2) = (tx.clone(), ctx.clone());
+            thread::spawn(move || {
+                let mut prev = None;
+                loop {
+                    let current = library::poll_sources().map_err(|e| e.to_string());
+                    if prev.as_ref() != Some(&current) {
+                        prev = Some(current.clone());
+                        if events.send(Message::Devices(current)).is_err() {
+                            break;
+                        }
+                        ctx2.request_repaint();
+                    }
+                    thread::sleep(Duration::from_secs(3));
+                }
+            });
+        }
+    }
+    fn enter_workspace(&mut self, first: bool, target: Option<Panel>) {
+        self.studio.clear_eclipse_live();
+        self.eclipse.presented = None;
+        if first && self.shot.is_none() {
+            Self::watch_media(&self.tx, &self.ui_ctx);
+            self.incoming = link::monitor(self.ui_ctx.clone());
+            #[cfg(target_os = "macos")]
+            {
+                self.updater = updater::Updater::start();
+            }
+            self.pending_destination = target;
+            self.open(Panel::Privacy);
+        } else if let Some(panel) = target {
+            self.open(panel)
+        } else {
+            self.leave_panel()
+        }
+        self.ui_ctx.request_repaint();
     }
     fn background(&self, f: impl FnOnce() -> Message + Send + 'static) {
         let tx = self.tx.clone();
@@ -724,8 +751,8 @@ impl App {
         }
     }
     fn finish_privacy(&mut self) {
-        if std::mem::take(&mut self.welcome_pending) {
-            self.open(Panel::Welcome);
+        if let Some(panel) = self.pending_destination.take() {
+            self.open(panel);
         } else {
             self.panel = None;
         }
@@ -1480,6 +1507,36 @@ impl App {
         }
     }
 }
+impl App {
+    fn capture_view(&mut self, ctx: &Context) {
+        if let Some(shot) = &self.shot {
+            // A timed capture closes the app. Let the MTP session finish first.
+            if self.frames >= self.capture_frame && !self.browser.busy && !self.browser.fetching {
+                self.capture_frame = u32::MAX;
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+            if let Some(pic) = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            }) {
+                let data: Vec<_> = pic.pixels.iter().flat_map(|v| v.to_array()).collect();
+                if let Err(e) = image::save_buffer(
+                    shot,
+                    &data,
+                    pic.width() as u32,
+                    pic.height() as u32,
+                    image::ColorType::Rgba8,
+                ) {
+                    eprintln!("{e}");
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
 impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0.; 4]
@@ -1488,6 +1545,21 @@ impl eframe::App for App {
         let dt = self.tick.elapsed().as_secs_f32().min(0.065);
         self.tick = Instant::now();
         self.frames += 1;
+        if let Some(mut tour) = self.tour.take() {
+            let mut next = None;
+            CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    next = tour.show(ui, &mut self.studio, &mut self.eclipse);
+                });
+            if let Some(target) = next {
+                self.enter_workspace(tour.first, target);
+            } else {
+                self.tour = Some(tour);
+            }
+            self.capture_view(ctx);
+            return;
+        }
         if ctx.input(|i| !i.events.is_empty() && i.focused) {
             self.support.active();
         }
@@ -1602,32 +1674,7 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         self.settings
             .sync(&self.prefs, self.browser.loading, self.updater.as_ref());
-        if let Some(shot) = &self.shot {
-            // A timed capture closes the app. Let the MTP session finish first.
-            if self.frames >= self.capture_frame && !self.browser.busy && !self.browser.fetching {
-                self.capture_frame = u32::MAX;
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
-            }
-            if let Some(pic) = ctx.input(|i| {
-                i.events.iter().find_map(|ev| match ev {
-                    Event::Screenshot { image, .. } => Some(image.clone()),
-                    _ => None,
-                })
-            }) {
-                let data: Vec<_> = pic.pixels.iter().flat_map(|v| v.to_array()).collect();
-                if let Err(e) = image::save_buffer(
-                    shot,
-                    &data,
-                    pic.width() as u32,
-                    pic.height() as u32,
-                    image::ColorType::Rgba8,
-                ) {
-                    eprintln!("{e}");
-                }
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            ctx.request_repaint();
-        }
+        self.capture_view(ctx);
     }
     fn on_exit(&mut self) {
         // Native Quit can bypass window-close handling. Allow USB cleanup to finish.
@@ -1640,6 +1687,7 @@ impl eframe::App for App {
         }
         drop(self.browser.mount.take());
         if self.shot.is_none()
+            && !self.tour.as_ref().is_some_and(|t| t.first)
             && let Err(e) = self.prefs.save()
         {
             eprintln!("Could not save preferences: {e}");

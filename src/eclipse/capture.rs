@@ -591,7 +591,18 @@ impl App {
             ui.checkbox(&mut self.prefs.reduced_motion,"Reduce motion and increase contrast");
             ui.checkbox(&mut self.prefs.display,"Show wallpaper in Gallery");
             if self.prefs.model==Generation::Two{ui.checkbox(&mut self.prefs.lid,"Show kickstand");}
-            note(ui,"1–6 switch tools. Double-click the model for Studio. F toggles focus. Escape returns.");
+            let idle=!self.browser.busy && self.browser.waiting.is_none() && self.browser.verification.is_none() && !self.snapshot.exchange_busy() && !self.bench.transferring() && !self.orbit_scan_busy() && !self.bench.eclipse_pending() && self.bench.eclipse_status()["recording"]!=true && self.bench.eclipse_status()["finishing"]!=true;
+            ui.horizontal(|ui|{
+                for (label,demo) in [("Setup guide",false),("Try demo",true)] {
+                    if ui.add_enabled(idle,Button::new(label)).clicked(){
+                        self.bench.eclipse_poll(ui.ctx(),0);
+                        self.studio.clear_eclipse_live();
+                        self.tour=Some(tour::Tour::new(false,demo));
+                        close=true;
+                    }
+                }
+            });
+            if !idle {note(ui,"Finish ongoing tasks before opening setup or demo.");}
         }
         Sheet::Quality=>{
             for (key,title) in [("720p60","720p60  ·  Recommended for file transfers"),("720p30","720p30  ·  Lower recording load"),("1080p","1080p  ·  More detail")]{if ui.add_enabled(ready,Button::new(title)).clicked(){

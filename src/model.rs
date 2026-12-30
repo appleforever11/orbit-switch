@@ -1,7 +1,9 @@
 //! Dimensions in millimetres. +Z faces the player. All moving parts share the
 //! same origin so that both the real and reflected passes can use one mesh.
+mod joy_rail;
 mod top_keys;
 mod top_usb;
+mod underside;
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -65,6 +67,7 @@ enum Finish {
     TopShell,
     Socket,
     Contact,
+    Recess,
 }
 use Finish::*;
 #[derive(Default)]
@@ -253,6 +256,16 @@ impl Mesh {
                 [0., 0.42, 0.5, -1.],
                 [0.5, -1., 0.95, 1.],
             ],
+            'L' => &[[-0.58, 1., -0.58, -1.], [-0.58, -1., 0.68, -1.]],
+            'R' => &[
+                [-0.63, 1., -0.63, -1.],
+                [-0.63, 1., 0.36, 1.],
+                [0.36, 1., 0.72, 0.73],
+                [0.72, 0.73, 0.72, 0.26],
+                [0.72, 0.26, 0.38, 0.],
+                [0.38, 0., -0.63, 0.],
+                [0., 0., 0.73, -1.],
+            ],
             'I' => &[[0., 1., 0., -1.]],
             'T' => &[[-0.78, 1., 0.78, 1.], [0., 1., 0., -1.]],
             'H' => &[
@@ -295,7 +308,76 @@ impl Mesh {
         }
     }
     fn stick(&mut self, x: f32, y: f32, two: bool) {
-        let r = if two { 9.01 } else { 7.65 };
+        if two {
+            self.turned(
+                x,
+                y,
+                &[
+                    (9.73, 6.88),
+                    (9.56, 7.33),
+                    (9.23, 7.68),
+                    (8.42, 7.75),
+                    (7.97, 7.53),
+                    (0., 7.50),
+                ],
+                Accent,
+            );
+            self.turned(
+                x,
+                y,
+                &[
+                    (7.93, 7.39),
+                    (7.14, 7.87),
+                    (5.04, 8.96),
+                    (3.95, 10.45),
+                    (4.25, 11.86),
+                    (0., 12.),
+                ],
+                Rubber,
+            );
+            self.turned(
+                x,
+                y,
+                &[
+                    (0., 11.39),
+                    (7.15, 11.63),
+                    (8.35, 11.84),
+                    (8.78, 12.28),
+                    (8.79, 12.88),
+                    (8.49, 13.42),
+                    (7.63, 13.81),
+                    (6.62, 13.94),
+                    (5.97, 13.77),
+                    (5.84, 13.55),
+                    (5.71, 13.46),
+                    (5.57, 13.47),
+                    (5.47, 13.56),
+                    (5.39, 13.72),
+                    (5.25, 13.91),
+                    (5.04, 14.07),
+                    (4.68, 14.22),
+                    (4.19, 14.35),
+                    (3.58, 14.48),
+                    (2.81, 14.60),
+                    (1.9, 14.70),
+                    (0.94, 14.76),
+                    (0., 14.78),
+                ],
+                Rubber,
+            );
+            self.tube(vec3(x, y, 13.48), 5.67, 0.09, Key);
+            for i in 0..4 {
+                let u = Vec2::from_angle(i as f32 * FRAC_PI_2).extend(0.);
+                self.stroke(
+                    vec3(x, y, 13.94) + u * 5.91,
+                    vec3(x, y, 13.94) + u * 7.49,
+                    0.155,
+                    Key,
+                );
+            }
+            return;
+        }
+        let r = 7.65;
         self.disc(x, y, 6.93, r + 0.9, 0.48, Gap);
         self.turned(
             x,
@@ -631,35 +713,17 @@ impl Mesh {
             last = Some(start);
         }
         Self::raise_joy_two_surface(&mut self.vertices[first_shell..], false);
-        self.joy_two_shoulder(side, &UPPER);
+        self.joy_two_shoulder(side);
         let first_lever = self.vertices.len();
         self.joy_two_release(side);
         Self::raise_joy_two_surface(&mut self.vertices[first_lever..], true);
-        // Magnetic tongue and the two recessed mouse feet on the inboard surface.
-        self.origin = vec3(101. * side, 0., 0.);
-        self.basis = Quat::from_rotation_y(-side * FRAC_PI_2);
-        self.block([0., 0., 0.23], [12.74, 105., 0.99], 5.83, 0.43, Key);
-        self.block([0., 0., 2.52], [9.15, 102.0, 5.56], 4.5, 1.5, Accent);
-        self.block([0., 0., 5.36], [5.16, 16.7, 0.33], 2., 0.16, Gap);
-        for sign in [-1., 1.] {
-            self.block(
-                [0., sign * 24.1, 5.64],
-                [5.53, 20., 1.02],
-                2.65,
-                0.5,
-                Accent,
-            );
-            self.tube(vec3(0., sign * 43., 5.4), 3.05, 0.14, Key);
-            self.disc(0., sign * 12.12, 5.4, 1.62, 0.33, Key);
-        }
-        self.origin = Vec3::ZERO;
-        self.basis = Quat::IDENTITY;
+        self.rail(side);
     }
     // On Joy-Con 2 the trigger is a paddle with a rolled lip along its
     // outside edge. Its inside edge turns inward above the release, then
     // narrows to a thin flange around the side. Coordinates are mm from
     // the magnetic seam, sampled in the same order as the upper outline.
-    fn joy_two_shoulder(&mut self, side: f32, upper: &[(f32, f32); 26]) {
+    fn joy_two_shoulder(&mut self, side: f32) {
         const INNER: [(f32, f32); 16] = [
             (31.1, 29.85),
             (31.3, 32.9),
@@ -668,26 +732,34 @@ impl Mesh {
             (27.7, 40.6),
             (25.6, 42.4),
             (23.3, 43.75),
-            (20.5, 44.7),
-            (17.2, 45.2),
-            (14.2, 45.62),
-            (11.45, 46.26),
-            (9.6, 47.65),
+            (20.5, 45.45),
+            (17.2, 46.28),
+            (14.2, 46.77),
+            (11.45, 47.18),
+            (9.6, 48.32),
             (8.66, 50.18),
             (7.79, 53.35),
             (6.33, 55.61),
             (4.82, 56.16),
         ];
-        let mut outer = [(0., 0.); 16];
-        outer[0] = (34.7, 29.85);
-        outer[1..15].copy_from_slice(&upper[10..24]);
-        outer[15] = (4.82, 57.54);
+        // Measured from the handheld CAD mesh. Fit an arc analytically
+        // rather than joining a polygonal shell outline to the trigger.
+        // Bumper radius 28.9, tangent at (107, 57.9) in tablet coordinates.
+        // The adjacent trigger follows a 28.0 radius with a higher centre.
+        let arc = |u: f32, trigger: bool| {
+            let (cx, cy, r) = if trigger {
+                (6.5, 29.7, 28.0)
+            } else {
+                (6., 29., 28.9)
+            };
+            vec2(cx, cy) + Vec2::from_angle(u * FRAC_PI_2) * r
+        };
         // Cubic interpolation keeps the ends smooth while preserving
         // the inflection at the narrow, inboard end of each paddle.
-        const LAST: usize = 60;
+        const LAST: usize = 120;
         let sample = |points: &[(f32, f32); 16], j: usize| {
-            let k = (j / 4).min(14);
-            let t = (j - k * 4) as f32 * 0.25;
+            let k = (j / 8).min(14);
+            let t = (j - k * 8) as f32 * 0.125;
             let a = Vec2::from(points[k.saturating_sub(1)]);
             let b = Vec2::from(points[k]);
             let c = Vec2::from(points[k + 1]);
@@ -717,27 +789,41 @@ impl Mesh {
             (0.81, -13.44, Key),
             (0.89, -12.52, Key),
             (0.937, -11.18, Key),
-            (0.95, -7.52, Key),
-            (0.944, -6.86, Key),
-            (0.905, -6.33, Gap),
-            (0.91, -5.94, Gap),
-            (0.968, -5.69, Button),
-            (0.993, -5.18, Button),
-            (1., -4.45, Button),
-            (1., -2.50, Key),
-            (0.988, -1.74, Key),
-            (0.96, -1.01, Key),
-            (0.87, -0.78, Key),
+            (0.954, -8.2, Key),
+            (0.957, -6.5, Key),
+            (0.951, -5.86, Key),
+            (0.934, -5.52, Key),
+            (0.912, -5.36, Gap),
+            (0.923, -5.13, Gap),
+            (0.974, -5.02, Button),
+            (0.986, -4.88, Button),
+            (0.994, -4.55, Button),
+            (0.999, -4.18, Button),
+            (1., -3.65, Button),
+            (1., -3.10, Button),
+            (1., -2.62, Button),
+            (0.998, -2.15, Button),
+            (0.991, -1.78, Button),
+            (0.983, -1.47, Button),
+            (0.97, -1.23, Button),
+            (0.953, -1.08, Button),
+            (0.928, -0.99, Button),
+            (0.87, -0.91, Key),
         ];
         let mut strips = Vec::with_capacity(LAST + 1);
         for j in 0..=LAST {
             let a = sample(&INNER, j);
-            let b = sample(&outer, j);
+            let u = j as f32 / LAST as f32;
+            let bumper = arc(u, false);
+            let paddle = arc(u, true);
             // Start the ramp outside the release socket. A wider skirt
             // here would bury the outboard, rounded end of the lever.
-            let base = a.lerp(vec2(4.82, 29.85), 0.23);
-            let edge = (j.min(LAST - j) as f32 / 9.).min(1.);
+            let base = a.lerp(vec2(4.82, 29.85), 0.135);
+            let edge = (j.min(LAST - j) as f32 / 18.).min(1.);
             strips.push(section.map(|(f, z, _)| {
+                let blend = ((-z - 5.18) / 1.4_f32).clamp(0., 1.);
+                let mut b = bumper.lerp(paddle, blend);
+                b.x -= 1.38 * u.powi(14);
                 let xy = if f < 0. {
                     a.lerp(base, -f)
                 } else {
@@ -749,7 +835,34 @@ impl Mesh {
                 } else {
                     0.
                 };
-                vec3(side * (101. + xy.x), xy.y, z + relief)
+                // Broad rear paddle, narrower as it wraps down the outer shoulder.
+                let trigger = ((-z - 6.65) / 7.28_f32).clamp(0., 1.);
+                let crest = (1. - ((xy.x - 14.) / 19.).powi(2)).clamp(0., 1.);
+                let dz = if z > -5.37 {
+                    3.28 * ((z + 5.37) / 4.46_f32).clamp(0., 1.)
+                } else {
+                    -2.22 * trigger * crest * edge
+                };
+                let depth = z + relief + dz;
+                let tip = (1. - (LAST - j) as f32 / 34.).max(0.).powi(2);
+                let roll = if z > -5.37 {
+                    let cross = ((depth + 1.50) / 3.95).clamp(-1., 1.);
+                    3.25 * (1. - (1. - cross * cross).sqrt()) - 1.35
+                } else {
+                    1.54 + 2.15 * trigger.powi(3)
+                };
+                // Round the paddle at the outer end and ease the bumper into the shell.
+                let outer = ((xy.x - 19.) / 16.).clamp(0., 1.);
+                let bow = if z > -5.37 {
+                    0.32 * (1. - ((depth + 1.5) / 4.).powi(2))
+                } else {
+                    0.
+                };
+                vec3(
+                    side * (101. + xy.x + roll * tip - outer.powi(2) * trigger * 2.3),
+                    xy.y + bow - 0.85 * tip,
+                    depth + outer.powi(2) * trigger * 1.85,
+                )
             }));
         }
         let last = section.len() - 1;
@@ -784,17 +897,41 @@ impl Mesh {
             }
             previous = Some(start);
         }
-        // Only the terminal edges are exposed. The underside lies inside
-        // the grip. Use a fixed center per end to avoid overlapping wedges.
-        for (j, n) in [(0, Vec3::NEG_Y), (LAST, -side * Vec3::X)] {
-            let center = strips[j][7].lerp(strips[j][last], 0.5);
-            let mid = self.vertex(center, n, Key, Vec2::ZERO);
-            let start = self.vertices.len() as u32;
-            for &p in &strips[j] {
-                self.vertex(p, n, Key, Vec2::ZERO);
-            }
-            for k in 0..last as u32 {
-                self.indices.extend([mid, start + k, start + k + 1]);
+        // A short return follows each shoulder contour into the shell.
+        // A fan spanning the two caps would cut across the recessed seam.
+        for (j, normal, into) in [
+            (0, Vec3::NEG_Y, -side * Vec3::X),
+            (LAST, -side * Vec3::X, Vec3::NEG_Y),
+        ] {
+            for k in 0..last {
+                let a = strips[j][k];
+                let b = strips[j][k + 1];
+                let n = (b - a).cross(into).try_normalize().unwrap_or(normal);
+                let n = if n.dot(normal) < 0. { -n } else { n };
+                let start = self.vertices.len() as u32;
+                let tuck = |v: Vec3| {
+                    // The inner end rolls forward and seats against the grip.
+                    // Pull it into the wall instead of extending past the rim.
+                    if j == LAST {
+                        vec3(v.x - side * 0.12, v.y.min(55.8) - 0.23, v.z.max(-6.42))
+                    } else {
+                        v + into * 1.2
+                    }
+                };
+                for v in [a, b, tuck(b), tuck(a)] {
+                    self.vertex(
+                        v,
+                        n,
+                        if matches!(section[k].2, Gap) {
+                            Gap
+                        } else {
+                            Key
+                        },
+                        Vec2::ZERO,
+                    );
+                }
+                self.indices
+                    .extend([start, start + 1, start + 2, start, start + 2, start + 3]);
             }
         }
     }
@@ -803,7 +940,7 @@ impl Mesh {
     // inboard thumb pad. Loft D-shaped rings toward the pad instead of
     // extruding the full footprint straight back from the grip.
     fn joy_two_release(&mut self, side: f32) {
-        let center = 39.0;
+        let center = 40.8;
         // z, inboard edge, outboard edge, half-height
         let levels = [
             (-6.55, 2.04, 15.96, 4.32),
@@ -811,23 +948,27 @@ impl Mesh {
             (-7.19, 2.34, 15.60, 4.03),
             (-7.28, 2.34, 15.58, 4.0),
             (-7.75, 2.29, 15.24, 4.03),
-            (-8.31, 2.28, 14.49, 4.05),
-            (-9.24, 2.28, 12.82, 4.06),
-            (-10.19, 2.28, 10.85, 4.02),
-            (-11.32, 2.28, 8.71, 3.97),
-            (-11.99, 2.31, 7.93, 3.91),
-            (-12.37, 2.41, 7.48, 3.8),
-            (-12.64, 2.62, 7.16, 3.63),
-            (-12.74, 2.96, 6.9, 3.4),
+            (-8.31, 2.28, 14.91, 4.05),
+            (-9.24, 2.28, 14.38, 4.06),
+            (-10.19, 2.28, 13.41, 4.02),
+            (-11.32, 2.28, 12.10, 3.97),
+            (-11.99, 2.31, 11.35, 3.91),
+            (-12.37, 2.41, 10.91, 3.8),
+            (-12.51, 2.49, 10.64, 3.71),
+            (-12.61, 2.61, 10.31, 3.61),
+            (-12.68, 2.74, 10.25, 3.51),
+            (-12.72, 2.89, 10.09, 3.41),
+            (-12.75, 3.12, 9.78, 3.26),
+            (-12.77, 3.34, 9.57, 3.08),
         ];
-        const STEPS: usize = 10;
+        const STEPS: usize = 18;
         const COUNT: usize = 4 * (STEPS + 1);
         let rings = levels.map(|(z, lo, hi, h): (f32, f32, f32, f32)| {
             std::array::from_fn::<_, COUNT, _>(|idx| {
                 let corner = idx / (STEPS + 1);
                 let outer = matches!(corner, 0 | 3);
                 let r = if outer {
-                    (h - 0.06).min((hi - lo) * 0.45)
+                    (h - 0.06).min((hi - lo) * 0.64)
                 } else {
                     0.66
                 };
@@ -850,16 +991,27 @@ impl Mesh {
                 } else {
                     (slope.cross(t) * side).normalize()
                 };
-                self.vertex(p, normal, if k < 3 { Gap } else { Key }, Vec2::ZERO);
+                self.vertex(
+                    p,
+                    normal,
+                    if k < 3 {
+                        Gap
+                    } else if k >= last - 4 {
+                        Button
+                    } else {
+                        Key
+                    },
+                    Vec2::ZERO,
+                );
             }
             if k > 0 {
                 self.join(start - COUNT as u32, start, COUNT as u32);
             }
             if k == last {
                 let mid = self.vertex(
-                    vec3(side * 105.93, center, levels[k].0),
+                    vec3(side * 106.55, center, levels[k].0 - 0.035),
                     Vec3::NEG_Z,
-                    Key,
+                    Button,
                     Vec2::ZERO,
                 );
                 for j in 0..COUNT as u32 {
@@ -939,8 +1091,8 @@ impl Mesh {
         }
         let fac = if two { 1. } else { 0.89 };
         let bx = if two { side * 117.62 } else { x + side * 0.7 };
-        let upper = if two { 27.94 } else { 26.4 };
-        let lower = if two { -1.25 } else { -4.2 };
+        let upper = if two { 29.35 } else { 26.4 };
+        let lower = if two { -0.72 } else { -4.2 };
         let left = side < 0.;
         self.stick(bx, if left { upper } else { lower }, two);
         let cy = if left { lower } else { upper };
@@ -978,11 +1130,17 @@ impl Mesh {
                     );
                 }
             } else {
-                self.glyph(c, ch, 1.8, 0.43, Print)
+                self.glyph(
+                    c,
+                    ch,
+                    if two { 1.98 } else { 1.8 },
+                    if two { 0.34 } else { 0.43 },
+                    Print,
+                )
             }
         }
         let menu = side * (edge + 5.98 * fac);
-        let top = if two { 44.12 } else { h / 2. - 12.0 * fac };
+        let top = if two { 46.28 } else { h / 2. - 12.0 * fac };
         for (z, sz, m) in [(7.01, 2.08, Gap), (7.48, 1.56, Button)] {
             self.block([menu, top, z], [6.04, sz, 1.56], 0.42, 0.27, m);
             if !left {
@@ -994,7 +1152,7 @@ impl Mesh {
         } else {
             x - side * 4.45 * fac
         };
-        let hy = if two { -21.94 } else { -21.1 };
+        let hy = if two { -20.64 } else { -21.1 };
         if left {
             self.block([hx, hy, 7.22], [6.65, 6.65, 1.04], 0.85, 0.32, Gap);
             self.block([hx, hy, 7.93], [6.12, 6.12, 0.82], 0.64, 0.28, Button);
@@ -1017,9 +1175,15 @@ impl Mesh {
                 Gap,
             );
             if two {
-                self.block([hx, hy - 12.0, 7.38], [6.64, 6.64, 1.15], 0.78, 0.41, Gap);
-                self.block([hx, hy - 12.0, 8.02], [6.13, 6.13, 0.82], 0.6, 0.38, Button);
-                self.glyph(vec3(hx, hy - 12.0, 8.52), 'C', 1.44, 0.61, Gap);
+                self.block([hx, hy - 11.25, 7.38], [6.64, 6.64, 1.15], 0.78, 0.41, Gap);
+                self.block(
+                    [hx, hy - 11.25, 8.02],
+                    [6.13, 6.13, 0.82],
+                    0.6,
+                    0.38,
+                    Button,
+                );
+                self.glyph(vec3(hx, hy - 11.25, 8.52), 'C', 1.44, 0.61, Gap);
             }
         }
         self.side = 0.;
@@ -1030,14 +1194,14 @@ impl Mesh {
             return;
         }
         // Extrude the side profile along X. The generous radius applies
-        // only to the top rear quadrant. Retain the flat display seat and
-        // shallow bottom edge that meets the kickstand.
+        // to both rear corners. Retain the flat display seat and
+        // wrap the lower kickstand over the same radius.
         self.basis = Quat::from_rotation_y(FRAC_PI_2);
         let first = self.vertices.len();
         self.slab(
             [DECK_CENTER, 0., 0.],
             [TOP_RADIUS * 2., h, edge * 2.],
-            [TOP_RADIUS, 1.95, 1.95, 1.95],
+            [TOP_RADIUS, 1.95, 1.95, TOP_RADIUS],
             0.92,
             TopShell,
         );
@@ -1099,6 +1263,10 @@ impl Mesh {
         for sign in [-1., 1.] {
             self.origin = vec3(0., sign * half, 0.);
             self.basis = Quat::from_rotation_x(-sign * FRAC_PI_2);
+            if two && sign < 0. {
+                self.underside();
+                continue;
+            }
             let fittings = self.vertices.len();
             if sign < 0. {
                 let usb = 0.;
@@ -1210,29 +1378,8 @@ impl Mesh {
                         0.,
                         m,
                     );
-                    let shape = if side > 0. {
-                        [0., 0., 0., 9.8]
-                    } else {
-                        [0., 0., 9.8, 0.]
-                    };
-                    self.slab(
-                        [side * 85.5, -50.52, z],
-                        [11. + 2. * extra, 11.6 + 2. * extra, 0.16],
-                        shape,
-                        0.,
-                        m,
-                    );
                 }
-                self.block(
-                    [0., -50.52, z],
-                    [161. + extra, 11.6 + 2. * extra, 0.16],
-                    0.,
-                    0.,
-                    m,
-                );
-            }
-            for x in [-98., 98.] {
-                self.block([x, -54.63, 7.12], [2.14, 5.32, 1.06], 1., 0.5, Key);
+                self.stand_roll(half, extra, z, m);
             }
         } else {
             self.block([-edge + 18., -15., 7.04], [23.7, 71., 0.42], 1., 0.18, Gap);
@@ -1338,7 +1485,7 @@ fn joy_two_release_is_a_mirrored_horizontal_lever() {
         let body = mesh
             .vertices
             .into_iter()
-            .filter(|v| v.material == Key as u8 as f32)
+            .filter(|v| v.material == Key as u8 as f32 || v.material == Button as u8 as f32)
             .collect::<Vec<_>>();
         let span = |axis: usize, z: f32| {
             let (min, max) = body
@@ -1352,7 +1499,7 @@ fn joy_two_release_is_a_mirrored_horizontal_lever() {
         };
         assert!((13.0..13.6).contains(&span(0, 0.)));
         assert!((7.9..8.3).contains(&span(1, 0.)));
-        assert!((3.5..5.2).contains(&span(0, -12.6)));
+        assert!((7.67..7.73).contains(&span(0, -12.6)));
         assert!(
             body.iter()
                 .all(|v| v.side == side && (103.0..=117.).contains(&(side * v.pos[0])))

@@ -4,6 +4,7 @@ use super::*;
 use serde_json::{Value, json};
 mod capture;
 mod library;
+pub(crate) mod tour;
 
 const GOLD: Color32 = Color32::from_rgb(255, 210, 147);
 const HONEY: Color32 = Color32::from_rgb(255, 199, 129);
@@ -1144,7 +1145,7 @@ impl App {
     }
     fn pose(&mut self, n: usize) {
         use std::f32::consts::{PI, TAU};
-        let (angle, tilt) = [(-0.41, -0.045), (0., 0.145), (PI, -0.075), (-0.23, 0.02)][n];
+        let (angle, tilt) = [(-0.41, -0.045), (0., 0.145), (PI, -0.075), (0., 0.115)][n];
         let near = angle + ((self.angle - angle) / TAU).round() * TAU;
         self.eclipse.goal = Some((near, tilt));
         self.eclipse.view = Some(n);

@@ -9,7 +9,7 @@ const MSAA: u32 = 4;
 pub type Rgb = [u8; 3];
 pub const DEFAULT_COLORS: [[Rgb; 2]; 2] = [
     [[0, 190, 222], [255, 65, 64]],
-    [[27, 199, 255], [255, 89, 55]],
+    [[27, 199, 255], [255, 103, 41]],
 ];
 
 pub struct View {
