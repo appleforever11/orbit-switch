@@ -210,10 +210,8 @@ impl App {
                 &mut viewer,
                 if connected {
                     "Open MCP setup to connect an app. Its session appears here after the first request."
-                } else if cfg!(target_os = "linux") {
-                    "Start the shared USB receiver and connect over USB-C. Each MCP session begins with no access."
                 } else {
-                    "Connect over USB-C in the receiver tools. Your existing approval settings stay on this Mac."
+                    "Start the USB receiver and connect over USB-C. Access requires your approval unless you’ve saved it for a verified app."
                 },
             );
         } else {
@@ -253,11 +251,7 @@ impl App {
                         let x = avatar.right() + 12.;
                         let y = line.center().y;
                         let width = line.right() - x - 116.;
-                        let label = if cfg!(target_os = "linux") {
-                            format!("#{id}  {name}")
-                        } else {
-                            format!("{name} #{id}")
-                        };
+                        let label = format!("{name} #{id}");
                         let sub = format!(
                             "{} · {}",
                             if verified {
@@ -418,9 +412,9 @@ impl App {
         if button(
             ui,
             bx(l.left(), base, 163., 39.),
-            "Saved permissions",
+            "Agent permissions",
             "lock",
-            "Saved permissions",
+            "Permissions",
             Paint::Soft,
             true,
         ) {
@@ -494,16 +488,30 @@ impl App {
         let mut editor = ui.ctx().data_mut(|d| d.remove_temp::<SessionEditor>(key));
         if button(
             ui,
-            bx(l.left(), base, 116., 39.),
-            "Session permissions",
+            bx(
+                l.left(),
+                base,
+                if status["connected"] == true {
+                    116.
+                } else {
+                    163.
+                },
+                39.,
+            ),
+            "Agent permissions",
             "lock",
             "Permissions",
             Paint::Soft,
-            (available && !agents.is_empty())
-                || dash["nativeSaved"]
-                    .as_object()
-                    .is_some_and(|s| !s.is_empty()),
+            !self.bench.eclipse_pending(),
         ) {
+            if !(available && !agents.is_empty())
+                && !dash["nativeSaved"]
+                    .as_object()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                self.eclipse.sheet = Some(Sheet::Access);
+                return;
+            }
             let mut draft =
                 SessionEditor::from_agent(agents.first().copied().unwrap_or(&Value::Null), dash);
             if draft.id == 0 || !available {

@@ -621,7 +621,7 @@ impl App {
         }
         Sheet::Access=>{
             #[cfg(target_os="linux")]
-            ui.label("Choose Agents to manage access. Check the client ID. Eligible native clients can be remembered by executable fingerprint.");
+            ui.label("Connect the USB receiver and start an MCP client. Check the client ID in Agents before approving access. Eligible native apps can be remembered by executable fingerprint.");
             #[cfg(target_os="macos")]
             ui.label("Use the Orbit menu bar item to manage each verified app’s saved access. Full access includes screen, audio, recordings and extended microSD writes.");
             #[cfg(target_os="linux")]
