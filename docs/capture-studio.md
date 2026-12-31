@@ -1,6 +1,6 @@
 # Capture Studio on macOS and Linux
 
-Orbit opens on **Console**. With a compatible Switch 2 already running Orbit Combo, one USB-C cable can carry gameplay, console audio, controller input and file transfers. A stock USB connection, Orbit Link or MTP alone cannot stream gameplay.
+For wireless capture or a new installation, see [Switch 2 setup](Orbit-2.1.0.md). For wireless quality, network history, playback delay and the card test, use **Live Control → Stream**. Adaptive quality changes pause while recording. The following instructions cover USB-C. With a compatible Switch 2 already running Orbit Combo, one USB-C cable can carry gameplay, console audio, controller input and file transfers. A stock USB connection, Orbit Link or MTP alone cannot stream gameplay.
 
 ## Connect and preview
 

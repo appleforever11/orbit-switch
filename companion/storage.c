@@ -340,6 +340,10 @@ static void run(void) {
 }
 
 int main(void) {
+#if ORBIT_MODEL == 2
+    extern int orbit_setup(void);
+    if(!orbit_setup())return 0;
+#endif
     if (!init_dashboard())
         return 1;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);

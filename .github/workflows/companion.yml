@@ -1,0 +1,26 @@
+name: Companion parity
+on:
+  pull_request:
+    paths: ['src/**', 'companion/**', 'scripts/**', 'packaging/console/**', 'native/**', 'Cargo.*', '.github/workflows/companion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check payloads and card transaction fixtures
+        run: |
+          python3 scripts/check-bundle.py
+          bash scripts/test-companion-package.sh
+          cargo test --locked --manifest-path companion/Cargo.toml --features unified
+          cargo test --locked --manifest-path companion/Cargo.toml --features unified,switch2
+          bash scripts/test-wireless.sh
+          bash scripts/test-finder-webdav.sh
+          cargo test --release --locked --bin orbit-switch
+      - name: Check development archive
+        run: |
+          bash scripts/macos.sh development arm64
+          python3 scripts/check-bundle.py dist/*-development.zip

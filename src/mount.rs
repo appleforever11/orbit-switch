@@ -1,4 +1,4 @@
-//! Native macOS FSKit volume or Linux GVfs mount. Both use Orbit's USB session.
+//! Native OrbitFS when available, otherwise a per-mount loopback DAV bridge.
 #[cfg(all(test, target_os = "macos"))]
 use crate::library::Output;
 use crate::library::{self, Drive, Progress, Task};
@@ -8,16 +8,18 @@ use std::{path::PathBuf, process::Command};
 mod native;
 #[cfg(target_os = "macos")]
 pub(crate) mod sidebar;
+mod webdav;
+#[cfg(target_os = "linux")]
+use webdav::Bridge;
 #[cfg(target_os = "macos")]
-use native::Bridge;
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux::Bridge;
+enum Bridge {
+    Native { _server: native::Bridge },
+    Dav { _server: webdav::Bridge },
+}
 #[cfg(target_os = "macos")]
 pub const MANAGER: &str = "Finder";
 #[cfg(target_os = "macos")]
-pub const EXPLANATION: &str = "Finder uses Orbit’s native FSKit extension over USB. Keep Orbit open while copying. Use Orbit for replacements.";
+pub const EXPLANATION: &str = "Finder uses OrbitFS or built-in WebDAV on this Mac. Keep Orbit open and eject before switching connections. Use Orbit for replacements.";
 #[cfg(target_os = "linux")]
 pub const EXPLANATION: &str =
     "Files uses the local GVfs bridge over USB. Keep Orbit open while copying.";
@@ -38,11 +40,21 @@ impl Mount {
         Self::with_lease(drive, None)
     }
     pub fn with_lease(drive: Drive, lease: Option<library::FinderLease>) -> Result<Self> {
+        Self::mount_using(drive, lease, webdav::Bridge::start)
+    }
+    fn mount_using(
+        drive: Drive,
+        lease: Option<library::FinderLease>,
+        start: impl FnOnce(Drive) -> Result<webdav::Bridge>,
+    ) -> Result<Self> {
         ensure!(drive.is_sd(), "Choose the console’s microSD card");
         let lease = match lease {
             Some(active) => Some(active),
             None => library::FinderLease::acquire(&drive.source)?,
         };
+        if let library::Source::Orbit(token) = &drive.source {
+            crate::dockless::finder_task(token, &drive, Task::List(vec![]))?;
+        }
         if lease.is_some() {
             let cancel = Default::default();
             let progress = Progress {
@@ -56,9 +68,10 @@ impl Mount {
                 &progress,
             )?;
         }
-        let bridge = Bridge::start(drive.clone())?;
+        #[cfg(target_os = "linux")]
+        let bridge = start(drive.clone())?;
         #[cfg(target_os = "macos")]
-        let path = {
+        let (bridge, path) = {
             let base = tempfile::Builder::new()
                 .prefix("Orbit-microSD-")
                 .tempdir()?;
@@ -69,6 +82,7 @@ impl Mount {
                 library::Source::Usb { product, .. } if product == "Nintendo Switch" => {
                     "Switch microSD"
                 }
+                library::Source::Orbit(_) => "Switch 2 microSD",
                 _ => "Orbit microSD",
             };
             // getfsstat reports the resolved mount path (e.g. /private/var for /var).
@@ -76,30 +90,56 @@ impl Mount {
             std::fs::create_dir(&path)?;
             // Never allow TempDir's recursive cleanup to cross a live mount.
             let base = base.keep();
-            let output = Command::new("/sbin/mount")
-                .args([
-                    "-F",
-                    "-t",
-                    "orbitfs",
-                    "-o",
-                    if drive.writable {
-                        "nodev,nosuid,noexec"
-                    } else {
-                        "rdonly,nodev,nosuid,noexec"
-                    },
-                    &bridge.url,
-                ])
-                .arg(&path)
-                .output()
-                .context("Could not start the Orbit filesystem")?;
-            if !output.status.success() {
+            let flags = if drive.writable {
+                "nodev,nosuid,noexec"
+            } else {
+                "rdonly,nodev,nosuid,noexec"
+            };
+            let result = (|| -> Result<Bridge> {
+                if matches!(drive.source, library::Source::Usb { .. })
+                    && objc2::rc::autoreleasepool(|_| crate::finder::status())
+                        == crate::finder::Status::Enabled
+                {
+                    if let Ok(server) = native::Bridge::start(drive.clone()) {
+                        let ok = Command::new("/sbin/mount")
+                            .args(["-F", "-t", "orbitfs", "-o", flags, &server.url])
+                            .arg(&path)
+                            .output();
+                        if ok.is_ok_and(|o| o.status.success()) || sidebar::present(&path) {
+                            return Ok(Bridge::Native { _server: server });
+                        }
+                    }
+                }
+                let server = start(drive.clone())?;
+                let options = if cfg!(test) {
+                    format!("{flags},nobrowse")
+                } else {
+                    flags.to_owned()
+                };
+                let output = Command::new("/sbin/mount_webdav")
+                    .args(["-S", "-v", label, "-o", &options, &server.url])
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .context("Could not start the built-in macOS WebDAV client")?;
+                #[cfg(test)]
+                eprintln!(
+                    "mount_webdav {:?} {}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr).replace(&server.url, "[local volume]")
+                );
+                ensure!(
+                    output.status.success() && sidebar::present(&path),
+                    "Finder could not mount the local WebDAV volume (code {}). Check the connection and try again.",
+                    output.status.code().unwrap_or(-1)
+                );
+                Ok(Bridge::Dav { _server: server })
+            })();
+            if result.is_err() && !sidebar::present(&path) {
                 let _ = std::fs::remove_dir(&path);
                 let _ = std::fs::remove_dir(base);
-                anyhow::bail!(
-                    "Enable Orbit under System Settings → General → Login Items & Extensions → File System Extensions, then retry. USB browsing is still available in Orbit."
-                );
             }
-            path
+            (result?, path)
         };
         #[cfg(target_os = "linux")]
         let path = {
@@ -117,7 +157,7 @@ impl Mount {
         };
         Ok(Self {
             #[cfg(target_os = "macos")]
-            sidebar: if matches!(drive.source, library::Source::Usb { .. }) {
+            sidebar: if matches!(bridge, Bridge::Native { .. }) && !cfg!(test) {
                 sidebar::Item::add(&path)
             } else {
                 None
@@ -377,5 +417,42 @@ fn check_connected_card(model: crate::model::Generation) -> Result<()> {
     ensure!(from_mount == std::fs::read(tmp.path().join(file))?);
     println!("Matched {} bytes across both readers", from_mount.len());
     mount.unmount()?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn check_dav_backend(
+    root: &std::path::Path,
+    runner: impl Fn(Drive, Task) -> Result<Output> + Send + Sync + 'static,
+) -> Result<()> {
+    let drive = Drive {
+        source: library::Source::Local(root.to_owned()),
+        id: 0,
+        title: "microSD".into(),
+        capacity: 0,
+        free: 0,
+        writable: true,
+    };
+    let file = "Orbit read ü.txt";
+    std::fs::write(root.join(file), b"from card")?;
+    let mut volume = Mount::mount_using(drive, None, |d| {
+        webdav::Bridge::with_runner(d, std::sync::Arc::new(runner))
+    })?;
+    ensure!(
+        std::fs::read_dir(&volume.path)?
+            .any(|r| r.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("Orbit read")))
+    );
+    ensure!(std::fs::read(volume.path.join(file))? == b"from card");
+    ensure!(std::fs::write(volume.path.join(file), b"bad").is_err());
+    std::fs::create_dir(volume.path.join("Folder A"))?;
+    let name = "Folder A/Test file #1.bin";
+    let bytes = vec![0x61; 780999];
+    std::fs::write(volume.path.join(name), &bytes)?;
+    std::fs::write(volume.path.join("empty.txt"), b"")?;
+    ensure!(root.join("empty.txt").is_file(), "Empty file missing");
+    volume.unmount()?;
+    ensure!(!sidebar::present(&volume.path));
+    ensure!(std::fs::read(root.join(file))? == b"from card");
+    ensure!(std::fs::read(root.join(name))? == bytes);
     Ok(())
 }

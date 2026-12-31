@@ -20,6 +20,7 @@ struct Client {
 }
 #[derive(Default)]
 pub(super) struct Manager {
+    local: Option<(u64, Instant)>,
     pub(super) copy_bytes: Option<(u64, u64)>,
     clients: BTreeMap<Id, Client>,
     #[cfg(target_os = "linux")]
@@ -35,7 +36,7 @@ pub(super) struct Manager {
     queue: VecDeque<Id>,
     messages: VecDeque<Value>,
     busy: Option<(Id, String)>,
-    files: bool,
+    pub(super) files: bool,
     trial: Option<(u32, String, Instant)>,
     recent_file: Option<(Instant, bool)>,
     blocked: bool,
@@ -77,8 +78,17 @@ impl Manager {
         };
         json!({"desktop":*id==0,"actor":audit::actor(self,*id),"op":op,"bytes":self.copy_bytes})
     }
+    pub(super) fn has_operator(&self) -> bool {
+        self.owner.is_some() || !self.queue.is_empty()
+    }
+    pub(super) fn local_active(&self) -> bool {
+        self.local.is_some() && !self.files && self.busy.is_none()
+    }
     pub(super) fn locked(&self) -> bool {
-        self.busy.is_some() || self.files || self.until.is_some_and(|t| t > Instant::now())
+        self.local.is_some()
+            || self.busy.is_some()
+            || self.files
+            || self.until.is_some_and(|t| t > Instant::now())
     }
     fn eligible(&self, id: Id) -> bool {
         self.clients.get(&id).is_some_and(|c| c.control)
@@ -231,6 +241,7 @@ impl State {
         self.manager.locked() || self.studio.agent_capture()
     }
     pub(super) fn sweep(&mut self) {
+        self.expire_local();
         #[cfg(target_os = "linux")]
         {
             let invalid = self
@@ -415,7 +426,7 @@ fn dispatch_inner(id: Id, s: &Shared, mut v: Value) -> Result<Vec<u8>> {
     match op {
         "status" => {
             return encode(
-                json!({"receiver":if !st.background{"panel"}else if cfg!(target_os="linux"){"background"}else{"menu bar"},"connected":st.connected,"fresh":st.fresh(),"armed":st.armed&&mine&&mask&VIEW!=0&&st.fresh(),"input_paused":st.armed&&mine&&mask&VIEW!=0&&!st.fresh(),"controller_build":st.capable,"version":env!("CARGO_PKG_VERSION"),"permissions":LABELS.iter().filter(|(b,_)|mask&b!=0).map(|(_,l)|l).collect::<Vec<_>>(),"control":st.manager.summary(id)}),
+                json!({"video_source":if st.wifi_host.is_some(){"Wi-Fi"}else{"USB-C"},"receiver":if !st.background{"panel"}else if cfg!(target_os="linux"){"background"}else{"menu bar"},"connected":st.connected,"fresh":st.fresh(),"armed":st.armed&&mine&&mask&VIEW!=0&&st.fresh(),"input_paused":st.armed&&mine&&mask&VIEW!=0&&!st.fresh(),"controller_build":st.capable,"version":env!("CARGO_PKG_VERSION"),"permissions":LABELS.iter().filter(|(b,_)|mask&b!=0).map(|(_,l)|l).collect::<Vec<_>>(),"control":st.manager.summary(id)}),
             );
         }
         "control_status" | "list_agents" => return encode(st.manager.summary(id)),
@@ -1005,6 +1016,8 @@ mod tests {
 // occupy the controller lease or temporarily grant any MCP permissions.
 pub(super) fn desktop_file(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
     let op = match cmd["action"].as_str() {
+        Some("probe") => "test_card",
+        Some("recovery_list"|"recovery_verify"|"recovery_restore"|"recovery_delete")=>"recovery",
         Some("list") => "list_directory",
         Some("get") => "download_file",
         Some("put") => "upload_file",
@@ -1029,7 +1042,14 @@ impl<'a> DesktopFiles<'a> {
     pub(super) fn acquire(s: &'a Shared, cmd: &Value, op: &str) -> Result<Self> {
         let mut st = s.data.lock().unwrap();
         desktop::attached(&st, cmd)?;
-        ensure!(st.combo.is_some(), "No USB file interface");
+        ensure!(
+            st.combo.is_some()
+                || (st.wifi_full && st.wifi_files.is_some())
+                || (st.wifi_files.is_some()
+                    && cmd["exchange"] == true
+                    && matches!(op, "list_directory" | "download_file" | "upload_file")),
+            "Connect USB-C for full card access"
+        );
         reserve_desktop(&mut st, op)?;
         Ok(Self {
             shared: s,
@@ -1085,6 +1105,47 @@ pub(super) fn desktop_log(op: &str, cmd: &Value, ok: bool) {
         if ok { "Completed" } else { "Failed" },
     );
 }
+#[test]
+fn wireless_gate_restricts_desktop_to_exchange() {
+    let shared = Arc::new(Inner::default());
+    {
+        let mut st = shared.data.lock().unwrap();
+        st.background = true;
+        st.connected = true;
+        st.desktop_token = "current".into();
+        st.wifi_files = Some(([192, 168, 1, 5].into(), [7; 32]));
+    }
+    let cmd = json!({"exchange":true,"token":"current"});
+    for op in ["list_directory", "upload_file", "download_file"] {
+        assert!(DesktopFiles::acquire(&shared, &cmd, op).is_ok());
+    }
+    for op in ["move_file", "create_directory", "replace_file"] {
+        assert!(DesktopFiles::acquire(&shared, &cmd, op).is_err());
+    }
+    for invalid in [
+        json!({"exchange":false,"token":"current"}),
+        json!({"exchange":true,"token":"stale"}),
+    ] {
+        assert!(DesktopFiles::acquire(&shared, &invalid, "upload_file").is_err());
+    }
+    shared.data.lock().unwrap().wifi_full = true;
+    for op in [
+        "move_file",
+        "create_directory",
+        "homebrew",
+        "upload_file",
+        "download_file",
+    ] {
+        assert!(
+            DesktopFiles::acquire(&shared, &json!({"exchange":false,"token":"current"}), op)
+                .is_ok()
+        );
+    }
+    shared.disconnect();
+    assert!(!shared.data.lock().unwrap().wifi_full);
+    assert!(shared.data.lock().unwrap().wifi_files.is_none());
+}
+
 #[test]
 fn desktop_and_mcp_share_one_file_gate() {
     let mut st = State::default();
@@ -1175,4 +1236,188 @@ fn failed_homebrew_job_releases_whole_session_gate() {
     assert!(!st.manager.files && !st.browser_busy);
     assert!(st.manager.transfer().is_null());
     assert!(reserve_desktop(&mut st, "download_file").is_ok());
+}
+
+// The verified desktop has its own short lease. It never grants MCP rights.
+// A held key expires on the console in 135 ms even if the GUI is killed.
+impl State {
+    pub(super) fn send_local(&mut self, packet: &[u8; 20]) -> Result<()> {
+        if let Some(tx) = self.wifi_input.as_mut() {
+            return tx.send(packet);
+        }
+        send(
+            self.out.as_mut().context("USB disconnected")?,
+            packet,
+            self.auth,
+        )
+    }
+    pub(super) fn end_local(&mut self) {
+        if self.manager.local.take().is_some() {
+            self.manager.generation += 1;
+            self.manager.pad = None;
+            let mut neutral = [0; 20];
+            neutral[..4].copy_from_slice(b"ORP1");
+            let _ = self.send_local(&neutral);
+        }
+    }
+    pub(super) fn expire_local(&mut self) {
+        if self.manager.local.is_some_and(|(_, at)| {
+            at.elapsed() > Duration::from_millis(850)
+                || !self.fresh()
+                || (!self.capable && self.wifi_input.is_none())
+                || self.manager.owner.is_some()
+                || self.manager.blocked
+                || self.browser_busy
+                || self.manager.files
+                || self.manager.busy.is_some()
+        }) {
+            self.end_local();
+        }
+    }
+    pub(super) fn local_report(&mut self, cmd: &Value) -> Result<()> {
+        self.expire_local();
+        let id = cmd["lease"]
+            .as_u64()
+            .filter(|x| *x != 0)
+            .context("Missing desktop session")?;
+        let action = cmd["action"].as_str().unwrap_or("");
+        if action == "start" {
+            ensure!(
+                self.background
+                    && self.fresh()
+                    && !self.manager.blocked
+                    && (self.wifi_input.is_some() || (self.capable && self.out.is_some())),
+                "Live controller unavailable. Check the receiver and USB input."
+            );
+            ensure!(
+                cmd["generation"].as_u64() == Some(self.manager.generation),
+                "Controller changed. Try again."
+            );
+            ensure!(
+                !self.pin() && !self.browser_busy && self.manager.trial.is_none(),
+                "Finish the active operation first."
+            );
+            ensure!(
+                self.manager.owner.is_none() || cmd["take"] == true,
+                "An agent holds control."
+            );
+            self.manager.assign(None);
+            self.neutral();
+            self.manager.local = Some((id, Instant::now()));
+            return Ok(());
+        }
+        ensure!(
+            self.manager.local.is_some_and(|(key, _)| key == id),
+            "Live Control ended. Enable it again."
+        );
+        if action == "stop" {
+            self.end_local();
+            return Ok(());
+        }
+        if action == "touch" {
+            ensure!(
+                self.native_touch
+                    && self.fresh()
+                    && (self.wifi_input.is_some() || (self.auth.is_some() && self.capable)),
+                "Reconnect with Orbit Combo 2 Touch"
+            );
+            let wire = touch_packet(&cmd["points"])?;
+            self.send_local(&wire)?;
+            self.manager.local = Some((id, Instant::now()));
+            return Ok(());
+        }
+        ensure!(action == "pad" || action == "keep", "Unknown operation");
+        if action == "pad" {
+            let packet = if cmd["neutral"] == true {
+                let mut p = [0u8; 20];
+                p[..4].copy_from_slice(b"ORP1");
+                p[16..].copy_from_slice(&50u32.to_le_bytes());
+                p
+            } else {
+                ensure!(
+                    cmd["hold_ms"].as_u64().unwrap_or(100) <= 150,
+                    "Invalid local hold"
+                );
+                report(cmd)?
+            };
+            self.send_local(&packet)?;
+            self.track_input(cmd, packet);
+        }
+        self.manager.local = Some((id, Instant::now()));
+        Ok(())
+    }
+}
+#[test]
+fn desktop_pad_exclusive_and_expires() {
+    let mut s = State::default();
+    s.connected = true;
+    s.capable = true;
+    s.background = true;
+    s.frame = Some((Instant::now(), Arc::new(image::RgbImage::new(2, 2))));
+    s.manager.local = Some((23, Instant::now()));
+    assert!(s.pin());
+    assert!(
+        s.local_report(&json!({"action":"keep","lease":24}))
+            .is_err()
+    );
+    assert!(
+        s.local_report(&json!({"action":"pad","lease":23,"hold_ms":999}))
+            .is_err()
+    );
+    assert!(s.local_report(&json!({"action":"keep","lease":23})).is_ok());
+    assert!(!s.armed);
+    s.manager.local = Some((23, Instant::now() - Duration::from_secs(1)));
+    s.sweep();
+    assert!(s.manager.local.is_none() && !s.pin());
+    s.manager.local = Some((24, Instant::now()));
+    s.block_manual_input();
+    assert!(s.manager.local.is_none());
+    s.manager.local = Some((25, Instant::now()));
+    s.connected = false;
+    s.sweep();
+    assert!(s.manager.local.is_none());
+}
+
+// Contact snapshots. Zero entries releases the digitizer; the existing
+// send path appends the same per-install pairing bytes as a pad report.
+pub(super) fn touch_packet(points: &Value) -> Result<[u8; 20]> {
+    let contacts = points.as_array().context("Missing touch contacts")?;
+    ensure!(contacts.len() <= 2, "Too many touches");
+    let mut bytes = [0u8; 20];
+    bytes[..4].copy_from_slice(b"ORT1");
+    bytes[4] = contacts.len() as u8;
+    for (i, contact) in contacts.iter().enumerate() {
+        let parts = contact
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .context("Bad contact")?;
+        for (j, max) in [15, 1279, 719].into_iter().enumerate() {
+            let v = parts[j]
+                .as_u64()
+                .filter(|&v| v <= max)
+                .context("Touch out of bounds")?;
+            let offset = 8 + 6 * i + 2 * j;
+            bytes[offset..offset + 2].copy_from_slice(&(v as u16).to_le_bytes());
+        }
+    }
+    ensure!(
+        contacts.len() < 2 || bytes[8] != bytes[14],
+        "Duplicate touch ID"
+    );
+    Ok(bytes)
+}
+#[test]
+fn paired_touch_frames() {
+    let b = touch_packet(&json!([[0, 0, 0], [1, 1279, 719]])).unwrap();
+    assert_eq!(&b[..8], b"ORT1\x02\0\0\0");
+    assert_eq!(&b[14..], &[1, 0, 255, 4, 207, 2]);
+    assert_eq!(touch_packet(&json!([])).unwrap()[4], 0);
+    for a in [
+        json!([[1, 1280, 0]]),
+        json!([[2, 0, 720]]),
+        json!([[1, 0, 1], [1, 2, 2]]),
+        json!([[0, 0, 0], [1, 0, 0], [2, 0, 0]]),
+    ] {
+        assert!(touch_packet(&a).is_err());
+    }
 }

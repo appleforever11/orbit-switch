@@ -282,6 +282,8 @@ impl Bench {
     pub(crate) fn eclipse_texture(&self) -> Option<&egui::TextureHandle> {
         self.dockless.eclipse_client().texture()
     }
+    #[cfg(test)]
+    pub(crate) fn set_fixture(&mut self,status:serde_json::Value,queue:bool){self.dockless.set_fixture(status,queue);}
     pub(crate) fn eclipse_status(&self) -> &serde_json::Value {
         self.dockless.eclipse_client().status()
     }
@@ -330,7 +332,7 @@ impl Bench {
                     self.user_selected = true;
                 }
                 if ui
-                    .selectable_value(&mut self.usb, true, "Dockless USB-C")
+                    .selectable_value(&mut self.usb, true, "Dockless USB-C or Wi-Fi")
                     .clicked()
                 {
                     self.user_selected = true;

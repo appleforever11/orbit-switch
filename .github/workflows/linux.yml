@@ -24,6 +24,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends gvfs-backends gvfs-daemons dbus-x11 libglib2.0-bin squashfs-tools zip unzip ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils
           rustup update stable --no-self-update
           rustup default stable
+      - name: Verify console payloads
+        run: python3 scripts/check-bundle.py
       - name: Build and package
         run: bash scripts/linux.sh
       - name: Smoke test the unpacked application under Mesa

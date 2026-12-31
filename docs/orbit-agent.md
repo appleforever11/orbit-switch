@@ -1,6 +1,6 @@
 # Connect an AI agent to Orbit
 
-Orbit includes a local stdio MCP server with 33 tools on macOS and Linux. The desktop and clients share one USB receiver. A connected Switch 2 with a compatible Orbit Combo service is required for live video, controls and the Dockless file interface. You can use the rest of Orbit without enabling agents.
+Orbit includes a local stdio MCP server with 33 tools on macOS and Linux. The desktop and clients share one receiver. A connected Switch 2 with a compatible Orbit Combo or paired wireless protocol 5 service is required for live video, controls and the Dockless file interface. You can use the rest of Orbit without enabling agents.
 
 ## Start with a read-only check
 
@@ -38,6 +38,6 @@ Use `request_control` to request a turn and `wait_for_control` if another agent 
 
 Remote paths begin with `/`. Combo 1 supports direct file exchange under `/Orbit` during gameplay. Use a paired Combo 2 service or Orbit SD Live with Combo 1 for broader microSD access. Extended SD writes can affect sensitive folders. Leave them disabled for ordinary transfers.
 
-**Stop agents** or the `block` tool revokes access and releases control. On macOS this also forgets saved approvals. A submitted USB command may finish. Inspect the destination and recovery files before retrying an interrupted write.
+**Stop agents** or the `block` tool revokes access and releases control. On macOS this also forgets saved approvals. A submitted command may finish. Inspect the destination and recovery files before retrying an interrupted write.
 
 [Capture Studio](capture-studio.md) · [Local files and privacy](privacy.md)

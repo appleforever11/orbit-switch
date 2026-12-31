@@ -14,6 +14,7 @@ mkdir -p "$out"
 # paths for the SDK and intermediate outputs even inside a spaced checkout.
 work=$(mktemp -d /tmp/orbit-companion.XXXXXX)
 trap 'rm -rf "$work"' EXIT
+python3 scripts/embed-service.py "$work/payload.h"
 for model in 1 2; do
   features=unified
   extra=()
@@ -28,7 +29,7 @@ for model in 1 2; do
     sdk="$DEVKITPRO/libounce"
     lib=ounce
     features+=,switch2
-    extra=(-D__SWITCH2__)
+    extra=(-D__SWITCH2__ companion/setup/menu.c -Icompanion/setup -I"$work")
   fi
   [[ -f "$sdk/lib/lib$lib.a" && -f "$sdk/switch.specs" ]] || {
     echo "Missing Switch $model SDK in $sdk" >&2

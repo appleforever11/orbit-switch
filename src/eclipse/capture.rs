@@ -39,7 +39,7 @@ impl App {
     fn send_capture(&mut self, cmd: Value) {
         self.bench.eclipse_send(&self.ui_ctx, cmd)
     }
-    fn start_receiver(&mut self) {
+    pub(super) fn start_receiver(&mut self) {
         if self.shot.is_none() && self.bench.eclipse_status().is_null() {
             match crate::dockless::launch(true) {
                 Ok(()) => self.eclipse.say("Starting the Orbit USB receiver…"),
@@ -167,6 +167,44 @@ impl App {
             18.,
             GOLD,
         );
+        if status["wifi_host"].is_string() {
+            left(
+                ui,
+                a.left_top() + vec2(0., a.height() * 0.30),
+                if status["fresh"] == true {
+                    "Wi-Fi live"
+                } else {
+                    "Wi-Fi waiting"
+                },
+                20.,
+                INK,
+                true,
+            );
+            left(
+                ui,
+                a.left_top() + vec2(0., a.height() * 0.49),
+                if status["wifi_duplex"] == true {
+                    "Audio + input   ·   Live Control"
+                } else {
+                    "Wi-Fi video   ·   Capture Studio"
+                },
+                12.,
+                DIM,
+                false,
+            );
+            if button(
+                ui,
+                bx(a.left(), a.bottom() - 43., a.width(), 38.),
+                "Wi-Fi source",
+                "monitor",
+                "Live Control",
+                Paint::Gold,
+                true,
+            ) {
+                self.eclipse_to(Some(Panel::Live));
+            }
+            return;
+        }
         let y = a.top() + a.height() * 0.255;
         if status["connected"] != true {
             left(
@@ -316,7 +354,11 @@ impl App {
             left(
                 ui,
                 badge.left_center() + vec2(25., 0.),
-                "USB LIVE",
+                if status["wifi_host"].is_string() {
+                    "WI-FI LIVE"
+                } else {
+                    "USB LIVE"
+                },
                 12.,
                 INK,
                 true,
@@ -410,7 +452,13 @@ impl App {
                     s["size"][0],
                     s["size"][1],
                     s["fps"].as_f64().unwrap_or_default(),
-                    s["usb_mbps"].as_f64().unwrap_or_default()
+                    s[if status["wifi_host"].is_string() {
+                        "wifi_mbps"
+                    } else {
+                        "usb_mbps"
+                    }]
+                    .as_f64()
+                    .unwrap_or_default()
                 )
             } else {
                 "Capture Studio".to_string()
@@ -590,9 +638,10 @@ impl App {
             ui.separator();
             ui.checkbox(&mut self.prefs.reduced_motion,"Reduce motion and increase contrast");
             ui.checkbox(&mut self.prefs.display,"Show wallpaper in Gallery");
-            if self.prefs.model==Generation::Two{ui.checkbox(&mut self.prefs.lid,"Show kickstand");}
+            if self.prefs.model==Generation::Two{ui.checkbox(&mut self.prefs.lid,"Raise game-card cover");}
             let idle=!self.browser.busy && self.browser.waiting.is_none() && self.browser.verification.is_none() && !self.snapshot.exchange_busy() && !self.bench.transferring() && !self.orbit_scan_busy() && !self.bench.eclipse_pending() && self.bench.eclipse_status()["recording"]!=true && self.bench.eclipse_status()["finishing"]!=true;
             ui.horizontal(|ui|{
+                if ui.add_enabled(idle,Button::new("Switch 2 setup")).clicked(){self.eclipse_to(Some(Panel::Live));self.eclipse.pairing.open=self.panel==Some(Panel::Live);close=true;}
                 for (label,demo) in [("Setup guide",false),("Try demo",true)] {
                     if ui.add_enabled(idle,Button::new(label)).clicked(){
                         self.bench.eclipse_poll(ui.ctx(),0);

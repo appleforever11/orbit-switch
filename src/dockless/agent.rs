@@ -410,7 +410,7 @@ fn record(s: &Shared, ep: u64, v: &Value) -> Result<Value> {
     )?;
     Ok(json!({"folder":tmp.keep(),"frames":frames.len(),"duration_ms":start.elapsed().as_millis()}))
 }
-fn hash(p: &std::path::Path) -> Result<String> {
+pub(super) fn hash(p: &std::path::Path) -> Result<String> {
     let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h)?;
@@ -430,25 +430,33 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
         _ => bail!("Unknown operation"),
     };
     guard(s, ep, bits)?;
-    let (id, extended) = {
+    let (id, wireless, extended) = {
         let st = s.data.lock().unwrap();
         (
-            st.combo.context("Connect Orbit Combo")?,
+            st.combo,
+            st.wifi_files.filter(|_| st.wifi_full),
             st.access.mask & v["_mask"].as_u64().unwrap_or(0) as u32 & EXTENDED != 0,
         )
     };
     let path = arg(v, "path")?;
-    let mut d = drive::Drive::open_for(
-        Some(id),
-        matches!(op, "list_directory" | "upload_file" | "download_file")
-            && drive::exchange_path(path),
-    )?;
+    let mut d = match (id, wireless) {
+        (None, Some((ip, key))) => drive::Drive::wireless(ip, key, true)?,
+        (Some(id), None) => drive::Drive::open_for(
+            Some(id),
+            matches!(op, "list_directory" | "upload_file" | "download_file")
+                && drive::exchange_path(path),
+        )?,
+        _ => bail!("Connect a paired full-card service"),
+    };
     let worker = s.clone();
     let progress = s.clone();
     d.progress = Some(Box::new(move |n, total| {
         let mut state = progress.data.lock().unwrap();
         state.manager.copy_bytes = Some((n, total));
     }));
+    if wireless.is_some() {
+        d.pace(s);
+    }
     d.authorize(extended, move || guard(&worker, ep, bits).is_ok());
     let result = match op {
         "list_directory" => {
@@ -482,10 +490,6 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
             json!({"uploaded":path,"source_sha256":hash(&p)?})
         }
         "replace_file" | "trash_file" => {
-            let backup = format!(
-                "/Orbit-recovery-{:016x}.bak",
-                getrandom::u64().map_err(|_| anyhow::anyhow!("Random source unavailable"))?
-            );
             let expected = arg(v, "sha256")?;
             ensure!(
                 expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -502,14 +506,39 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
             } else {
                 None
             };
-            d.archive(path, &backup, &digest)?;
-            if let Some(src) = src
-                && let Err(e) = d.put(&src, path)
-            {
-                let restored = d.rename(&backup, path).is_ok();
-                bail!("Replacement failed: {e}. Restored: {restored}. Recovery path: {backup}");
+            let new_hash = src.as_ref().map(|p| hash(p)).transpose()?;
+            let who = v["client"].as_str().unwrap_or("Orbit agent");
+            let row = recovery::save(
+                &mut d,
+                path,
+                path,
+                if src.is_some() {
+                    "Replaced"
+                } else {
+                    "Moved to recovery"
+                },
+                who,
+                digest,
+            )?;
+            let backup = &row.path;
+            if let Some(src) = src {
+                if let Err(e) = d.put(&src, path) {
+                    let restored = d.rename(backup, path).is_ok();
+                    bail!("Replacement failed: {e}. Restored: {restored}. Recovery path: {backup}");
+                }
+                let expected = recovery::digest(&new_hash.unwrap())?;
+                match recovery::commit(&mut d, &[(row.clone(), expected)]) {
+                    Ok(1) => {
+                        json!({"path":path,"verified":true,"recovery":null,"cleanup":"removed"})
+                    }
+                    Ok(_) => {
+                        json!({"path":path,"verified":true,"recovery":backup,"cleanup":"retained"})
+                    }
+                    Err(e) => bail!("Check installed file and recovery at {backup}: {e:#}"),
+                }
+            } else {
+                json!({"path":path,"recovery":backup})
             }
-            json!({"path":path,"recovery":backup})
         }
         _ => unreachable!(),
     };

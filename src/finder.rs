@@ -188,7 +188,7 @@ impl App {
         match status {
             Status::Unsupported => note(
                 ui,
-                "Finder integration needs macOS 26 or later. File Transfer works here over USB.",
+                "Use Files → Mount in Finder. Orbit uses this Mac’s built-in WebDAV client for USB-C and paired Wi-Fi. Keep Orbit open while mounted.",
             ),
             Status::Checking if self.shot.is_none() => note(ui, "Checking the Orbit extension…"),
             Status::Enabled => {
@@ -202,7 +202,7 @@ impl App {
                 );
                 note(
                     ui,
-                    "Start USB file sharing on the Switch and keep Orbit open. Eject the card in Orbit before unplugging.",
+                    "Keep Orbit open. Eject before changing connection or unplugging.",
                 );
                 if let Some(volume) = &self.browser.mount
                     && ui.button("Open in Finder").clicked()
@@ -214,7 +214,7 @@ impl App {
             _ => {
                 note(
                     ui,
-                    "Browse the card in Finder, or skip setup and use File Transfer in Orbit.",
+                    "Built-in WebDAV is available in Files without an extension. Optional OrbitFS setup for USB file sharing follows.",
                 );
                 note(
                     ui,

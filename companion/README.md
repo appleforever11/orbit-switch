@@ -1,6 +1,8 @@
 # Orbit for Switch and Switch 2
 
-One offline app reports battery and Joy-Con colors, measures the microSD card, previews themes and offers optional USB file exchange. Use **one NRO per console**. Each model has its own binary because it uses a different console SDK.
+For new Switch 2 users, start with [desktop pairing and setup](../docs/Orbit-2.1.0.md). The Switch 2 tile includes the optional paired service. Press **Y** for the tools below.
+
+One offline dashboard reports battery and Joy-Con colors, measures the microSD card, previews themes and offers optional USB file exchange. Use **one NRO per console**. Each model has its own binary because it uses a different console SDK.
 
 | Console | File to install |
 | --- | --- |

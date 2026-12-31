@@ -1,7 +1,9 @@
 use super::*;
 use drive::{Drive, Entry, join};
 
+mod batch;
 mod eclipse;
+pub(super) type Pending = Arc<Mutex<batch::Work>>;
 pub(super) mod homebrew;
 mod receiver;
 mod stream;
@@ -137,6 +139,8 @@ pub(super) struct Browser {
     task: Option<thread::JoinHandle<Update>>,
     progress: Counter,
     panes: eclipse::Panes,
+    queue: batch::Queue,
+    started: Option<Instant>,
 }
 impl Browser {
     pub(super) fn busy(&self) -> bool {
@@ -150,6 +154,7 @@ impl Browser {
         let Some(source) = self.source.clone() else {
             return;
         };
+        self.started = Some(Instant::now());
         self.panes.starting(&job);
         self.status = match &job {
             Job::Get(from, _) => format!("Downloading {from}…"),
@@ -200,6 +205,17 @@ impl Browser {
         }
     }
 
+    pub(super) fn wireless(&mut self, ui: &mut Ui, token: &str) {
+        self.bind(Backend::Desktop(token.to_owned()));
+        ui.label("Wi-Fi  ·  Send and receive files in /Orbit while connected. USB-C opens the full card.");
+        if !self.open && self.task.is_none() && ui.button("Open Wi-Fi exchange").clicked() {
+            self.open = true;
+            self.exchange = true;
+            self.path = "/Orbit".into();
+            self.start(self.path.clone(), Job::List);
+        }
+        self.panel(ui, false);
+    }
     pub(super) fn shared(&mut self, ui: &mut Ui, token: &str, legacy: bool) {
         self.bind(Backend::Desktop(token.to_owned()));
         ui.horizontal_wrapped(|ui| self.open_buttons(ui));
@@ -212,7 +228,7 @@ impl Browser {
     fn open_buttons(&mut self, ui: &mut Ui) {
         ui.add_enabled_ui(self.task.is_none(), |ui| {
             for (title, root, exchange) in [
-                ("USB file exchange", "/Orbit", true),
+                ("File exchange in /Orbit", "/Orbit", true),
                 ("Browse microSD…", "/", false),
             ] {
                 if ui.button(title).clicked() {
@@ -427,4 +443,95 @@ mod tests {
         assert!(!browser.open && browser.task.is_none());
         assert!(browser.status.is_empty() && browser.path.is_empty());
     }
+}
+
+// Use the desktop file reservation and its authenticated stream. The paired
+// receiver never receives local paths or a general Homebrew permission.
+pub(crate) fn finder_task(
+    token: &str,
+    drive: &crate::library::Drive,
+    task: crate::library::Task,
+) -> Result<crate::library::Output> {
+    use crate::library::Source;
+    ensure!(
+        matches!(&drive.source,Source::Orbit(t) if t==token) && !token.is_empty(),
+        "Attachment changed"
+    );
+    finder_files(&mut Files::Desktop(token), drive, task)
+}
+fn finder_files(
+    backend: &mut Files<'_>,
+    drive: &crate::library::Drive,
+    task: crate::library::Task,
+) -> Result<crate::library::Output> {
+    use crate::library::{Entry as Row, Listing, Output, Task, allowed_name};
+    let path = |parts: &[String]| -> Result<String> {
+        parts.iter().try_fold("/".to_owned(), |parent, n| {
+            ensure!(allowed_name(n), "Unsupported name");
+            join(&parent, n)
+        })
+    };
+    match task {
+        Task::List(parts) => {
+            let rows = backend.list(&path(&parts)?, false)?;
+            let entries = rows
+                .into_iter()
+                .filter(|e| allowed_name(&e.name))
+                .map(|e| Row::orbit(e.name, e.dir, e.size))
+                .collect();
+            Ok(Output::Folder(Listing {
+                drive: drive.clone(),
+                path: parts,
+                entries,
+                installed: None,
+            }))
+        }
+        Task::Export(parts, e, folder) => {
+            ensure!(!e.folder && allowed_name(&e.name), "Invalid file");
+            let src = join(&path(&parts)?, &e.name)?;
+            let dest = folder.join(e.name);
+            match backend {
+                Files::Direct(d) => d.get(&src, &dest)?,
+                Files::Desktop(token) => download(token, &src, false, &dest, |_, _| {})?,
+            }
+            Ok(Output::Saved("Downloaded".into()))
+        }
+        Task::Upload(parts, files) if drive.writable && files.len() == 1 => {
+            let file = &files[0];
+            let name = file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| allowed_name(s))
+                .context("Invalid file")?;
+            let target = join(&path(&parts)?, name)?;
+            match backend {
+                Files::Direct(d) => d.put(file, &target)?,
+                Files::Desktop(token) => stream::upload(token, &target, false, file, |_, _| {})?,
+            }
+            Ok(Output::Saved("Uploaded".into()))
+        }
+        Task::CreateDir(parts, name) if drive.writable && allowed_name(&name) => {
+            let target = join(&path(&parts)?, &name)?;
+            match backend {
+                Files::Direct(d) => d.mkdir(&target)?,
+                Files::Desktop(token) => {
+                    desktop::call(
+                        token,
+                        OP,
+                        json!({"action":"mkdir","path":target,"exchange":false}),
+                    )?;
+                }
+            }
+            Ok(Output::Saved("Created".into()))
+        }
+        _ => bail!("Unsupported Finder operation"),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn check_mount(root: &std::path::Path, d: Drive) -> Result<()> {
+    let fs = Mutex::new(Files::Direct(d));
+    crate::mount::check_dav_backend(root, move |drive, task| {
+        finder_files(&mut fs.lock().unwrap(), &drive, task)
+    })
 }

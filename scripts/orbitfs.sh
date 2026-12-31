@@ -17,7 +17,7 @@ embed_orbitfs() {
   else
     team="${ORBIT_DEVELOPMENT_TEAM:-}"
     if [[ -z "$team" ]]; then
-      echo 'Development build without Finder integration. Set ORBIT_DEVELOPMENT_TEAM for FSKit.'
+      echo 'Built-in Finder WebDAV enabled. Set ORBIT_DEVELOPMENT_TEAM for optional OrbitFS.'
       return
     fi
     config=Debug

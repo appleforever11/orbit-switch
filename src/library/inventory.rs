@@ -195,7 +195,7 @@ pub(super) async fn checksum(
         Fs::Orbit(link) => {
             let path = orbit::path(dir, &e.name)?;
             p.check()?;
-            (p.update)(format!("Reading {} over Orbit USB-C", units(e.size)));
+            (p.update)(format!("Reading {} from Orbit", units(e.size)));
             let result = link.checksum(&path, e.size, meter(p, "Checking USB SHA-256", e.size))?;
             p.check()?;
             return Ok(result);

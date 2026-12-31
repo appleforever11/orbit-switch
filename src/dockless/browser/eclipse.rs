@@ -18,7 +18,7 @@ pub(super) struct Panes {
     worker: Option<thread::JoinHandle<Result<(PathBuf, Vec<Entry>)>>>,
     error: String,
     message: String,
-    refresh: bool,
+    pub(super) refresh: bool,
     require_refresh: bool,
 }
 enum Pick {
@@ -449,6 +449,37 @@ fn choose_job(path: &str, rows: &[Entry], panes: &Panes) -> Result<Job> {
 }
 
 impl Browser {
+    #[cfg(test)]
+    pub(in crate::dockless) fn fixture(queue: bool) -> Self {
+        let entry = |name: &str, dir, size| Entry {
+            name: name.into(),
+            dir,
+            size,
+        };
+        let mut b = Self {
+            source: Some(Backend::Desktop("offline".into())),
+            open: true,
+            path: "/switch".into(),
+            rows: vec![
+                entry("OrbitStorage", true, 0),
+                entry("Tools", true, 0),
+                entry("readme.txt", false, 1750),
+            ],
+            panes: Panes {
+                root: "/Local".into(),
+                path: "/Local".into(),
+                entries: vec![
+                    entry("Captures", true, 0),
+                    entry("guide.pdf", false, 410100),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        b.queue.open = queue;
+        b.queue.selected.insert("Tools".into());
+        b
+    }
     pub(in crate::dockless) fn eclipse(
         &mut self,
         ui: &mut Ui,
@@ -473,6 +504,17 @@ impl Browser {
             self.folder.clear();
             self.moving = None;
             self.start(self.path.clone(), Job::List);
+        }
+        let dropped = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if !dropped.is_empty() && self.task.is_none() && !agent {
+            self.queue.sources.extend(dropped);
+            self.queue.open = true;
         }
         let busy = self.task.is_some();
         let local = self.panes.worker.is_some();
@@ -600,13 +642,13 @@ impl Browser {
             && !self.panes.require_refresh
             && chosen.is_some()
             && (upload || !self.panes.path.as_os_str().is_empty());
-        let status = if agent {
+        let mut status = if agent {
             format!(
                 "{} · {}",
                 transfer["actor"].as_str().unwrap_or("Agent"),
                 transfer["op"]
                     .as_str()
-                    .unwrap_or("USB transfer")
+                    .unwrap_or("file transfer")
                     .replace('_', " ")
             )
         } else if !self.panes.message.is_empty() {
@@ -632,6 +674,19 @@ impl Browser {
         } else {
             None
         };
+        if busy
+            && let Some((done, total)) = progress
+            && let Some(start) = self.started
+        {
+            let rate = done as f64 / start.elapsed().as_secs_f64().max(0.1);
+            if rate > 0. {
+                status = format!(
+                    "{status}  ·  {:.1} MB/s  ·  {:.0} s left",
+                    rate / 1e6,
+                    total.saturating_sub(done) as f64 / rate
+                );
+            }
+        }
         let width = active.available_width();
         let margin = if busy || agent { 0. } else { 306. };
         let info = Rect::from_min_size(active.min_rect().min, vec2(width - margin, 54.));
@@ -680,7 +735,7 @@ impl Browser {
                 if agent {
                     "File actions resume after the current transfer."
                 } else if busy {
-                    "Working over the shared USB-C connection…"
+                    "Working on the connected microSD…"
                 } else if self.panes.require_refresh {
                     "Refresh the microSD folder to enable copies."
                 } else {
@@ -697,19 +752,11 @@ impl Browser {
             let mut actions = area(&mut active, controls);
             actions.horizontal(|ui| {
                 if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new("Choose file…").min_size(vec2(129., 36.)),
-                    )
-                    .on_hover_text("Choose a local upload source")
+                    .add_enabled(ready, egui::Button::new("Queue…").min_size(vec2(129., 36.)))
+                    .on_hover_text("Choose files and folders, verify or retry transfers")
                     .clicked()
-                    && let Some(f) = rfd::FileDialog::new()
-                        .set_title("Choose a file to upload")
-                        .pick_file()
                 {
-                    self.panes.selected = Some(Pick::Computer(f));
-                    self.status.clear();
-                    self.panes.message.clear();
+                    self.queue.open = true;
                 }
                 let title = if upload {
                     "Upload to microSD"
@@ -731,6 +778,30 @@ impl Browser {
                     }
                 }
             });
+        }
+        if busy
+            && self.queue.state.lock().unwrap().running
+            && !self.queue.open
+            && action(
+                ui,
+                Rect::from_min_size(rb.right_top() + vec2(-118., 8.), vec2(104., 30.)),
+                "Queue",
+                "folder",
+                true,
+            )
+        {
+            self.queue.open = true;
+        }
+        if self.queue.sheet(
+            ui.ctx(),
+            &self.path,
+            &self.panes.path,
+            &self.rows,
+            &self.progress,
+            ready,
+        ) {
+            self.started = Some(Instant::now());
+            self.launch_batch(token);
         }
         if let Some((folder, work)) = job {
             self.start(folder, work);

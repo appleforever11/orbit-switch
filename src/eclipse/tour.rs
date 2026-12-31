@@ -2,41 +2,50 @@
 //! live session. Actions here have no receiver, catalog or filesystem handle.
 use super::*;
 
-const STEPS: [(&str, &str, [&str; 3]); 4] = [
+const STEPS: [(&str, &str, [&str; 3]); 5] = [
     (
         "Welcome to Orbit",
-        "Your console, up close.",
+        "YOUR SWITCH 2, ON YOUR DESKTOP",
         [
-            "Explore the 3D console, capture a clip and see how agents share control.",
-            "Choose setup for a real device, or explore all six tabs with sample data.",
-            "Demo activity stays in memory. No console or AI account needed.",
+            "Watch on a larger screen, play with a controller and save your favourite moments.",
+            "Already paired? Open Live Control to choose USB-C or Wi-Fi.",
+            "Explore seven workspaces safely in the offline demo.",
         ],
     ),
     (
-        "Connect your console",
-        "01    /    USB connection",
+        "One helper. One pairing.",
+        "01    /    PREPARE THE CARD",
         [
-            "Use a USB-C data cable. Connect the bottom port directly to your computer.",
-            "For files, start USB file transfer (MTP) in the homebrew menu. You can also select a microSD card in a reader.",
-            "For live video, use a Switch 2 already running compatible Orbit Combo. Choose Preview on Console and check for LIVE.",
+            "You need a compatible kaiHEN setup. Start USB file transfer in hbmenu on the bottom port, or mount the powered-off microSD in a reader.",
+            "Choose Switch 2 setup → Check USB card or Choose mounted card. Review the detected card before selecting Prepare & pair.",
+            "Orbit copies one Switch 2 helper and a private pairing. Never share the prepared folder. Already paired? Skip this step.",
         ],
     ),
     (
-        "Load the helper",
-        "02    /    Optional homebrew",
+        "Start Orbit in hbmenu",
+        "02    /    SWITCH 2",
         [
-            "Open Connect. Choose the correct model and check the destination card before installing.",
-            "For manual setup, use Show NRO in folder. Back up any existing helper. Copy the matching Orbit-Switch1.nro or Orbit-Switch2.nro into /switch/ on the card.",
-            "Eject the card or exit MTP, then launch Orbit in the homebrew menu. The offline helper provides readings and storage tools. Live video needs Combo.",
+            "Exit file transfer or safely eject the card. Open Orbit. Press A to review, then release and press A to confirm.",
+            "Save your game before your next normal kaiHEN startup. The helper never restarts the console.",
+            "After startup, leave MTP and the helper closed for streaming. Y opens storage and themes when you need them.",
         ],
     ),
     (
-        "Set up an agent",
-        "03    /    Optional AI access",
+        "Choose your picture",
+        "03    /    LIVE CONTROL",
         [
-            "Open Agents → MCP setup and copy the setup prompt into a compatible AI client. Register Orbit as a local server with --mcp.",
-            "Ask for control_status. Match self_id to the client in Agents. Start with View screen & OCR only. Use the receiver menu on Mac or Permissions on Linux.",
-            "For input, approve control and enable USB input. Only one client can hold control. Stop agents releases it and clears saved access.",
+            "Press 7. For USB-C, plug the bottom port into your computer and select USB-C.",
+            "On a trusted LAN, select Wi-Fi → Find Switch → Connect. If discovery is unavailable, type the console’s private IPv4 address.",
+            "Check a moving picture and sound. Stream adjusts quality, buffering and Auto switching. Touch enables local input.",
+        ],
+    ),
+    (
+        "Play and capture",
+        "04    /    READY",
+        [
+            "Connect a controller to your computer. Enable forwarding in Stream, then use Touch or Control. Esc releases it.",
+            "Record saves a movie. Replay saves recent action once enabled. Review clips in Library.",
+            "Open Files over Wi-Fi or USB-C. Choose Queue to copy folders or verify a batch. Homebrew uses the same connection.",
         ],
     ),
 ];
@@ -46,6 +55,12 @@ pub(crate) struct Tour {
     pub(crate) first: bool,
     pub(super) step: usize,
     demo: bool,
+    wireless: bool,
+    found: bool,
+    streaming: bool,
+    preset: usize,
+    buffer: u32,
+    controller: bool,
     pub(super) tab: usize,
     angle: f32,
     apart: bool,
@@ -71,6 +86,8 @@ impl Tour {
             first,
             demo,
             angle: -0.32,
+            buffer: 100,
+            preset: 1,
             clips: vec![("Sunset Ridge · Replay".into(), 12., 0.)],
             ..Default::default()
         }
@@ -164,10 +181,10 @@ impl Tour {
             }
             self.advance(ui.input(|i| i.stable_dt.min(0.2)));
             ui.ctx().request_repaint_after(Duration::from_millis(55));
-            let slot = (dock.width() / 6.).min(154.);
+            let slot = (dock.width() / 7.).min(154.);
             for (i, (_, sym, title)) in TABS.iter().enumerate() {
                 let rect = bx(
-                    dock.center().x + (i as f32 - 3.) * slot + 2.,
+                    dock.center().x + (i as f32 - 3.5) * slot + 2.,
                     dock.center().y - 22.,
                     slot - 4.,
                     44.,
@@ -193,6 +210,7 @@ impl Tour {
                             Key::Num4,
                             Key::Num5,
                             Key::Num6,
+                            Key::Num7,
                         ][i],
                     )
                 }) {
@@ -204,10 +222,10 @@ impl Tour {
             if button(ui, top, "skip setup", "", "Skip setup", Paint::Soft, true) || escape {
                 return Some(None);
             }
-            for i in 0..4 {
+            for i in 0..STEPS.len() {
                 ui.painter().rect_filled(
                     bx(
-                        dock.center().x - 77. + i as f32 * 40.,
+                        dock.center().x - 96. + i as f32 * 40.,
                         dock.center().y,
                         32.,
                         4.,
@@ -236,7 +254,7 @@ impl Tour {
         };
         let frame = landscape(time);
         self.seq += 1;
-        if tab == 1 || tab == 2 {
+        if matches!(tab, 1 | 2 | 6) {
             let tex = self.texture.get_or_insert_with(|| {
                 ui.ctx()
                     .load_texture("Sunset Ridge", frame.clone(), TextureOptions::LINEAR)
@@ -292,13 +310,30 @@ impl Tour {
                 self.angle = 0.;
             }
         }
-        let status = if let Some(t) = self.recording {
+        if tab == 6 && !self.streaming {
+            ui.painter()
+                .rect_filled(scene, 12, Color32::from_black_alpha(182));
+            ui.painter().text(
+                scene.center(),
+                Align2::CENTER_CENTER,
+                "Connect the sample Switch",
+                bold(18.),
+                INK,
+            );
+        }
+        let status = if tab == 6 && self.streaming {
+            format!(
+                "{} · {} · Simulated",
+                if self.wireless { "Wi-Fi" } else { "USB-C" },
+                ["Performance", "Balanced", "Quality"][self.preset]
+            )
+        } else if let Some(t) = self.recording {
             format!(
                 "{}  ·  {:.0} s",
                 if self.paused { "Paused" } else { "Recording" },
                 t
             )
-        } else if tab == 1 || tab == 2 {
+        } else if matches!(tab, 1 | 2 | 6) {
             "Sunset Ridge  ·  Sample video".into()
         } else {
             "Drag to rotate".into()
@@ -342,32 +377,36 @@ impl Tour {
                     }
                     u.add_space(9.);
                     if self.step == 0 {
-                        if action(u, "Set up Orbit", true) {
-                            self.step = 1;
+                        if action(u, "Set up Switch 2", true) {
+                            state.pairing.open=true;
+                            exit=Some(Some(Panel::Live));
+                        }
+                        if action(u,"Read the setup guide",false){
+                            self.step=1;
+                        }
+                        if action(u, "Already paired • Live Control", false) {
+                            exit = Some(Some(Panel::Live));
                         }
                         if action(u, "Try demo", false) {
                             self.demo = true;
                         }
                     } else {
-                        if self.step < 3 && action(u, "Next", true) {
+                        if self.step < STEPS.len() - 1 && action(u, "Next", true) {
                             self.step += 1;
-                        } else if self.step == 3 && action(u, "Open Orbit", true) {
+                        } else if self.step == STEPS.len() - 1 && action(u, "Finish setup", true) {
                             exit = Some(None);
                         }
                         if action(
                             u,
-                            if self.step == 3 {
-                                "Open MCP setup"
+                            if self.step < 3 {
+                                "Switch 2 setup"
                             } else {
-                                "Open Connect"
+                                "Open Live Control"
                             },
                             false,
                         ) {
-                            exit = Some(Some(if self.step == 3 {
-                                Panel::Bench
-                            } else {
-                                Panel::Link
-                            }));
+                            state.pairing.open = self.step < 3;
+                            exit = Some(Some(Panel::Live));
                         }
                         if u.button("←  Back").clicked() {
                             self.step -= 1;
@@ -513,6 +552,61 @@ impl Tour {
                     }
                     if action(u, "Cancel transfer", false) {
                         self.transfer = 0.;
+                    }
+                }
+            }
+            6 => {
+                u.heading("Live Control");
+                u.label("Practice a connection. No network or controller access.");
+                u.horizontal(|u| {
+                    if u.selectable_value(&mut self.wireless, false, "USB-C")
+                        .changed()
+                        || u.selectable_value(&mut self.wireless, true, "Wi-Fi")
+                            .changed()
+                    {
+                        self.streaming = false;
+                        self.found = false;
+                        self.msg.clear();
+                    }
+                });
+                if self.wireless && !self.found && action(u, "Find Switch", true) {
+                    self.found = true;
+                    self.msg = "Sample Switch 2 found".into();
+                }
+                if (!self.wireless || self.found)
+                    && action(
+                        u,
+                        if self.streaming {
+                            "Disconnect"
+                        } else {
+                            "Connect"
+                        },
+                        true,
+                    )
+                {
+                    self.streaming = !self.streaming;
+                    self.msg = if self.streaming {
+                        "Sample video connected"
+                    } else {
+                        "Preview stopped"
+                    }
+                    .into();
+                }
+                if self.streaming {
+                    u.horizontal_wrapped(|u| {
+                        for (i, label) in ["Performance", "Balanced", "Quality"].iter().enumerate()
+                        {
+                            u.selectable_value(&mut self.preset, i, *label);
+                        }
+                    });
+                    u.add(
+                        Slider::new(&mut self.buffer, 40..=220)
+                            .suffix(" ms")
+                            .text("Audio buffer"),
+                    );
+                    u.checkbox(&mut self.controller, "Controller forwarding");
+                    if action(u, "Save sample replay", false) {
+                        self.capture("Replay", 12.);
                     }
                 }
             }

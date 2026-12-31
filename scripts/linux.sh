@@ -19,7 +19,7 @@ done
 install -m755 target/release/orbit-switch "$dir/orbit-switch"
 cp assets/Orbit.png assets/*LICENSE.txt README.md "$dir/"
 mkdir -p "$dir/docs/screenshots" "$dir/assets" "$dir/companion/licenses"
-cp docs/{privacy,releasing,Orbit-2.0.1,orbit-agent,capture-studio,usb-compatibility}.md "$dir/docs/"
+cp docs/{privacy,releasing,Orbit-2.0.1,Orbit-2.1.0,orbit-agent,capture-studio,usb-compatibility}.md "$dir/docs/"
 cp assets/Orbit-192.png assets/*LICENSE.txt "$dir/assets/"
 cp companion/licenses/*.txt "$dir/companion/licenses/"
 cp docs/screenshots/*.jpg "$dir/docs/screenshots/"

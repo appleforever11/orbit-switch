@@ -58,7 +58,7 @@ impl App {
             self.store.reviewing = None;
             self.store.receipt = None;
             self.notice =
-                "Orbit USB connection changed. Scan the card again before installing.".into();
+                "Orbit connection changed. Scan the card again before installing.".into();
         }
         if let Some(token) = token
             && self.browser.drives.is_empty()
@@ -82,7 +82,7 @@ impl App {
             let enabled =
                 !self.browser.busy && !self.bench.transferring() && self.browser.mount.is_none();
             if ui
-                .add_enabled(enabled, Button::new("Use Orbit USB-C"))
+                .add_enabled(enabled, Button::new(if self.bench.eclipse_status()["wifi_full"]==true{"Use Orbit Wi-Fi"}else{"Use Orbit USB-C"}))
                 .on_disabled_hover_text(
                     "Finish other file transfers and eject any mounted card first.",
                 )

@@ -18,6 +18,7 @@ mod model;
 mod mount;
 mod orbit_mcp;
 mod package_ui;
+mod pairing;
 mod panels;
 #[cfg(target_os = "macos")]
 mod preferences;
@@ -55,6 +56,7 @@ use support::Event as Diagnostic;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
+    Live,
     CaptureStudio,
     Library,
     Agents,
@@ -85,6 +87,7 @@ impl Panel {
             Self::CaptureStudio => "Capture Studio",
             Self::Library => "Library",
             Self::Agents => "Agents",
+            Self::Live => "Live Control",
             Self::About => "About Orbit",
             Self::Privacy => "Usage privacy",
             Self::Welcome => "Getting started",
@@ -204,6 +207,7 @@ enum Message {
     Report(bool),
     Devices(Result<Vec<Source>, String>),
     Mounted(Result<mount::Mount, String>),
+    Unmounted(Option<(mount::Mount,String)>),
     Done(
         Result<Output, String>,
         Option<library::FinderLease>,
@@ -436,6 +440,7 @@ impl App {
             "welcome" => app.open(Panel::Welcome),
             #[cfg(target_os = "macos")]
             "dns" if app.shot.is_some() => app.open(Panel::Dns),
+            "live" => app.open(Panel::Live),
             "agents" => app.open(Panel::Agents),
             "bench" => app.open(Panel::Bench),
             "studio" => app.open(Panel::CaptureStudio),
@@ -452,6 +457,26 @@ impl App {
                 app.gap = 28.;
             }
             "storage" => app.open(Panel::Storage),
+            #[cfg(target_os="macos")]
+            "files-mounted" | "live-wifi" | "live-usb" if app.shot.is_none() && !welcome => {
+                // A hidden window may not repaint. Run the normal authenticated
+                // desktop request on the background worker, even before frame 1.
+                if view=="files-mounted" {
+                    app.open(Panel::Transfer);
+                    app.browser.mounting=true;
+                    app.background(|| {
+                        let result=dockless::paired_card().and_then(|drive|mount::Mount::with_lease(drive,None));
+                        if let Err(e)=&result{eprintln!("Finder startup: {e}");}
+                        Message::Mounted(result.map_err(|e|format!("{e:#}")))
+                    });
+                } else {
+                    app.open(Panel::Live);
+                    let wireless=view=="live-wifi";
+                    thread::spawn(move||{
+                        if let Err(e)=dockless::select_desktop_source(wireless){eprintln!("Source selection: {e}");}
+                    });
+                }
+            }
             "files" => app.open(Panel::Transfer),
             "homebrew" => app.open(Panel::Apps),
             "store-detail" if app.shot.is_some() => {
@@ -701,6 +726,22 @@ impl App {
         self.browser.active = 0;
         self.start(source, None, Task::Probe);
     }
+    fn eject_mount(&mut self){
+        if self.browser.mounting{return;}
+        if let Some(mut volume)=self.browser.mount.take(){
+            self.browser.mounting=true;
+            self.background(move||Message::Unmounted(match volume.unmount(){
+                Ok(())=>None, Err(e)=>Some((volume,e.to_string()))
+            }));
+        }
+    }
+    #[cfg(target_os="macos")]
+    fn mount_paired(&mut self){
+        if self.bench.transferring() || self.browser.busy{return;}
+        if let Some(token)=self.bench.homebrew_token(){
+            self.mount_card(Drive{source:Source::Orbit(token),id:0,title:"microSD".into(),capacity:0,free:0,writable:true},None);
+        }
+    }
     fn mount_card(&mut self, drive: Drive, lease: Option<library::FinderLease>) {
         if self.browser.mounting || self.browser.mount.is_some() || self.shot.is_some() {
             return;
@@ -853,7 +894,7 @@ impl App {
                         .browser
                         .mount
                         .as_ref()
-                        .is_some_and(|m| !self.browser.sources.contains(&m.drive.source))
+                        .is_some_and(|m| matches!(m.drive.source,Source::Usb{..}) && !self.browser.sources.contains(&m.drive.source))
                     {
                         let previous = self.browser.mount.take();
                         thread::spawn(move || drop(previous));
@@ -865,7 +906,7 @@ impl App {
                         .any(|s| matches!(s, Source::Usb { .. }))
                     {
                         self.browser.ejected = false;
-                        self.browser.mount_error.clear();
+                        if self.bench.homebrew_token().is_none(){self.browser.mount_error.clear();}
                     }
                     if let Some(d) = self.browser.drives.first()
                         && old.contains(&d.source)
@@ -910,17 +951,35 @@ impl App {
                     self.support.event(Diagnostic::Discovery(false));
                     self.browser.status = e;
                 }
+                Message::Unmounted(result)=>{
+                    self.browser.mounting=false;
+                    if let Some((volume,error))=result{
+                        self.browser.mount=Some(volume);
+                        self.browser.mount_error=error.clone();
+                        self.eclipse.say(&error);
+                    }else{
+                        self.browser.ejected=true;
+                        self.browser.mount_error.clear();
+                        self.eclipse.say("microSD ejected");
+                    }
+                }
                 Message::Mounted(result) => {
                     self.support.event(Diagnostic::Mount(result.is_ok()));
                     self.browser.mounting = false;
                     match result {
-                        Ok(volume) if self.browser.sources.contains(&volume.drive.source) => {
+                        Ok(volume) if match &volume.drive.source {
+                            Source::Orbit(t)=>self.bench.eclipse_status().is_null() || self.bench.homebrew_token().as_ref()==Some(t),
+                            other=>self.browser.sources.contains(other),
+                        } => {
+                            if matches!(volume.drive.source,Source::Orbit(_)){
+                                self.eclipse.say("microSD mounted · Open Finder to browse");
+                            }
                             self.browser.mount = Some(volume);
                         }
                         Ok(volume) => {
                             thread::spawn(move || drop(volume));
                         }
-                        Err(e) => self.browser.mount_error = e,
+                        Err(e) => {self.eclipse.say(&e);self.browser.mount_error=e;},
                     }
                 }
                 Message::Backups(result) => self.browser.history = Some(result),
@@ -1600,6 +1659,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs(60));
         }
         let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && (self.eclipse.pairing.writing() || self.eclipse.recovery.busy()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.notice = "Finish setup or recovery before closing Orbit.".into();
+        }
         if closing && self.bench.transferring() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.notice = "Wait for the microSD transfer to finish before closing Orbit.".into();
@@ -1624,6 +1687,13 @@ impl eframe::App for App {
                     .poll_receiver(ctx, self.panel == Some(Panel::Bench));
             }
             self.sync_homebrew_usb();
+            #[cfg(target_os="macos")]
+            if let Some(volume)=&self.browser.mount
+                && let Source::Orbit(token)=&volume.drive.source
+                && let Some(now)=self.bench.eclipse_status()["token"].as_str()
+                && now!=token{
+                self.eject_mount();
+            }
         }
         CentralPanel::default()
             .frame(egui::Frame::NONE)

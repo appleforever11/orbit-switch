@@ -94,21 +94,81 @@ pub(super) fn source(src: &Path) -> Result<(std::fs::File, u64)> {
     ensure!(metadata.is_file(), "Choose a regular file");
     Ok((f, metadata.len()))
 }
+enum Transport {
+    Usb {
+        input: Endpoint<Bulk, In>,
+        output: Endpoint<Bulk, Out>,
+    },
+    Wireless(Box<super::wire::Wire>),
+}
 pub struct Drive {
+    hints: Option<PathBuf>,
+    pub(super) verified_service: bool,
     exchange: bool,
-    input: Endpoint<Bulk, In>,
-    output: Endpoint<Bulk, Out>,
+    transport: Transport,
     seq: u32,
     key: [u8; 32],
     extended: bool,
+    pacing: Option<std::sync::Weak<super::Inner>>,
     pub progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     check: Option<Box<dyn Fn() -> bool + Send>>,
     sid: Option<String>,
 }
 impl Drive {
+    pub(super) fn wireless(ip: std::net::Ipv4Addr, session: [u8; 32], full: bool) -> Result<Self> {
+        Ok(Self {
+            transport: Transport::Wireless(Box::new(super::wire::Wire::connect(
+                ip, session, full,
+            )?)),
+            exchange: false,
+            seq: 0,
+            key: [0; 32],
+            extended: false,
+            verified_service: false,
+            hints: super::names::location(),
+            pacing: None,
+            progress: None,
+            check: None,
+            sid: None,
+        })
+    }
     pub fn authorize(&mut self, extended: bool, check: impl Fn() -> bool + Send + 'static) {
         self.extended = extended;
         self.check = Some(Box::new(check));
+    }
+    pub(super) fn pace(&mut self, s: &super::Shared) {
+        self.verified_service = matches!(s.data.lock().unwrap().service_revision, 6 | 0x108);
+        self.pacing = Some(std::sync::Arc::downgrade(s));
+    }
+    pub fn probe(&mut self) -> Result<()> {
+        let mut pattern = [0; 32];
+        getrandom::fill(&mut pattern)
+            .map_err(|_| anyhow::anyhow!("Probe random source unavailable"))?;
+        let (_, reply) = self.call(9, "/", "", 0, 0, &pattern)?;
+        ensure!(reply == pattern, "Card test mismatch");
+        Ok(())
+    }
+    pub(super) fn checksum(&mut self, path: &str) -> Result<[u8; 32]> {
+        if self.verified_service {
+            return self
+                .call(11, path, "", 0, 0, &[])?
+                .1
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Bad card checksum"));
+        }
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let size = self.file_size(path)?;
+        self.download_to(path, size, &mut h)?;
+        Ok(h.finalize().into())
+    }
+    pub(super) fn purge(&mut self, path: &str, hash: &[u8; 32]) -> Result<()> {
+        ensure!(
+            self.verified_service,
+            "Update OrbitDrive to use verified cleanup"
+        );
+        self.call(10, path, "", 0, 0, hash)?;
+        Ok(())
     }
     pub fn archive(&mut self, path: &str, to: &str, hash: &[u8; 32]) -> Result<()> {
         self.call(8, path, to, 0, 0, hash)?;
@@ -137,25 +197,33 @@ impl Drive {
         let exchange = prefer_exchange && d.product_string() == Some("Orbit Combo 1");
         let mut s = Self {
             exchange,
-            input: i.endpoint(0x82)?,
-            output: i.endpoint(2)?,
+            transport: Transport::Usb {
+                input: i.endpoint(0x82)?,
+                output: i.endpoint(2)?,
+            },
             seq: getrandom::u32().map_err(|_| anyhow::anyhow!("No sequence"))?,
             key: if exchange { [0; 32] } else { key()? },
             extended: false,
+            verified_service: false,
+            hints: super::names::location(),
+            pacing: None,
             check: None,
             progress: None,
             sid: None,
         };
+        s.verified_service = d.device_version() == 0x0108;
         // A previous receiver can leave the bulk file pipes stalled while
         // the separate video interface is healthy. Clear both before the
         // first request on this exclusive claim. Never replay an SD write.
         #[cfg(target_os = "macos")]
-        if d.product_string() == Some("Orbit Combo 2") {
-            s.output
+        if d.product_string() == Some("Orbit Combo 2")
+            && let Transport::Usb { input, output } = &mut s.transport
+        {
+            output
                 .clear_halt()
                 .wait()
                 .context("USB file output is stalled")?;
-            s.input
+            input
                 .clear_halt()
                 .wait()
                 .context("USB file input is stalled")?;
@@ -174,25 +242,27 @@ impl Drive {
         Ok(s)
     }
     fn transfer(&mut self, p: &[u8]) -> Result<Vec<u8>> {
-        let mut b = self.output.allocate(SIZE);
+        let (input, output) = match &mut self.transport {
+            Transport::Wireless(w) => return w.operation(p),
+            Transport::Usb { input, output } => (input, output),
+        };
+        let mut b = output.allocate(SIZE);
         b.extend_from_slice(p);
-        self.output.submit(b);
+        output.submit(b);
         let timeout = Duration::from_secs(10);
-        let w = self
-            .output
+        let w = output
             .wait_next_complete(timeout)
             .context("USB write timed out")?;
         w.status?;
         ensure!(w.actual_len == SIZE, "Short write");
-        self.input.submit(self.input.allocate(SIZE));
+        input.submit(input.allocate(SIZE));
         // Op 8 verifies the full file on-card before the no-clobber rename.
-        let timeout = if p.starts_with(b"ORB2") && word(p, 4) == 8 {
+        let timeout = if p.starts_with(b"ORB2") && matches!(word(p, 4), 8 | 10 | 11) {
             Duration::from_secs(180)
         } else {
             timeout
         };
-        let r = self
-            .input
+        let r = input
             .wait_next_complete(timeout)
             .context("USB reply timed out")?;
         r.status?;
@@ -277,6 +347,16 @@ impl Drive {
             valid(path) && (other.is_empty() || valid(other)) && data.len() <= CHUNK,
             "Invalid SD path or size"
         );
+        // Pace only bulk data on a congested wireless session. Recheck the
+        // operation's lease after waiting and before constructing the request.
+        if matches!(op, 2 | 3)
+            && let Some(shared) = self.pacing.as_ref().and_then(|w| w.upgrade())
+        {
+            let ms = shared.data.lock().unwrap().network.pacing;
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
         ensure!(
             self.check.as_ref().is_none_or(|check| check()),
             "File permission revoked"
@@ -304,6 +384,24 @@ impl Drive {
             word(&r, 4) == 0,
             "Card refused request. Check path, protected folders, duplicates and free space."
         );
+        if self.verified_service && op == 2 {
+            use sha2::{Digest, Sha256};
+            ensure!(
+                Sha256::digest(&r[DATA..DATA + n])[..] == r[32..64],
+                "Card read checksum mismatch"
+            );
+        }
+        match op {
+            3 if offset + data.len() as u64 == total => {
+                super::names::remember(self.hints.as_ref(), path, false)
+            }
+            5 | 6 => super::names::remember(self.hints.as_ref(), path, op == 6),
+            7 | 8 if !other.is_ascii() => {
+                let is_dir = op == 7 && self.file_size(other).is_err();
+                super::names::remember(self.hints.as_ref(), other, is_dir);
+            }
+            _ => {}
+        }
         Ok((num(&r, 24), r[DATA..DATA + n].to_vec()))
     }
     fn legacy(
@@ -367,6 +465,19 @@ impl Drive {
                 next == rows.len() as u64 && !b.is_empty() && next < 1000000,
                 "Invalid listing offset"
             );
+        }
+        for (candidate, dir) in super::names::missing(self.hints.as_ref(), path, &rows) {
+            let name = candidate.rsplit('/').next().unwrap().to_string();
+            let result = if dir {
+                self.call(1, &candidate, "", 0, 0, &[]).map(|_| 0)
+            } else {
+                self.file_size(&candidate)
+            };
+            match result {
+                Ok(size) => rows.push(Entry { name, dir, size }),
+                Err(e) if e.to_string().starts_with("Card refused request") => continue,
+                Err(e) => return Err(e),
+            }
         }
         rows.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
         Ok(rows)
@@ -497,5 +608,182 @@ fn picker_prevents_clobber_and_source_symlinks() -> Result<()> {
     assert!(source(&link).is_err());
     assert!(source(folder.path()).is_err());
     assert_eq!(source(&out)?.1, 8);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "Requires scripts/test-wireless.sh"]
+fn paired_files_full_card() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        net::{TcpListener, TcpStream},
+        os::fd::OwnedFd,
+        process::Command,
+    };
+    let root = tempfile::tempdir()?;
+    let host = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_nodelay(true)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let (peer, _) = listener.accept()?;
+    peer.set_nodelay(true)?;
+    let mut child = Command::new(std::env::current_dir()?.join("target/fixture-files"))
+        .env("ORBIT_TEST_HIDE_UTF8", "1")
+        .current_dir(root.path())
+        .stdin(OwnedFd::from(peer))
+        .spawn()?;
+    let mut d = Drive {
+        exchange: false,
+        transport: Transport::Wireless(Box::new(super::wire::Wire::start(client, [7; 32], true)?)),
+        seq: 0,
+        key: [0; 32],
+        extended: false,
+        verified_service: true,
+        hints: None,
+        pacing: None,
+        progress: None,
+        check: None,
+        sid: None,
+    };
+    d.probe()?;
+    assert!(d.list("/")?.is_empty());
+    d.mkdir("/switch")?;
+    d.mkdir("/switch/Example")?;
+    let data = vec![0x47; CHUNK * 3 + 991];
+    let name = "/switch/Example/demo.nro";
+    d.upload_from(name, data.len() as u64, &mut &data[..])?;
+    assert_eq!(
+        d.range(name, CHUNK as u64 - 40, 128, data.len() as u64)?,
+        data[..128]
+    );
+    assert_eq!(d.list("/switch/Example")?[0].size, data.len() as u64);
+    let out = host.path().join("received");
+    d.get(name, &out)?;
+    assert_eq!(std::fs::read(&out)?, data);
+    assert!(d.get(name, &out).is_err());
+    let backup = "/switch/Example/old.bak";
+    assert!(d.archive(name, backup, &[0; 32]).is_err());
+    d.archive(name, backup, &Sha256::digest(&data).into())?;
+    d.upload_from(name, 0, &mut &[][..])?;
+    assert_eq!(d.file_size(name)?, 0);
+    assert!(d.rename(name, backup).is_err());
+    d.rename("/switch/Example", "/switch/Updated")?;
+    assert!(d.mkdir("/Nintendo").is_err());
+    assert!(d.mkdir("/kaihen").is_err());
+    std::fs::create_dir(root.path().join("kaihen"))?;
+    std::fs::write(root.path().join("kaihen/orbit-drive.key"), [0; 32])?;
+    assert!(d.file_size("/kaihen/orbit-drive.key").is_err());
+    for i in 0..350 {
+        std::fs::write(root.path().join(format!("switch/{i}")), b"")?;
+    }
+    assert_eq!(d.list("/switch")?.len(), 351);
+    d.hints = Some(host.path().join("names.json"));
+    d.upload_from("/Résumé 01.txt", 3, &mut &b"abc"[..])?;
+    assert!(
+        d.list("/")?
+            .iter()
+            .any(|e| e.name == "Résumé 01.txt" && e.size == 3)
+    );
+    d.rename("/Résumé 01.txt", "/renamed.txt")?;
+    assert!(!d.list("/")?.iter().any(|e| e.name == "Résumé 01.txt"));
+    use super::recovery;
+    let old: [u8; 32] = Sha256::digest(b"abc").into();
+    let new: [u8; 32] = Sha256::digest(b"def").into();
+    let row = recovery::save(
+        &mut d,
+        "/renamed.txt",
+        "/renamed.txt",
+        "Replaced",
+        "Test",
+        old,
+    )?;
+    assert!(d.purge(&row.path, &new).is_err());
+    assert!(
+        d.purge("/switch/Updated/old.bak", &Sha256::digest(&data).into())
+            .is_err()
+    );
+    assert!(
+        d.purge("/Orbit/Recovery/Transfers/../renamed.txt", &old)
+            .is_err()
+    );
+    assert_eq!(d.checksum(&row.path)?, old);
+    d.upload_from("/renamed.txt", 3, &mut &b"def"[..])?;
+    assert!(recovery::commit(&mut d, &[(row.clone(), old)]).is_err());
+    assert_eq!(d.file_size(&row.path)?, 3);
+    let listing = recovery::handle(&mut d, &serde_json::json!({"action":"recovery_list"}))?;
+    let list: Vec<recovery::Record> = serde_json::from_slice(&listing)?;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].original, "/renamed.txt");
+    assert!(recovery::handle(&mut d,&serde_json::json!({"action":"recovery_restore","path":row.path,"hash":row.sha256,"to":"/renamed.txt"})).is_err());
+    recovery::handle(
+        &mut d,
+        &serde_json::json!({"action":"recovery_restore","path":row.path,"hash":row.sha256,"to":"/restored.txt"}),
+    )?;
+    assert_eq!(d.checksum("/restored.txt")?, old);
+    assert_eq!(recovery::commit(&mut d, &[(row.clone(), new)])?, 1);
+    assert!(d.file_size(&row.path).is_err());
+    assert!(d.list("/Orbit/Recovery/Records")?.is_empty());
+    assert_eq!(d.checksum("/renamed.txt")?, new);
+    let trash = recovery::save(
+        &mut d,
+        "/restored.txt",
+        "/restored.txt",
+        "Moved to recovery",
+        "Test",
+        old,
+    )?;
+    assert_eq!(recovery::commit(&mut d, &[])?, 0);
+    assert_eq!(d.checksum(&trash.path)?, old);
+    recovery::handle(
+        &mut d,
+        &serde_json::json!({"action":"recovery_delete","path":trash.path,"hash":trash.sha256}),
+    )?;
+    assert!(d.file_size(&trash.path).is_err());
+    d.authorize(false, || false);
+    assert!(d.mkdir("/revoked").is_err());
+    assert!(!root.path().join("revoked").exists());
+    drop(d);
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "Uses built-in WebDAV with a local OWF5 server and temporary card"]
+fn finder_wireless_mount() -> Result<()> {
+    use std::{
+        net::{TcpListener, TcpStream},
+        os::fd::OwnedFd,
+        process::Command,
+    };
+    let root = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_nodelay(true)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let (peer, _) = listener.accept()?;
+    peer.set_nodelay(true)?;
+    let mut child = Command::new(std::env::current_dir()?.join("target/fixture-files"))
+        .current_dir(root.path())
+        .stdin(OwnedFd::from(peer))
+        .spawn()?;
+    let d = Drive {
+        exchange: false,
+        transport: Transport::Wireless(Box::new(super::wire::Wire::start(client, [7; 32], true)?)),
+        seq: 0,
+        key: [0; 32],
+        extended: false,
+        verified_service: true,
+        hints: None,
+        pacing: None,
+        progress: None,
+        check: None,
+        sid: None,
+    };
+
+    super::browser::check_mount(root.path(), d)?;
+    assert!(child.wait()?.success());
     Ok(())
 }

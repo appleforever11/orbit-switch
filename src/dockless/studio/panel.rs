@@ -68,8 +68,21 @@ pub(super) fn perform(st: &mut State, cmd: &Value) -> Result<()> {
         }
         _ => {}
     }
+    // A local Wi-Fi listener may mute playback without dropping the controller.
+    // Do not open the general media configuration path during a lease.
+    if st.wifi_input.is_some()
+        && action == "configure"
+        && cmd["game_audio"].is_boolean()
+        && !st.studio.active()
+        && !st.browser_busy
+        && ["replay_seconds", "level", "high_bitrate"]
+            .iter()
+            .all(|&k| cmd.get(k).is_none())
+    {
+        return configure(&mut st.studio, cmd);
+    }
     ensure!(
-        !st.manager.locked() && !st.browser_busy,
+        (!st.manager.locked() || (st.manager.local_active() && matches!(action,"start_recording"|"save_replay"))) && !st.browser_busy,
         "Wait for the active operation to finish"
     );
     match action {

@@ -1,9 +1,15 @@
-//! Eclipse is the shared desktop shell. The macOS receiver owns USB and the encoder.
-//! The shell never opens a second device, launches a game, or grants an agent access.
+mod gamepad;
+mod health;
+mod recovery;
+pub(crate) fn connection_check(u:&mut Ui,s:&Value){health::checks(u,s)}
+// Eclipse is the shared desktop shell. The macOS receiver owns USB and the encoder.
+// The shell never opens a second device, launches a game, or grants an agent access.
 use super::*;
 use serde_json::{Value, json};
 mod capture;
 mod library;
+mod live;
+mod stream;
 pub(crate) mod tour;
 
 const GOLD: Color32 = Color32::from_rgb(255, 210, 147);
@@ -14,13 +20,14 @@ const ROSE: Color32 = Color32::from_rgb(255, 167, 165);
 const NIGHT: Color32 = Color32::from_rgb(17, 16, 29);
 const BORDER: Color32 = Color32::from_rgba_premultiplied(39, 39, 39, 39);
 const SOFT_EDGE: Color32 = Color32::from_rgba_premultiplied(23, 23, 23, 23);
-const TABS: [(Option<Panel>, &str, &str); 6] = [
+const TABS: [(Option<Panel>, &str, &str); 7] = [
     (None, "gamepad-2", "Console"),
     (Some(Panel::CaptureStudio), "clapperboard", "Capture Studio"),
     (Some(Panel::Library), "images", "Library"),
     (Some(Panel::Apps), "layout-grid", "Homebrew"),
     (Some(Panel::Transfer), "folder", "Files"),
     (Some(Panel::Agents), "users", "Agents"),
+    (Some(Panel::Live), "monitor", "Live Control"),
 ];
 #[derive(PartialEq, Copy, Clone, Debug)]
 enum Sheet {
@@ -31,6 +38,12 @@ enum Sheet {
     Access,
 }
 pub(crate) struct State {
+    control: live::Control,
+    pub(super) pairing: crate::pairing::Wizard,
+    pub(crate) recovery:recovery::Manager,
+    stream: stream::Controls,
+    wifi_address: String,
+    wifi_edit: bool,
     pub(crate) enabled: bool,
     pub(crate) focus: bool,
     pub(crate) preview: bool,
@@ -63,6 +76,12 @@ fn decode(ctx: &Context, label: &str, bytes: &[u8]) -> TextureHandle {
 impl State {
     pub(crate) fn new(ctx: &Context) -> Self {
         Self {
+            control: Default::default(),
+            pairing: Default::default(),
+            recovery:Default::default(),
+            stream: Default::default(),
+            wifi_address: String::new(),
+            wifi_edit: false,
             enabled: std::env::var_os("ORBIT_CLASSIC_UI").is_none(),
             focus: false,
             preview: true,
@@ -117,7 +136,7 @@ impl State {
             );
         }
     }
-    fn say(&mut self, message: impl Into<String>) {
+    pub(crate) fn say(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now()));
     }
     fn avatar(&self, ui: &Ui, r: Rect, name: &str) {
@@ -357,7 +376,12 @@ fn sides(r: Rect) -> (Rect, Rect) {
 }
 impl App {
     pub(crate) fn eclipse_shortcuts(&mut self, ctx: &Context) -> bool {
-        if self.eclipse.sheet.is_some() || Popup::is_any_open(ctx) || ctx.wants_keyboard_input() {
+        if self.eclipse.recovery.open || self.eclipse.stream.open
+            || self.eclipse.pairing.open
+            || self.eclipse.sheet.is_some()
+            || Popup::is_any_open(ctx)
+            || ctx.wants_keyboard_input()
+        {
             return true;
         }
         if self.panel.is_some_and(|p| !p.is_workspace()) {
@@ -370,6 +394,7 @@ impl App {
             Key::Num4,
             Key::Num5,
             Key::Num6,
+            Key::Num7,
         ]
         .iter()
         .enumerate()
@@ -379,16 +404,32 @@ impl App {
                 return true;
             }
         }
-        if self.panel == Some(Panel::CaptureStudio) {
+        if matches!(self.panel, Some(Panel::CaptureStudio | Panel::Live)) {
             if ctx.input_mut(|v| v.consume_key(Modifiers::NONE, Key::F)) {
+                if self.eclipse.focus && self.panel == Some(Panel::Live) {
+                    self.eclipse.control.window_reset(ctx);
+                }
                 self.eclipse.focus = !self.eclipse.focus;
+                return true;
+            }
+            if self.eclipse.control.active()
+                && ctx.input_mut(|v| v.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.eclipse.control.stop();
                 return true;
             }
             if self.eclipse.focus && ctx.input_mut(|v| v.consume_key(Modifiers::NONE, Key::Escape))
             {
                 self.eclipse.focus = false;
+                self.eclipse.control.window_reset(ctx);
                 return true;
             }
+        }
+        if self.eclipse.control.active() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.eclipse.control.stop();
+            }
+            return true;
         }
         if self.panel.is_none()
             && ctx.input(|i| {
@@ -415,7 +456,7 @@ impl App {
         } else {
             match self.panel {
                 None if self.eclipse.preview && self.prefs.model == Generation::Two => 1,
-                Some(Panel::CaptureStudio) => 2,
+                Some(Panel::CaptureStudio | Panel::Live) => 2,
                 Some(Panel::Bench) => 3,
                 _ => 0,
             }
@@ -448,6 +489,7 @@ impl App {
         }
     }
     fn eclipse_to(&mut self, p: Option<Panel>) {
+        self.eclipse.control.leave(&self.ui_ctx);
         if self.panel == p {
             return;
         }
@@ -487,7 +529,21 @@ impl App {
             self.prefs.reduced_motion,
         );
         let status = self.bench.eclipse_status().clone();
-        let focus = self.eclipse.focus && page == Some(Panel::CaptureStudio);
+        if !matches!(page, None | Some(Panel::Live))
+            || !ui.input(|i| i.focused)
+            || self.eclipse.sheet.is_some()
+            || self.eclipse.stream.open
+            || self.eclipse.pairing.open
+            || Popup::is_any_open(ui.ctx())
+            || (status["fresh"] != true && !self.eclipse.control.practice)
+            || self.tour.is_some()
+        {
+            self.eclipse.control.stop();
+        }
+        if page != Some(Panel::Live) {
+            self.eclipse.control.window_reset(ui.ctx());
+        }
+        let focus = self.eclipse.focus && matches!(page, Some(Panel::CaptureStudio | Panel::Live));
         let solo = self.full && simple;
         let body = if focus || solo {
             Rect::from_min_max(body.min, win.max - vec2(17., 16.))
@@ -496,6 +552,7 @@ impl App {
         };
         if let Some(p) = page.filter(|p| p.is_workspace()) {
             match p {
+                Panel::Live => self.live_screen(ui, body, &status),
                 Panel::CaptureStudio => self.capture_screen(ui, body, &status),
                 Panel::Library => {
                     if self.eclipse.media.show(ui, body) {
@@ -524,11 +581,27 @@ impl App {
                         left(
                             ui,
                             body.min + vec2(168., 19.),
-                            "Shared USB-C",
+                            if status["wifi_full"]==true{"Paired Wi-Fi"}else{"Shared USB-C"},
                             13.,
                             JADE,
                             false,
                         );
+                        let shift=if cfg!(target_os="macos"){if self.browser.mount.is_some(){492.}else{448.}}else{273.};
+                        if button(ui,bx(body.right()-shift,body.top(),119.,34.),"recovery","archive-restore","Recovery",Paint::Soft,!self.bench.transferring())
+                            && let Some(token)=self.bench.homebrew_token(){self.eclipse.recovery.begin(ui.ctx(),token);}
+                        #[cfg(target_os="macos")]
+                        {
+                            let ready=!self.browser.mounting && !self.bench.transferring() && !self.browser.busy;
+                            let x=body.right()-140.;
+                            if let Some(volume)=&self.browser.mount{
+                                if button(ui,bx(x-220.,body.top(),122.,34.),"finder-open","folder-open","Finder",Paint::Soft,ready)
+                                    && let Err(e)=volume.show(){self.eclipse.say(&e.to_string());}
+                                if button(ui,bx(x-91.,body.top(),91.,34.),"finder-eject","arrow-up-from-line","Eject",Paint::Soft,ready){self.eject_mount();}
+                            }else if button(ui,bx(x-175.,body.top(),175.,34.),"finder-mount","folder-open",
+                                if self.browser.mounting{"Working…"}else{"Mount in Finder"},Paint::Soft,ready){
+                                self.mount_paired();
+                            }
+                        }
                         if button(
                             ui,
                             bx(body.right() - 129., body.top(), 129., 34.),
@@ -582,19 +655,38 @@ impl App {
                 self.eclipse.toast = None;
             }
         }
+        if self.eclipse.recovery.open{
+            let rev=status["revision"].as_u64().unwrap_or_default();
+            self.eclipse.recovery.show(ui.ctx(),self.bench.homebrew_token(),matches!(rev,6|0x108));
+        }
+        if self.eclipse.stream.open {
+            self.eclipse.control.stop();
+            self.stream_settings(ui.ctx(), &status);
+        }
+        if self.eclipse.pairing.open && self.panel == Some(Panel::Live) {
+            self.eclipse.control.stop();
+            let live = status["fresh"] == true;
+            let busy = self.browser.busy
+                || self.snapshot.exchange_busy()
+                || self.bench.transferring()
+                || self.orbit_scan_busy();
+            if self.eclipse.pairing.show(ui.ctx(), live, busy,&status) {
+                self.eclipse_to(Some(Panel::Live));
+            }
+        }
         if let Some(sheet) = self.eclipse.sheet {
             self.eclipse_sheet(ui.ctx(), sheet, &status);
         }
     }
     fn eclipse_dock(&mut self, ui: &Ui, dock: Rect, page: Option<Panel>) {
-        let compact = dock.width() < 1080.;
+        let compact = dock.width() < 1120.;
         let widths = if compact {
-            [112., 152., 103., 146., 86., 100.]
+            [107., 146., 99., 140., 79., 94., 132.]
         } else {
-            [135., 182., 122., 160., 105., 120.]
+            [128., 170., 116., 155., 96., 112., 148.]
         };
         let sep = if compact { 3. } else { 6. };
-        let w = widths.iter().sum::<f32>() + sep * 5. + 14.;
+        let w = widths.iter().sum::<f32>() + sep * 6. + 14.;
         let r = Rect::from_center_size(dock.center(), vec2(w, dock.height()));
         glass(ui, r, 33);
         let mut x = r.left() + 7.;
@@ -692,7 +784,13 @@ impl App {
         } else {
             DIM
         };
-        let title = if s["connected"] == true {
+        let title = if s["wifi_host"].is_string() {
+            if s["fresh"] == true {
+                "Wi-Fi Live"
+            } else {
+                "Wi-Fi waiting"
+            }
+        } else if s["connected"] == true {
             if s["fresh"] == true {
                 "Dockless USB-C"
             } else {
@@ -727,7 +825,11 @@ impl App {
             DIM,
         );
         if conn.clicked() {
-            self.eclipse_to(Some(Panel::Link))
+            self.eclipse_to(Some(if s["wifi_host"].is_string() {
+                Panel::Live
+            } else {
+                Panel::Link
+            }))
         }
         let dash = &s["dashboard"];
         let owner = dash["owner"].as_str();
@@ -884,7 +986,10 @@ impl App {
             )
         });
         if self.panel.is_none() && self.eclipse.sheet.is_none() {
-            if touch.dragged() {
+            if touch.dragged()
+                && !self.eclipse.control.occupied()
+                && !ui.input(|i| i.pointer.primary_released())
+            {
                 let d = touch.drag_delta();
                 self.angle += d.x * 0.009;
                 self.tilt = (self.tilt + d.y * 0.008).clamp(-1.33, 1.33);
@@ -892,11 +997,11 @@ impl App {
                 self.eclipse.view = None;
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
-            if touch.hovered() {
+            if touch.hovered() && !self.eclipse.control.active() {
                 let dz = ui.input(|i| i.smooth_scroll_delta.y * 0.0015 + i.zoom_delta().ln());
                 self.zoom = (self.zoom * dz.exp()).clamp(0.65, 1.45);
             }
-            if touch.double_clicked() {
+            if touch.double_clicked() && !self.eclipse.control.active() {
                 self.eclipse_to(Some(Panel::CaptureStudio));
             }
         }
@@ -991,6 +1096,15 @@ impl App {
             ));
         }
         p.image(id, surface, uv(), Color32::WHITE);
+        if self.eclipse.control.active() {
+            if live && self.studio.eclipse_live() && self.panel.is_none() {
+                self.eclipse
+                    .control
+                    .update(ui, s, live::Layout::model(surface, &view));
+            } else {
+                self.eclipse.control.stop();
+            }
+        }
         let title = if self.prefs.names[model.index()].is_empty() {
             if model == Generation::Two {
                 "Switch 2"
@@ -1001,7 +1115,17 @@ impl App {
             &self.prefs.names[model.index()]
         };
         let size = if compact { 31. } else { 42. };
-        let name = fint(ui, title, region.width() - 226., size);
+        let name = fint(
+            ui,
+            title,
+            region.width()
+                - if combo && self.eclipse.preview {
+                    326.
+                } else {
+                    226.
+                },
+            size,
+        );
         let titlebox = txt(
             p,
             region.min + vec2(3., 1.),
@@ -1014,7 +1138,22 @@ impl App {
         if hit(ui, titlebox, "Choose console model").clicked() {
             self.eclipse_to(Some(Panel::Model))
         }
-        let sub = if self.studio.eclipse_live() {
+        let sub = if !self.eclipse.control.issue.is_empty() {
+            fint(ui, &self.eclipse.control.issue, region.width() - 10., 12.)
+        } else if self.eclipse.control.active() {
+            if self.eclipse.control.native {
+                "LIVE TOUCH   ·   Tap icons directly   /   Esc stops".into()
+            } else {
+                "D-PAD   ·   Tap A   /   Swipe to move   /   Esc stops".into()
+            }
+        } else if s["wifi_duplex"] == true && self.studio.eclipse_live() {
+            "WI-FI LIVE    ·    Touch and controller available".into()
+        } else if s["wifi_host"].is_string() && self.studio.eclipse_live() {
+            format!(
+                "WI-FI LIVE    ·    {}p    ·    Video only",
+                s["studio"]["size"][1].as_u64().unwrap_or_default()
+            )
+        } else if self.studio.eclipse_live() {
             format!(
                 "LIVE    ·    {}p    ·    {:.0} fps input",
                 s["studio"]["size"][1].as_u64().unwrap_or_default(),
@@ -1024,6 +1163,8 @@ impl App {
             "Waiting for fresh video…".into()
         } else if let Some(battery) = self.active_live().and_then(|l| l.battery) {
             format!("Orbit Link    ·    {battery}% battery")
+        } else if s["wifi_host"].is_string() && combo{
+            if s["wifi_full"]==true{"OrbitDrive    ·    Wi-Fi    ·    Full card".into()}else{"OrbitDrive    ·    Wi-Fi".into()}
         } else if combo {
             if s["legacy"] == true {
                 "Orbit Combo 1    ·    USB-C".into()
@@ -1045,6 +1186,19 @@ impl App {
             },
             true,
         );
+        if combo
+            && self.eclipse.preview
+            && (!s["wifi_host"].is_string() || s["wifi_duplex"] == true)
+        {
+            let ctl = bx(region.right() - 316., region.top() + 5., 106., 35.);
+            if self
+                .eclipse
+                .control
+                .toggle(ui, ctl, s, live && self.studio.eclipse_live())
+            {
+                self.pose(1);
+            }
+        }
         let toggle = bx(region.right() - 204., region.top() + 4., 201., 38.);
         glass(ui, toggle, 19);
         let selected = combo && self.eclipse.preview;
@@ -1067,12 +1221,15 @@ impl App {
                         .say("Choose Switch 2 to preview the Dockless stream.");
                 } else {
                     self.eclipse.preview = i == 1;
+                    if i == 0 {
+                        self.eclipse.control.stop();
+                    }
                     if self.eclipse.preview {
                         self.prefs.display = true;
                         self.pose(1);
                         if !combo {
                             self.eclipse
-                                .say("Connect your Switch 2 over USB-C to preview live video.");
+                                .say("Connect via USB-C or Wi-Fi in Live Control.");
                         }
                     } else {
                         self.studio.clear_eclipse_live();
@@ -1179,6 +1336,8 @@ impl App {
             .filter(|d| d.capacity != 0);
         let stat = if let Some(d) = d {
             format!("{} free", crate::library::units(d.free))
+        } else if s["wifi_files"]==true{
+            "Wi-Fi".into()
         } else if s["combo"] == true {
             "USB-C".into()
         } else {

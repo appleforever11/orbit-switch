@@ -11,6 +11,7 @@ impl Panel {
             | Self::Scene
             | Self::CaptureStudio
             | Self::Library
+            | Self::Live
             | Self::Agents => true,
             #[cfg(target_os = "macos")]
             Self::Dns => true,

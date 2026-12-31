@@ -94,7 +94,7 @@ pub(super) fn swap(
     let expected = digest(&src)?;
     let size = src.metadata()?.len();
     p.check()?;
-    (p.update)(format!("Sending {name} over USB-C"));
+    (p.update)(format!("Sending {name} through Orbit"));
     link.put(&src, &staged).with_context(|| {
         format!("Could not confirm upload of {staged}. Rescan before retrying.")
     })?;
@@ -134,9 +134,9 @@ pub(super) fn swap(
         return Err(error.context("Could not finish the USB transfer. Rescan the card."));
     }
     // The caller reads and hashes the final file before reporting success.
-    // Retain both the original backup and the prior file in console recovery.
-    if old.is_some() {
-        link.recover(&previous).with_context(|| {
+    // The receiver keeps the previous file until the complete job succeeds.
+    if let Some(hash)=original_hash {
+        link.defer_cleanup(&previous,&dest,&hash,&expected).with_context(|| {
             format!("Updated {name}. Check the previous file at {previous} and in Orbit recovery.")
         })?;
     }

@@ -299,7 +299,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.strong(if self.orbit_scan_busy() {
-                    "Scanning Orbit USB-C…"
+                    "Scanning the paired microSD…"
                 } else {
                     "Checking microSD…"
                 });
@@ -363,7 +363,7 @@ impl App {
             if self.bench.homebrew_token().is_some() {
                 note(
                     ui,
-                    "Orbit USB-C is connected. Scan the Switch 2 microSD to check for updates.",
+                    "Orbit is connected. Scan the Switch 2 microSD to check for updates.",
                 );
             } else if self.bench.can_share_files() {
                 note(

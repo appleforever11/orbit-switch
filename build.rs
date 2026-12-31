@@ -20,8 +20,14 @@ fn main() {
         }
         println!("cargo:rerun-if-changed=native/Settings.m");
         println!("cargo:rerun-if-changed=native/AgentBar.m");
+        println!("cargo:rerun-if-changed=native/DirectTouch.m");
+        println!("cargo:rerun-if-changed=native/Gamepad.m");
+        println!("cargo:rustc-link-lib=framework=GameController");
+        println!("cargo:rustc-link-lib=framework=CoreWLAN");
         cc::Build::new()
             .file("native/AgentBar.m")
+            .file("native/DirectTouch.m")
+            .file("native/Gamepad.m")
             .file("native/Settings.m")
             .file("native/Capture.m")
             .file("native/EclipseMedia.m")

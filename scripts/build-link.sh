@@ -6,7 +6,7 @@ export PATH="$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
 export RUSTC="$(rustup which --toolchain stable rustc)"
 mode="${1:-offline}"
 case "$mode" in
-  offline) out="$PWD/target/companions"; models="1 2";;
+  offline) exec scripts/build-companion.sh ;;
   preview) out="$PWD/target/preview"; models=2;;
   online) out="$PWD/target/online"; models="1 2";;
   *) echo 'Usage: build-link.sh [offline|preview|online]' >&2; exit 1;;

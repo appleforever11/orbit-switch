@@ -529,7 +529,7 @@ impl App {
             && button(
                 ui,
                 bx(l.left() + 121., base, (l.width() - 230.).min(133.), 39.),
-                "Toggle USB input",
+                "Toggle controller input",
                 "",
                 if armed {
                     "Disable input"

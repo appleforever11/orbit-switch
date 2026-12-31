@@ -29,6 +29,7 @@ pub(super) struct Video {
     bytes: Vec<u8>,
     canvas: Option<image::RgbImage>,
     decoder: Option<Decoder>,
+    monitor: wifi::Monitor,
     last: Option<Instant>,
 }
 struct Decoder {
@@ -57,6 +58,14 @@ pub(super) fn ffmpeg() -> Result<&'static str> {
 }
 impl Decoder {
     fn new(state: Shared) -> Result<Self> {
+        let preset = state.data.lock().unwrap().network.preset;
+        let (w, h, fps) = match preset {
+            Some(0) => (960, 540, 30),
+            Some(1) => (1280, 720, 30),
+            Some(2) => (1920, 1080, 60),
+            _ => (960, 540, 15),
+        };
+        let filter = format!("fps={fps},scale={w}:{h}");
         let exe = ffmpeg()?;
         let mut child = Command::new(exe)
             .args([
@@ -79,7 +88,7 @@ impl Decoder {
                 "pipe:0",
                 "-an",
                 "-vf",
-                "fps=15,scale=960:540",
+                &filter,
                 "-pix_fmt",
                 "rgb24",
                 "-f",
@@ -101,9 +110,24 @@ impl Decoder {
             }
         });
         thread::spawn(move || {
-            let mut buf = vec![0; 960 * 540 * 3];
+            let mut buf = vec![0; w * h * 3];
             while output.read_exact(&mut buf).is_ok() {
-                state.publish(image::RgbImage::from_raw(960, 540, buf.clone()).unwrap());
+                let pic = image::RgbImage::from_raw(w as u32, h as u32, buf.clone()).unwrap();
+                if state.data.lock().unwrap().studio.replay_on() {
+                    let mut packet = vec![0u8; 16];
+                    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut packet, 82)
+                        .encode_image(&pic)
+                        .is_ok()
+                    {
+                        let size = (packet.len() - 16) as u32;
+                        packet[..8].copy_from_slice(b"S2ST\x01\0\x01\0");
+                        packet[8..12].copy_from_slice(&size.to_le_bytes());
+                        packet[12..14].copy_from_slice(&(h as u16).to_le_bytes());
+                        packet[14..16].copy_from_slice(&(w as u16).to_le_bytes());
+                        state.data.lock().unwrap().studio.packet(&packet, true);
+                    }
+                }
+                state.publish(pic);
             }
         });
         Ok(Self { child, tx })
@@ -125,7 +149,17 @@ impl Video {
                 if rest.len() < 8 + n {
                     break;
                 }
-                s.data.lock().unwrap().studio.pcm(&rest[8..8 + n]);
+                let pcm = &rest[8..8 + n];
+                let (listen, buffer, delay) = {
+                    let mut st = s.data.lock().unwrap();
+                    st.studio.pcm(pcm);
+                    (
+                        st.wifi_input.is_some() && st.studio.listening() && !st.source_changed,
+                        st.network.buffer_ms,
+                        st.network.playback_delay(),
+                    )
+                };
+                self.monitor.play(listen, pcm, buffer, delay);
                 offset += 8 + n;
                 continue;
             }
@@ -168,6 +202,7 @@ impl Video {
                     .packet(&self.bytes[offset - n - 16..offset], full || codec == 1);
             }
             self.decoder = None;
+            let decoding = Instant::now();
             match codec {
                 1 => self.canvas = Some(jpeg(data, w, h)?),
                 4 => {
@@ -185,6 +220,11 @@ impl Video {
                 }
                 _ => anyhow::bail!("Unsupported OunceDVR codec {codec}"),
             }
+            {
+                let mut st = s.data.lock().unwrap();
+                let ms = decoding.elapsed().as_secs_f64() * 1000.;
+                st.network.decode = Some(st.network.decode.map_or(ms, |d| d * 0.9 + ms * 0.1));
+            }
             if let Some(img) = &self.canvas
                 && (full
                     || self
@@ -194,6 +234,8 @@ impl Video {
             {
                 s.publish(img.clone());
                 self.last = Some(Instant::now());
+            } else {
+                s.data.lock().unwrap().network.skipped += 1;
             }
         }
         self.bytes.drain(..offset);

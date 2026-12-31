@@ -306,6 +306,9 @@ impl Studio {
     pub fn traffic(&mut self, n: usize) {
         self.bytes += n;
     }
+    pub(super) fn replay_on(&self) -> bool {
+        self.replay.seconds > 0
+    }
     pub fn packet(&mut self, bytes: &[u8], key: bool) {
         let at = Instant::now();
         self.packet_at = Some(at);
@@ -346,6 +349,9 @@ impl Studio {
             }
         }
         self.poll();
+    }
+    pub(super) fn listening(&self) -> bool {
+        !self.muted
     }
     pub fn pcm(&mut self, pcm: &[u8]) {
         self.pcm += pcm.len() as u64 / 4;
@@ -394,7 +400,17 @@ impl State {
         ensure!(matches!(height, 720 | 1080), "Choose 720 or 1080");
         let mut cmd = *b"RES \0\0\0\0";
         cmd[4..].copy_from_slice(&height.to_le_bytes());
-        send(self.out.as_mut().context("Disconnected")?, &cmd, self.auth)?;
+        if self.wifi_host.is_some() {
+            self.send_preset(if height == 1080 {
+                2
+            } else if balanced {
+                0
+            } else {
+                1
+            })?;
+        } else {
+            send(self.out.as_mut().context("Disconnected")?, &cmd, self.auth)?;
+        }
         self.studio.balanced = balanced;
         self.studio.pending = Some((height, Instant::now()));
         Ok(())
@@ -425,6 +441,11 @@ impl State {
     fn info(&self, agent: bool) -> Value {
         let s = &self.studio;
         let mut v = json!({"size":self.frame.as_ref().map(|(_,im)|im.dimensions()),"fps":s.fps.round(),"usb_mbps":s.mbps,"recording":s.movie.is_some(),"finishing":s.movie.is_none()&&s.finish.is_some(),"profile_pending":s.pending.is_some(),"frame_cap":if s.balanced{30}else{60}});
+        if self.wifi_host.is_some() {
+            v["wifi_mbps"] = json!(s.mbps);
+            v["usb_mbps"] = json!(0.);
+            v["video_source"] = json!("Wi-Fi");
+        }
         v["replay_seconds"] = json!(s.replay.seconds);
         if !agent || self.access.mask & AUDIO != 0 {
             v["game_audio"] =
@@ -865,4 +886,48 @@ mod recorder_tests {
         println!("Replay {report}");
         assert!(report["frames"].as_u64().unwrap() > 100);
     }
+}
+
+#[test]
+fn wireless_replay_exports_video_and_audio() -> Result<()> {
+    let mut replay = Replay {
+        seconds: 15,
+        ..Default::default()
+    };
+    let start = Instant::now() - Duration::from_millis(1400);
+    let mut jpeg = vec![];
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::from_pixel(
+        320,
+        180,
+        image::Rgb([10, 46, 78]),
+    ))?;
+    let mut packet = b"S2ST\x01\0\x01\0".to_vec();
+    packet.extend((jpeg.len() as u32).to_le_bytes());
+    packet.extend([180, 0, 64, 1]);
+    packet.extend(jpeg);
+    for i in 0..65 {
+        let t = start + Duration::from_millis(20 * i);
+        replay.add(&packet, true, false, t);
+        replay.add(&[0; 3840], false, true, t);
+    }
+    let report = replay
+        .save(false)?
+        .recv_timeout(Duration::from_secs(30))??;
+    ensure!(
+        report["frames"].as_u64().unwrap_or_default() > 15,
+        "empty export: {report}"
+    );
+    if let Some(path) = report["file"].as_str() {
+        let p = std::path::Path::new(path);
+        if p.parent() == Some(std::env::temp_dir().as_path())
+            && p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Orbit-")
+        {
+            ensure!(p.metadata()?.len() > 512, "empty output");
+            std::fs::remove_file(p)?;
+        }
+    }
+    Ok(())
 }

@@ -33,13 +33,13 @@ pub(super) fn attached(st: &State, cmd: &Value) -> Result<()> {
             && st.connected
             && !st.desktop_token.is_empty()
             && cmd["token"].as_str() == Some(st.desktop_token.as_str()),
-        "USB session changed. Please retry."
+        "Connection changed. Check the destination before retrying."
     );
     Ok(())
 }
 fn snapshot(st: &State) -> Value {
-    json!({"connected":st.connected,"fresh":st.fresh(),"status":st.status,
-        "combo":st.combo.is_some(),"legacy":st.auth.is_none(),"token":st.desktop_token,
+    json!({"network":st.network.stats(),"wifi_host":st.wifi_host.map(|ip|ip.to_string()),"switching":st.source_changed,"connected":st.connected && !st.source_changed,"fresh":st.fresh(),"status":st.status,
+        "native_touch":st.native_touch, "wifi_duplex":st.wifi_input.is_some(),"local_capable":st.capable||st.wifi_input.is_some(),"paired_peer":st.paired_peer,"revision":st.service_revision,"card_checked":st.checked_card,"wifi_full":st.wifi_full,"wifi_files":st.wifi_files.is_some(),"combo":st.combo.is_some(),"legacy":st.auth.is_none(),"token":st.desktop_token,
         "studio":studio::desktop_status(st),"transfer":st.manager.transfer(),"dashboard":manager::service::desktop_dashboard(st)})
 }
 fn reply(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
@@ -49,6 +49,25 @@ fn reply(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
             st.background && !s.done.load(Ordering::Acquire),
             "USB is open in another Orbit window."
         );
+        if cmd["op"] == "_desktop_stream" {
+            let mut st = st;
+            ensure!(
+                cmd["token"].as_str() == Some(&st.desktop_token),
+                "Connection changed"
+            );
+            st.set_stream(cmd)?;
+            return Ok(b"null".to_vec());
+        }
+        if cmd["op"] == "_desktop_source" {
+            let mut st = st;
+            ensure!(
+                cmd["token"].as_str() == Some(&st.desktop_token),
+                "Source changed. Try again."
+            );
+            let ip = wifi::parse_host(cmd["address"].as_str().context("Missing source")?)?;
+            wifi::select(&mut st, ip)?;
+            return Ok(b"null".to_vec());
+        }
         if cmd["op"] == "_desktop_status" {
             return Ok(serde_json::to_vec(&snapshot(&st))?);
         }
@@ -70,6 +89,13 @@ fn reply(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
         attached(&st, cmd)?;
     }
     match cmd["op"].as_str() {
+        Some("_desktop_pad") => {
+            let mut st = s.data.lock().unwrap();
+            attached(&st, cmd)?;
+            ensure!(!s.done.load(Ordering::Acquire), "Receiver stopped");
+            st.local_report(cmd)?;
+            Ok(vec![])
+        }
         Some("_desktop_agents") => {
             let result = (|| {
                 let mut st = s.data.lock().unwrap();
@@ -239,6 +265,8 @@ fn agent_action(action: &str) -> bool {
 }
 fn action_notice(action: &str) -> &'static str {
     match action {
+        "probe" => "Temporary file verified and removed",
+        "video_source" => "Connecting to the selected video source…",
         "start_recording" => "Recording started",
         "pause_recording" => "Recording paused",
         "resume_recording" => "Recording resumed",
@@ -248,10 +276,10 @@ fn action_notice(action: &str) -> &'static str {
         "capture_profile" => "Video profile requested",
         "configure" => "Capture settings applied",
         "give_control" => "Control handed off",
-        "stop_agents" if cfg!(target_os = "linux") => "Agent access revoked and USB input disabled",
+        "stop_agents" if cfg!(target_os = "linux") => "Agent access revoked and input disabled",
         "stop_agents" => "Agents stopped and saved access forgotten",
         "session_access" => "Session permissions updated",
-        "session_input" => "USB input updated",
+        "session_input" => "Controller input updated",
         "forget_native" => "Saved access revoked",
         "pause_receiver" => "Receiver paused. Start it again from Orbit.",
         _ => "",
@@ -262,6 +290,8 @@ fn action_notice(action: &str) -> &'static str {
 pub(crate) struct Client {
     status: Value,
     attachment: String,
+    paired_peer: Option<String>,
+    recovery: Option<(String, browser::Pending)>,
     issue: String,
     checked: Option<Instant>,
     pending: Option<Receiver<Result<Value>>>,
@@ -279,15 +309,39 @@ pub(crate) struct Client {
     expanded: bool,
 }
 impl Client {
+    #[cfg(test)]
+    pub(super) fn set_fixture(&mut self, status: Value, queue: bool) {
+        self.status = status;
+        self.attachment = "offline".to_string();
+        self.browser = browser::Browser::fixture(queue);
+    }
+    fn update_attachment(&mut self, status: &Value) {
+        if let Some(tag) = self.paired_peer.take()
+            && let Some(pending) = self.browser.interrupt_queue()
+        {
+            self.recovery = Some((tag, pending));
+        }
+        self.browser = Default::default();
+        self.paired_peer = status["paired_peer"].as_str().map(str::to_owned);
+        if let Some(tag) = &self.paired_peer
+            && let Some((prior, pending)) = self.recovery.take()
+            && *tag == prior
+        {
+            self.browser.resume_review(&self.attachment, pending);
+        }
+    }
     pub(super) fn connected(&self) -> bool {
         self.status["connected"] == true
+    }
+    pub(super) fn wireless_files(&self) -> bool {
+        self.connected() && self.status["wifi_files"] == true
     }
     pub(super) fn combo(&self) -> bool {
         self.connected() && self.status["combo"] == true
     }
     pub(super) fn homebrew_token(&self) -> Option<String> {
-        (self.combo()
-            && self.status["legacy"] == false
+        (((self.combo() && self.status["legacy"] == false)
+            || (self.wireless_files() && self.status["wifi_full"] == true))
             && !self.attachment.is_empty()
             && self.status["token"].as_str() == Some(&self.attachment))
         .then(|| self.attachment.clone())
@@ -344,9 +398,7 @@ impl Client {
                 self.screenshot = None;
                 self.command_error.clear();
                 self.notice = None;
-                if !self.browser.busy() {
-                    self.browser = Default::default();
-                }
+                self.update_attachment(&status);
             }
             self.status = status;
         }
@@ -460,6 +512,7 @@ impl Client {
             return;
         }
         if action != "show_captures"
+            && !matches!(action.as_str(), "video_source" | "stream_settings")
             && !(cfg!(target_os = "linux")
                 && matches!(action.as_str(), "pause_receiver" | "forget_native")
                 && self.status.is_object())
@@ -472,12 +525,22 @@ impl Client {
             cmd["revision"] = self.status["dashboard"]["revision"].clone();
         }
         let local = action == "show_captures";
-        let op = if agent_action(action.as_str()) {
+        let op = if action == "probe" {
+            "_desktop_files"
+        } else if action == "stream_settings" {
+            "_desktop_stream"
+        } else if action == "video_source" {
+            "_desktop_source"
+        } else if agent_action(action.as_str()) {
             "_desktop_agents"
         } else {
             "_desktop_studio"
         };
-        let token = self.attachment.clone();
+        let token = if matches!(action.as_str(), "video_source" | "stream_settings") {
+            self.status["token"].as_str().unwrap_or_default().to_owned()
+        } else {
+            self.attachment.clone()
+        };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.notice = None;
@@ -572,7 +635,12 @@ impl Client {
         true
     }
     pub(super) fn files(&mut self, ui: &mut Ui) -> bool {
-        if !self.combo() {
+        if self.wireless_files() && self.status["wifi_full"] != true {
+            self.browser
+                .wireless(ui, self.status["token"].as_str().unwrap_or_default());
+            return true;
+        }
+        if !self.combo() && !self.wireless_files() {
             return false;
         }
         let token = self.status["token"].as_str().unwrap_or_default();
@@ -597,8 +665,11 @@ impl Client {
             }
         }
         ui.add_enabled_ui(!agent, |ui| {
-            self.browser
-                .shared(ui, token, self.status["legacy"] == true)
+            self.browser.shared(
+                ui,
+                token,
+                self.status["legacy"] == true && self.status["wifi_full"] != true,
+            )
         });
         true
     }
@@ -614,10 +685,12 @@ impl Client {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 if self.connected() { OK } else { SKY },
-                if self.connected() {
+                if self.connected() && self.status["wifi_host"].is_string() {
+                    "Switch 2 · Wi-Fi"
+                } else if self.connected() {
                     "Switch 2 · Shared USB-C"
                 } else {
-                    "USB receiver · Waiting for Switch 2"
+                    "Orbit receiver · Waiting for Switch 2"
                 },
             );
             ui.label(d["summary"].as_str().unwrap_or_default());
@@ -660,7 +733,7 @@ impl Client {
             #[cfg(target_os = "macos")]
             ui.small("Manage permissions or stop agents in the Orbit menu or Droppy.");
             #[cfg(target_os = "linux")]
-            ui.small("Use Agents in Eclipse to manage access and USB input.");
+            ui.small("Use Agents in Eclipse to manage access and input.");
         });
         crate::orbit_mcp::setup(ui);
         true
@@ -851,6 +924,30 @@ mod tests {
         assert!(t.join().unwrap().is_err());
     }
     #[test]
+    fn switching_source_checks_desktop_generation_and_busy_state() {
+        let s = session();
+        let mut cmd = json!({"op":"_desktop_source","token":"old","address":"192.168.1.10"});
+        assert!(reply(&s, &cmd).is_err());
+        cmd["token"] = json!("current");
+        cmd["address"] = json!("8.8.8.8");
+        assert!(reply(&s, &cmd).is_err());
+        s.data.lock().unwrap().browser_busy = true;
+        cmd["address"] = json!("192.168.1.10");
+        assert!(reply(&s, &cmd).is_err());
+        let mut st = s.data.lock().unwrap();
+        assert!(st.wifi_host.is_none() && !st.source_changed);
+        st.wifi_host = Some("192.168.1.10".parse().unwrap());
+        st.combo = None;
+        st.capable = false;
+        st.auth = None;
+        let view = snapshot(&st);
+        assert_eq!(view["wifi_host"], "192.168.1.10");
+        assert_eq!(view["local_capable"], false);
+        assert_eq!(view["studio"]["usb_mbps"], 0.);
+        st.source_changed = true;
+        assert_eq!(snapshot(&st)["fresh"], false);
+    }
+    #[test]
     fn desktop_status_omits_pairing_key_and_mcp_access() {
         let s = session();
         let v: Value =
@@ -919,7 +1016,7 @@ fn shared_widgets_show_both_routes_and_keep_studio_visible() {
         for title in [
             "Shared USB-C",
             "ChatGPT is downloading",
-            "USB file exchange",
+            "File exchange in /Orbit",
             "Browse microSD",
             "Capture Studio",
             "Live agent access",
@@ -927,4 +1024,27 @@ fn shared_widgets_show_both_routes_and_keep_studio_visible() {
             assert!(text.contains(title), "Missing {title} at {width}: {text}");
         }
     }
+    client.status = json!({"wifi_host":"192.168.1.5","wifi_files":true,
+        "connected":true,"token":"wireless","legacy":true});
+    client.attachment = "wireless".into();
+    assert!(client.homebrew_token().is_none());
+    let output = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert!(client.show(ui));
+        });
+    });
+    let mut found = vec![];
+    for item in output.shapes {
+        collect(&item.shape, &mut found);
+    }
+    let text = found.join(" ");
+    assert!(text.contains("Open Wi-Fi exchange") && !text.contains("Browse microSD"));
+    client.status["wifi_full"] = json!(true);
+    assert_eq!(client.homebrew_token().as_deref(), Some("wireless"));
+    client.status["wifi_files"] = json!(false);
+    assert!(!client.wireless_files());
+}
+
+pub(crate) fn local_pad(token: &str, command: Value) -> Result<()> {
+    call(token, "_desktop_pad", command).map(|_| ())
 }

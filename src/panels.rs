@@ -603,6 +603,12 @@ impl App {
             });
             return;
         }
+        #[cfg(target_os="macos")]
+        if !self.browser.mounting && self.browser.mount.is_none() && self.bench.homebrew_token().is_some(){
+            if ui.add_enabled(!self.bench.transferring()&&!self.browser.busy,egui::Button::new("Mount paired microSD in Finder")).on_hover_text(mount::EXPLANATION).clicked(){self.mount_paired();}
+            if !self.browser.mount_error.is_empty(){note(ui,self.browser.mount_error.clone());}
+            return;
+        }
         if self.browser.mounting {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -613,7 +619,7 @@ impl App {
         if let Some(mount) = self.browser.mount.as_mut() {
             let mut eject = false;
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(OK, "microSD  ·  USB")
+                ui.colored_label(OK, "microSD  ·  Mounted")
                     .on_hover_text(mount::EXPLANATION);
                 if ui.button(format!("Open in {}", mount::MANAGER)).clicked() {
                     self.browser.mount_error = mount
@@ -623,16 +629,11 @@ impl App {
                         .unwrap_or_default();
                 }
                 if ui.button("Eject").clicked() {
-                    match mount.unmount() {
-                        Ok(()) => eject = true,
-                        Err(e) => self.browser.mount_error = e.to_string(),
-                    }
+                    eject = true;
                 }
             });
             if eject {
-                self.browser.ejected = true;
-                self.browser.mount = None;
-                self.browser.mount_error.clear();
+                self.eject_mount();
             }
         } else if let Some(sd) = self
             .browser
@@ -1288,7 +1289,7 @@ impl App {
         if panel == Panel::Transfer && self.bench.can_share_files() {
             ui.group(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(OK, "Switch 2 · Shared USB-C");
+                    ui.colored_label(OK, "Switch 2 · Shared connection");
                     if self.eclipse.enabled && self.eclipse.advanced_files
                         && self.bench.homebrew_token().is_some()
                         && ui.add_enabled(!self.bench.transferring(), egui::Button::new("Dual pane")).clicked()

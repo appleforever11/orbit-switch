@@ -18,6 +18,16 @@ A private report is separate from usage sharing. It contains the category, title
 
 **Copy report and open GitHub** copies your reviewed report to the clipboard and opens a template. It does not put your message or log in a URL or create an issue automatically. Review the content again before submitting. GitHub issues are public under your GitHub account. The developer receives a link by email when a new issue opens.
 
+## Switch 2 local network
+
+Pairing creates a random key on the computer and card. Keep both private. The optional service starts with kaiHEN and can receive pairing challenges even when Orbit is closed. On a trusted private LAN, Orbit can broadcast authenticated discovery requests, remember a selected address and carry encrypted video, audio, control reports and file data. The current service lets the paired computer list, download, create, move and update files under the same card rules as USB Combo 2. Version 4 wireless sessions still expose only direct files in /Orbit. File capabilities do not grant agent access. Existing consent, control and extended-write rules apply on both transports. Orbit retains an opaque local pairing identifier in memory to match pending queue items after a wireless reconnect. No interrupted transfer restarts automatically. The optional connection test uses a temporary file at the card root. See the [connection guide](Orbit-2.1.0.md) for ports and rollback.
+
+Orbit stores non-ASCII filename hints locally per pairing so it can check missing directory entries against the card. Recovery records on the card include original paths, sizes, timestamps and hashes. Keep these records private.
+
+## Finder and desktop volumes
+
+Orbit’s WebDAV bridge listens only on 127.0.0.1 using a new port and random URL path per mount. It rejects foreign Host headers and browser Origin headers. File data may be staged temporarily on the computer. Other local apps running as you may access a mounted volume. Treat mount URLs, paths and file names as private. Eject the volume after copying. Switching paired sessions invalidates the old card token.
+
 ## Network services
 
 Internet connections expose network information such as an IP address to the receiving provider. Google processes private report and count requests. The collector does not ask for or save IP addresses. Provider infrastructure may process request metadata under its own policies. See [Google's privacy policy](https://policies.google.com/privacy).
@@ -44,7 +54,7 @@ Orbit remembers up to five selected local folder paths in its preferences. Use *
 
 ## Capture Studio and optional agents
 
-Orbit receives console video and game audio over USB. It does not need your computer’s microphone. A replay buffer keeps recent compressed video and audio in memory when enabled. Clear sensitive footage before granting an agent recording access.
+Orbit receives console video and game audio over USB or paired Wi-Fi. It does not need your computer’s microphone. A replay buffer keeps recent compressed video and audio in memory when enabled. Clear sensitive footage before granting an agent recording access.
 
 The local receiver stores captures under `~/.orbit-usb/Captures`. Session reports use `Reports`, uploads use `Inbox`, and downloads use `Downloads` under the same directory. Orbit uses Apple Vision on macOS and local Tesseract on Linux for screen recognition. FFmpeg and FFprobe can process local video on Linux.
 

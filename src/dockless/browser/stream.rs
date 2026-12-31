@@ -202,9 +202,11 @@ pub(super) fn download_with(
 ) -> Result<()> {
     let mut file = drive::destination(out)?;
     let args = json!({"action":"get","path":path,"exchange":exchange});
-    transfer(submit, args, |channel, size| {
+    let receipt=transfer(submit, args, |channel, size| {
         copy(channel, &mut file, size, progress)
     })?;
+    file.as_file().sync_all()?;
+    ensure!(receipt["sha256"]==agent::hash(file.path())? && receipt["bytes"]==file.as_file().metadata()?.len(),"Downloaded file failed disk readback");
     drive::save(file, out)
 }
 pub(super) fn upload(
@@ -319,4 +321,52 @@ mod tests {
         assert_eq!(remote, dest.receipt(u64::from_le_bytes(size)));
         assert_eq!(remote["sha256"], format!("{:x}", Sha256::digest(b"abc")));
     }
+}
+
+// Cancellation closes the private stream. The service discards unfinished
+// staging files. Once acknowledged, an upload is never silently undone.
+pub(super) fn queued(
+    token: &str,
+    path: &str,
+    local: &Path,
+    upload: bool,
+    progress: impl Fn(u64, u64),
+    cancel: impl Fn() -> bool,
+) -> Result<()> {
+    let copy = |from: &mut dyn Read, to: &mut dyn Write, size: u64| -> Result<()> {
+        let mut buf = vec![0; 128 * 1024];
+        let mut done = 0;
+        progress(0, size);
+        while done < size {
+            ensure!(!cancel(), "Transfer cancelled");
+            let n = (size - done).min(buf.len() as u64) as usize;
+            from.read_exact(&mut buf[..n])?;
+            to.write_all(&buf[..n])?;
+            done += n as u64;
+            progress(done, size);
+        }
+        Ok(())
+    };
+    let submit = |args| desktop::call(token, OP, args);
+    ensure!(!cancel(), "Transfer cancelled");
+    if upload {
+        let (mut file, len) = drive::source(local)?;
+        transfer(
+            submit,
+            json!({"action":"put","path":path,"exchange":false,"bytes":len}),
+            |channel, size| {
+                ensure!(size == len, "Source size changed");
+                copy(&mut file, channel, size)
+            },
+        )?;
+    } else {
+        let mut file = drive::destination(local)?;
+        transfer(
+            submit,
+            json!({"action":"get","path":path,"exchange":false}),
+            |channel, size| copy(channel, &mut file, size),
+        )?;
+        drive::save(file, local)?;
+    }
+    Ok(())
 }

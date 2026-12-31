@@ -213,19 +213,66 @@ fn eclipse_offscreen_routes() -> anyhow::Result<()> {
             Key::Num4,
             Key::Num5,
             Key::Num6,
+            Key::Num7,
             Key::Num1,
         ]
         .into_iter()
         .enumerate()
         {
             app.process();
-            let n = which % 6;
+            let n = which % 7;
             let _ = surface(&mut app, &gpu, size, key(k))?;
             let im = surface(&mut app, &gpu, size, vec![])?;
             ensure!(app.panel == TABS[n].0, "Wrong tab for key {k:?}");
             image_file(&im, &dest, &format!("{name}-{n}"))?;
         }
     }
+    app.eclipse_to(Some(Panel::Live));
+    for label in ["stream", "pairing"] {
+        if label == "stream" {
+            app.eclipse.stream.init(&serde_json::Value::Null);
+        } else {
+            app.eclipse.stream.open = false;
+        }
+        app.eclipse.pairing.open = label == "pairing";
+        let _ = surface(&mut app, &gpu, [1280, 816], vec![])?;
+        image_file(&surface(&mut app, &gpu, [1280, 816], vec![])?, &dest, label)?;
+        app.eclipse.stream.open = false;
+        app.eclipse.pairing.open = false;
+    }
+    let prior = app.bench.eclipse_status().clone();
+    let sample = json!({"token":"offline","wifi_host":"192.168.1.5","wifi_full":true,"wifi_files":true,"wifi_duplex":true,"native_touch":true,"revision":5,"connected":true,"fresh":true,"local_capable":true,
+        "network":{"history":[[15,0],[22,2],[31,0],[24,1],[17,0]],"v3":true,"rtt":17,"signal":-51,"decode":4,"frames":180,"skips":3,"preset":1,"effective":1},
+        "studio":{"size":[1280,720],"fps":60,"wifi_mbps":9.2,"game_audio":{"receiving":true,"peak":19521}}});
+    for (label, size) in [
+        ("wireless-files", [1280, 816]),
+        ("wireless-queue", [916, 650]),
+        ("wireless-health", [1280, 816]),
+        ("wireless-health-compact", [916, 650]),
+    ] {
+        let health = label.contains("health");
+        app.prefs.reduced_motion = size[0] == 916;
+        app.panel = Some(if health { Panel::Live } else { Panel::Transfer });
+        app.bench
+            .set_fixture(sample.clone(), label == "wireless-queue");
+        if health {
+            app.eclipse.stream.init(&sample);
+        }
+        let _ = surface(&mut app, &gpu, size, vec![])?;
+        image_file(&surface(&mut app, &gpu, size, vec![])?, &dest, label)?;
+        app.eclipse.stream.open = false;
+    }
+    app.bench.set_fixture(prior, false);
+    app.eclipse.control.practice = true;
+    app.eclipse.control.ready = true;
+    app.eclipse.control.overlay = true;
+    let _ = surface(&mut app, &gpu, [1280, 816], vec![])?;
+    image_file(
+        &surface(&mut app, &gpu, [1280, 816], vec![])?,
+        &dest,
+        "control-test",
+    )?;
+    app.eclipse_to(None);
     app.prefs.reduced_motion = false;
     let im = surface(&mut app, &gpu, [1280, 816], vec![])?;
     image_file(&im, &dest, "gallery")?;
@@ -378,7 +425,7 @@ fn eclipse_offscreen_routes() -> anyhow::Result<()> {
         )?;
         app.eclipse.sheet = None;
     }
-    for (demo, count) in [(false, 4), (true, 6)] {
+    for (demo, count) in [(false, 5), (true, 7)] {
         for i in 0..count {
             let mut t = tour::Tour::new(true, demo);
             if demo {

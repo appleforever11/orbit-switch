@@ -72,7 +72,7 @@ impl Source {
                 .to_string_lossy()
                 .into_owned(),
             Self::Usb { product, .. } => format!("{product} · USB"),
-            Self::Orbit(_) => "Switch 2 · Orbit USB-C".into(),
+            Self::Orbit(_) => "Switch 2 · Orbit microSD".into(),
         }
     }
 }
@@ -700,7 +700,13 @@ pub fn perform(
                     "Orbit USB cannot see the switch folder."
                 );
             }
-            rt.block_on(operation(Fs::Orbit(&link), current, task, true, progress))
+            let mut output=rt.block_on(operation(Fs::Orbit(&link),current,task,true,progress))?;
+            if let Output::Saved(ref mut message)=output{
+                progress.check()?;
+                let count=link.commit_install().context("Install finished. Verify Recovery before retrying cleanup")?;
+                if count>0{message.push_str(&format!(" · {count} rollback copies retained. Check settings or update OrbitDrive."));}
+            }
+            Ok(output)
         }
         Source::Local(p) => {
             let local = Drive {
@@ -1070,6 +1076,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[cfg(target_os="macos")]
+    #[test]
+    #[ignore="Uses built-in WebDAV with a virtual MTP card"]
+    fn finder_usb_mount()->Result<()>{
+        let card=tempfile::tempdir()?;
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let device=rt.block_on(async{
+            MtpDevice::builder().open_virtual(VirtualDeviceConfig{
+                storages:vec![VirtualStorageConfig{description:"microSD".into(),capacity:1<<29,read_only:false,backing_dir:card.path().to_owned()}],
+                watch_backing_dirs:false,..Default::default()
+            }).await
+        })?;
+        let rt=rt.handle().clone();
+        crate::mount::check_dav_backend(card.path(),move|d,task|{
+            rt.block_on(async{
+                let stores=device.storages().await?;
+                let cancel=Cancel::default();
+                operation(Fs::Remote(&stores[0]),d,task,device.supports_rename(),&Progress{cancel:&cancel,update:&|_|{}}).await
+            })
+        })
     }
     #[test]
     fn usb_virtual_two_way() {

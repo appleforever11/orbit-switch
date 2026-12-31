@@ -35,6 +35,25 @@ fn check(action: &str, path: &str, exchange: bool, to: Option<&str>) -> Result<(
 
 pub(in crate::dockless) fn serve(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
     let action = cmd["action"].as_str().context("Missing action")?;
+    if action.starts_with("recovery_") {
+        let mut d=open(s,cmd,false)?;
+        return recovery::handle(&mut d,cmd);
+    }
+    if action == "probe" {
+        {
+            let st = s.data.lock().unwrap();
+            ensure!(
+                st.wifi_full || matches!(st.service_revision,0x0107|0x0108),
+                "Update the service before using the temporary file test"
+            );
+        }
+        let mut d = open(s, cmd, false)?;
+        d.probe()?;
+        let mut st = s.data.lock().unwrap();
+        desktop::attached(&st, cmd)?;
+        st.checked_card = true;
+        return Ok(b"null".to_vec());
+    }
     let path = cmd["path"].as_str().context("Missing SD path")?;
     let exchange = cmd["exchange"].as_bool().context("Missing browser mode")?;
     let to = cmd
@@ -47,22 +66,33 @@ pub(in crate::dockless) fn serve(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
 }
 
 pub(super) fn open(s: &Shared, cmd: &Value, exchange: bool) -> Result<Drive> {
-    let (id, token) = {
+    let (id, wireless, full, token) = {
         let state = s.data.lock().unwrap();
         desktop::attached(&state, cmd)?;
         ensure!(state.browser_busy, "Desktop browser unavailable");
         (
-            state.combo.context("Connect Orbit Combo")?,
+            state.combo,
+            state.wifi_files,
+            state.wifi_full,
             state.desktop_token.clone(),
         )
     };
-    let mut d = Drive::open_for(Some(id), exchange)?;
+    let mut d = match (id, wireless) {
+        (Some(usb), None) => Drive::open_for(Some(usb), exchange)?,
+        (None, Some((ip, key))) if exchange || full => Drive::wireless(ip, key, full)?,
+        _ => bail!("Connect USB-C for full card access"),
+    };
+    if full {
+        d.pace(s);
+    }
     let session = s.clone();
     d.authorize(false, move || {
         let state = session.data.lock().unwrap();
         state.connected
             && state.desktop_token == token
-            && state.combo == Some(id)
+            && state.combo == id
+            && state.wifi_full == full
+            && !state.source_changed
             && state.browser_busy
             && !session.done.load(Ordering::Acquire)
     });

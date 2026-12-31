@@ -14,12 +14,16 @@ use std::os::unix::{
 };
 use std::sync::{Mutex, atomic::Ordering};
 mod agent;
-#[cfg(any(target_os="linux",test))]
-pub(crate) mod media_tools;
 mod browser;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod media_tools;
 pub(crate) use browser::homebrew::Homebrew;
 mod desktop;
+pub(crate) use desktop::local_pad;
 mod drive;
+mod names;
+pub(crate) use names::nfc;
+pub(crate) mod recovery;
 mod manager;
 #[cfg(target_os = "linux")]
 pub(crate) use manager::linux::verify_receiver;
@@ -70,6 +74,15 @@ pub(crate) fn report(args: &Value) -> Result<[u8; 20]> {
 
 #[derive(Default)]
 struct State {
+    network: network::Link,
+    paired_peer: Option<String>,
+    wifi_full: bool,
+    service_revision: u16,
+    checked_card: bool,
+    wifi_files: Option<(std::net::Ipv4Addr, [u8; 32])>,
+    wifi_input: Option<wifi::Input>,
+    wifi_host: Option<std::net::Ipv4Addr>,
+    source_changed: bool,
     background: bool,
     desktop_token: String,
     browser_busy: bool,
@@ -81,6 +94,7 @@ struct State {
     connected: bool,
     combo: Option<nusb::DeviceId>,
     capable: bool,
+    native_touch: bool,
     armed: bool,
     last_pad: Option<Instant>,
     auth: Option<[u8; 32]>,
@@ -97,6 +111,14 @@ impl Inner {
     fn publish(&self, img: image::RgbImage) {
         let mut st = self.data.lock().unwrap();
         let img = Arc::new(img);
+        if st
+            .frame
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() > Duration::from_millis(180))
+        {
+            st.network.stalls += 1;
+        }
+        st.network.frames += 1;
         st.studio.picture(img.clone());
         // Also expire before replacing the timestamp if a file transfer blocked polling.
         st.expire_input();
@@ -110,8 +132,16 @@ impl Inner {
         let mut s = self.data.lock().unwrap();
         s.disarm();
         s.reset_agents();
+        s.paired_peer = None;
+        s.service_revision = 0;
+        s.checked_card = false;
+        s.wifi_files = None;
+        s.wifi_full = false;
+        s.wifi_input = None;
+        s.network.reset();
         s.studio.disconnect();
         s.desktop_token.clear();
+        s.native_touch = false;
         s.connected = false;
         s.frame = None;
         s.combo = None;
@@ -142,18 +172,18 @@ fn send(out: &mut Endpoint<Bulk, Out>, data: &[u8], auth: Option<[u8; 32]>) -> R
 impl State {
     fn fresh(&self) -> bool {
         self.connected
+            && !self.source_changed
             && self
                 .frame
                 .as_ref()
                 .is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(2))
     }
     fn disarm(&mut self) {
-        if self.armed
-            && let Some(out) = self.out.as_mut()
-        {
+        self.end_local();
+        if self.armed {
             let mut neutral = [0; 20];
             neutral[..4].copy_from_slice(b"ORP1");
-            let _ = send(out, &neutral, self.auth);
+            let _ = self.send_local(&neutral);
         }
         self.armed = false;
         self.manager.auto_input_owner = None;
@@ -161,6 +191,7 @@ impl State {
     }
     // Consent is connection-local. Never turn it on in response to a new frame.
     fn expire_input(&mut self) {
+        self.expire_local();
         if self.armed
             && (!self.auto_input_valid()
                 || !self.connected
@@ -175,11 +206,19 @@ impl State {
     }
     fn input_label(&self) -> &'static str {
         if !self.armed {
-            "USB input off"
+            if self.wifi_host.is_some() {
+                "Wi-Fi input off"
+            } else {
+                "USB input off"
+            }
         } else if !self.fresh() {
             "Input paused · waiting for video"
         } else {
-            "USB input on"
+            if self.wifi_host.is_some() {
+                "Wi-Fi input on"
+            } else {
+                "USB input on"
+            }
         }
     }
     fn keep_pad(&mut self) {
@@ -190,11 +229,7 @@ impl State {
                 let mut neutral = [0u8; 20];
                 neutral[..4].copy_from_slice(b"ORP1");
                 neutral[16..].copy_from_slice(&50u32.to_le_bytes());
-                if self
-                    .out
-                    .as_mut()
-                    .is_none_or(|out| send(out, &neutral, self.auth).is_err())
-                {
+                if self.send_local(&neutral).is_err() {
                     self.disarm();
                 }
             }
@@ -209,9 +244,7 @@ impl State {
             let mut neutral = [0u8; 20];
             neutral[..4].copy_from_slice(b"ORP1");
             neutral[16..].copy_from_slice(&50u32.to_le_bytes());
-            if let Some(out) = self.out.as_mut()
-                && send(out, &neutral, self.auth).is_ok()
-            {
+            if self.send_local(&neutral).is_ok() {
                 self.last_pad = Some(Instant::now());
             } else {
                 self.disarm();
@@ -222,11 +255,10 @@ impl State {
         self.expire_input();
         ensure!(
             self.armed && self.capable && self.fresh(),
-            "USB input is off or the picture is stale"
+            "Controller input is off or the picture is stale"
         );
         let p = report(cmd)?;
-        let out = self.out.as_mut().context("Disconnected")?;
-        if let Err(e) = send(out, &p, self.auth) {
+        if let Err(e) = self.send_local(&p) {
             self.armed = false;
             self.manager.auto_input_owner = None;
             self.last_pad = None;
@@ -237,6 +269,10 @@ impl State {
         Ok(())
     }
 }
+mod network;
+mod wifi;
+mod wire;
+pub(crate) use network::discover;
 fn capture(s: &Shared) -> Result<()> {
     let devices: Vec<_> = nusb::list_devices()
         .wait()?
@@ -269,6 +305,9 @@ fn capture(s: &Shared) -> Result<()> {
         if s.done.load(Ordering::Acquire) {
             return Ok(());
         }
+        if state.source_changed {
+            return Ok(());
+        }
         state.auth = if device.product_string() == Some("Orbit Combo 2") {
             Some(drive::key()?)
         } else {
@@ -283,6 +322,10 @@ fn capture(s: &Shared) -> Result<()> {
         state.out = Some(out);
         state.connected = true;
         state.capable = capable;
+        // 0x0104 and earlier accept only the pad. Never probe an old helper with input.
+        state.native_touch = device.product_string() == Some("Orbit Combo 2")
+            && matches!(device.device_version(), 0x0105..=0x0108);
+        state.service_revision = device.device_version();
         state.combo = combo;
         state.begin_input_connection();
         manager::service::restore(&mut state);
@@ -299,7 +342,7 @@ fn capture(s: &Shared) -> Result<()> {
     for _ in 0..4 {
         input.submit(input.allocate(262144));
     }
-    while !s.done.load(Ordering::Acquire) {
+    while !s.done.load(Ordering::Acquire) && !s.data.lock().unwrap().source_changed {
         if let Some(packet) = input.wait_next_complete(Duration::from_millis(150)) {
             packet.status?;
             video.push(&packet.buffer[..packet.actual_len], s)?;
@@ -441,6 +484,7 @@ fn socket() -> Result<(UnixListener, PathBuf, std::fs::File)> {
 }
 #[derive(Default)]
 pub(super) struct PanelState {
+    wifi_ip: String,
     desktop: desktop::Client,
     browser: browser::Browser,
     session: Option<Shared>,
@@ -468,6 +512,10 @@ impl PanelState {
             self.desktop.poll(ctx, mode);
         }
     }
+    #[cfg(test)]
+    pub(super) fn set_fixture(&mut self, status: Value, queue: bool) {
+        self.desktop.set_fixture(status, queue);
+    }
     pub(super) fn eclipse_client(&self) -> &desktop::Client {
         &self.desktop
     }
@@ -486,7 +534,7 @@ impl PanelState {
         self.desktop.homebrew_token()
     }
     pub(super) fn combo(&self) -> bool {
-        self.desktop.combo()
+        self.desktop.combo() || self.desktop.wireless_files()
     }
     pub(super) fn transferring(&self) -> bool {
         self.desktop.transferring() || self.browser.busy()
@@ -495,6 +543,9 @@ impl PanelState {
         self.session.is_some()
     }
     fn start(&mut self, background: bool) {
+        self.start_source(background, None);
+    }
+    fn start_source(&mut self, background: bool, wifi: Option<String>) {
         self.error.clear();
         let (listener, path, lock) = match socket().and_then(|pair| {
             agent::prepare()?;
@@ -510,7 +561,14 @@ impl PanelState {
             _lock: Some(lock),
             ..Default::default()
         });
-        s.data.lock().unwrap().background = background;
+        {
+            let mut st = s.data.lock().unwrap();
+            st.background = background;
+            if background {
+                st.network = network::Link::load();
+                st.wifi_host = wifi::preference();
+            }
+        }
         self.session = Some(s.clone());
         let worker = s.clone();
         thread::spawn(move || {
@@ -535,7 +593,28 @@ impl PanelState {
         thread::spawn(move || {
             if background {
                 while !s.done.load(Ordering::Acquire) {
-                    let result = capture(&s);
+                    let ip = {
+                        let mut st = s.data.lock().unwrap();
+                        st.source_changed = false;
+                        st.wifi_host
+                    };
+                    let auto = s.data.lock().unwrap().network.auto;
+                    let ip = if auto {
+                        let wired = network::usb_present();
+                        let mut st = s.data.lock().unwrap();
+                        if st.source_changed {
+                            continue;
+                        }
+                        st.wifi_host = if wired { None } else { st.network.host.or(ip) };
+                        st.wifi_host
+                    } else {
+                        ip
+                    };
+                    let result = if let Some(ip) = ip {
+                        wifi::connect(&s, &ip.to_string())
+                    } else {
+                        capture(&s)
+                    };
                     if s.done.load(Ordering::Acquire) {
                         break;
                     }
@@ -543,11 +622,32 @@ impl PanelState {
                     if let Err(e) = result {
                         s.data.lock().unwrap().status = e.to_string();
                     }
-                    thread::sleep(Duration::from_secs(2));
+                    if auto
+                        && (ip.is_some() || !network::usb_present())
+                        && !s.done.load(Ordering::Acquire)
+                        && let Ok(addr) = network::discover()
+                        && let Ok(found) = addr.parse()
+                    {
+                        let mut st = s.data.lock().unwrap();
+                        if !st.source_changed && st.network.auto {
+                            st.network.host = Some(found);
+                            st.wifi_host = Some(found);
+                            let _ = st.network.save();
+                        }
+                    }
+                    for _ in 0..20 {
+                        if s.done.load(Ordering::Acquire) || s.data.lock().unwrap().source_changed {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
                 return;
             }
-            let result = capture(&s);
+            let result = match wifi {
+                Some(ip) => wifi::connect(&s, &ip),
+                None => capture(&s),
+            };
             s.stop();
             if let Err(e) = result {
                 s.data.lock().unwrap().status = e.to_string();
@@ -561,6 +661,20 @@ impl PanelState {
             }
             crate::orbit_mcp::setup(ui);
             ui.heading("Capture Studio");
+            ui.group(|ui| {
+                ui.strong("Wi-Fi preview");
+                ui.label("Live video only · Requires the paired Wi-Fi plugin on the same network.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wifi_ip)
+                            .hint_text("Switch 2 IPv4 address")
+                            .desired_width(170.0),
+                    );
+                    if ui.button("View over Wi-Fi").clicked() {
+                        self.start_source(false, Some(self.wifi_ip.trim().to_owned()));
+                    }
+                });
+            });
             note(
                 ui,
                 "Record gameplay with stereo audio, take screenshots and control your console over one USB-C cable. Use the bottom port with a compatible Orbit Combo service.",
@@ -922,4 +1036,29 @@ fn theater(ui: &mut Ui, expanded: &mut bool, texture: Option<&TextureHandle>) {
                 .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
     }
+}
+pub(crate) use browser::finder_task;
+
+#[cfg(target_os="macos")]
+fn desktop_snapshot() -> Result<Value> {
+    Ok(serde_json::from_slice(&desktop::call("", "_desktop_status", json!({}))?)?)
+}
+
+#[cfg(target_os="macos")]
+pub(crate) fn paired_card() -> Result<crate::library::Drive> {
+    let s=desktop_snapshot()?;
+    let token=s["token"].as_str().filter(|s|!s.is_empty()).context("No desktop attachment")?;
+    ensure!(s["connected"]==true && (s["wifi_full"]==true ||
+        (s["combo"]==true && s["legacy"]==false)), "Connect a paired full-card service");
+    Ok(crate::library::Drive{source:crate::library::Source::Orbit(token.into()),id:0,title:"microSD".into(),capacity:0,free:0,writable:true})
+}
+
+#[cfg(target_os="macos")]
+pub(crate) fn select_desktop_source(wireless:bool) -> Result<()> {
+    let status=desktop_snapshot()?;
+    ensure!(status["connected"]==true && status["fresh"]==true && status["transfer"].is_null(),"Wait for a connected idle session");
+    let token=status["token"].as_str().context("No desktop attachment")?;
+    let address=if wireless{network::discover()?}else{String::new()};
+    desktop::call(token,"_desktop_source",json!({"address":address}))?;
+    Ok(())
 }

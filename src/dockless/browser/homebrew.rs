@@ -63,31 +63,11 @@ fn digest(text: &str) -> Result<[u8; 32]> {
     Ok(data)
 }
 
-// Leave backups on the card; the protocol deliberately has no delete call.
-fn recovery_path(d: &mut Drive) -> Result<String> {
-    let id = getrandom::u64().map_err(|_| anyhow::anyhow!("Random source unavailable"))?;
-    if d.list("/")?
-        .iter()
-        .any(|e| e.dir && e.name.eq_ignore_ascii_case("Orbit"))
-    {
-        let base = "/Orbit/Orbit-Recovery";
-        if !d
-            .list("/Orbit")?
-            .iter()
-            .any(|e| e.dir && e.name.eq_ignore_ascii_case("Orbit-Recovery"))
-        {
-            d.mkdir(base)?;
-        }
-        Ok(format!("{base}/{id:016x}.bak"))
-    } else {
-        // The firmware protects /Orbit itself, so do not attempt to create it.
-        Ok(format!("/Orbit-recovery-{id:016x}.bak"))
-    }
-}
 fn execute(
     s: &Shared,
     d: &mut Drive,
     mut cmd: Value,
+    pending: &mut Vec<(recovery::Record, [u8; 32])>,
     gate: &manager::DesktopFiles<'_>,
 ) -> Result<Vec<u8>> {
     ensure!(cmd.is_object(), "Invalid Homebrew request");
@@ -134,14 +114,34 @@ fn execute(
                 Ok(vec![])
             }
             "recover" => {
-                let dest = recovery_path(d)?;
-                let result = d.rename(path, &dest);
+                let original = cmd["original"].as_str().unwrap_or(path);
+                ensure!(allowed(original, "recover"), "Outside Homebrew storage");
+                let final_hash = cmd["final"].as_str().map(digest).transpose()?;
+                let old = if let Some(h) = cmd["previous"].as_str() {
+                    digest(h)?
+                } else {
+                    d.checksum(path)?
+                };
+                let row = recovery::save(
+                    d,
+                    path,
+                    original,
+                    if final_hash.is_some() {
+                        "Homebrew update"
+                    } else {
+                        "Incomplete install"
+                    },
+                    "Orbit Homebrew",
+                    old,
+                )?;
                 manager::desktop_log(
                     op,
-                    &json!({"path":path,"to":dest,"action":"recover"}),
-                    result.is_ok(),
+                    &json!({"path":original,"to":row.path,"action":"recover"}),
+                    true,
                 );
-                result?;
+                if let Some(h) = final_hash {
+                    pending.push((row, h));
+                }
                 Ok(vec![])
             }
             _ => receiver::execute(s, &cmd, d),
@@ -159,8 +159,11 @@ pub(in crate::dockless) fn serve(sock: &mut UnixStream, s: &Shared, cmd: &Value)
     let setup = (|| {
         let gate = manager::DesktopFiles::acquire(s, cmd, "homebrew")?;
         ensure!(
-            s.data.lock().unwrap().auth.is_some(),
-            "Connect Orbit Combo 2 for Homebrew"
+            {
+                let st = s.data.lock().unwrap();
+                st.auth.is_some() || st.wifi_full
+            },
+            "Connect Orbit Combo 2 or Orbit Wi-Fi 5 for Homebrew"
         );
         let drive = receiver::open(s, cmd, false)?;
         Ok((gate, drive))
@@ -173,13 +176,27 @@ pub(in crate::dockless) fn serve(sock: &mut UnixStream, s: &Shared, cmd: &Value)
     // before sending framed requests, so no bytes are consumed by read-ahead.
     answer(sock, Ok(vec![]))?;
     let mut valid = true;
+    let mut pending = Vec::new();
     loop {
         let msg = read(sock, REQUEST)?;
         if msg.is_empty() {
             break;
         }
         desktop::attached(&s.data.lock().unwrap(), cmd)?;
-        let result = execute(s, &mut drive, serde_json::from_slice(&msg)?, &gate);
+        let request: Value = serde_json::from_slice(&msg)?;
+        if request["action"] == "commit_install" {
+            let result = (|| -> Result<Vec<u8>> {
+                ensure!(valid, "Earlier operation failed. Rollback retained");
+                let removed = recovery::commit(&mut drive, &pending)?;
+                Ok(serde_json::to_vec(
+                    &json!({"retained":pending.len()-removed}),
+                )?)
+            })();
+            valid &= result.is_ok();
+            answer(sock, result)?;
+            continue;
+        }
+        let result = execute(s, &mut drive, request, &mut pending, &gate);
         valid &= result.is_ok();
         answer(sock, result)?;
     }
@@ -248,6 +265,23 @@ impl Homebrew {
     pub(crate) fn archive(&self, path: &str, to: &str, sha256: &str) -> Result<()> {
         self.request(json!({"action":"archive","path":path,"to":to,"sha256":sha256}))?;
         Ok(())
+    }
+    pub(crate) fn defer_cleanup(
+        &self,
+        old: &str,
+        dest: &str,
+        previous: &str,
+        expected: &str,
+    ) -> Result<()> {
+        self.request(json!({"action":"recover","path":old,"original":dest,"previous":previous,"final":expected}))?;
+        Ok(())
+    }
+    pub(crate) fn commit_install(&self) -> Result<u64> {
+        let reply: Value =
+            serde_json::from_slice(&self.request(json!({"action":"commit_install"}))?)?;
+        reply["retained"]
+            .as_u64()
+            .context("Missing cleanup receipt")
     }
     pub(crate) fn recover(&self, path: &str) -> Result<()> {
         self.request(json!({"action":"recover","path":path}))?;
