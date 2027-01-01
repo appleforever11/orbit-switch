@@ -221,7 +221,7 @@ impl Catalog {
                 "Unknown app"
             );
         }
-        // Older Droppy versions cannot represent automatic input. An unchanged
+        // Older profile editors cannot represent automatic input. An unchanged
         // save must not silently turn a full grant into a manual-only profile.
         // A reduction or Forget is always honored.
         for key in &hosts {

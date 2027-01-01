@@ -2,12 +2,15 @@
 from hashlib import sha256
 from pathlib import Path
 import plistlib
+import re
 import sys
 from zipfile import ZipFile
 
 root = Path(__file__).resolve().parents[1]
 folder = root / "packaging/console"
+# A desktop patch can ship the exact same verified console helpers.
 version = (root / "companion/VERSION").read_text().strip()
+desktop = re.search(r'^version = "([^"]+)"', (root / "Cargo.toml").read_text(), re.M)[1]
 def check(ok, message):
     if not ok:
         raise SystemExit(message)
@@ -33,7 +36,7 @@ for archive in sys.argv[1:]:
     with ZipFile(archive) as bundle:
         check(bundle.testzip() is None, "Damaged archive")
         info = plistlib.loads(bundle.read("Orbit.app/Contents/Info.plist"))
-        check(info["CFBundleShortVersionString"] == version, "Desktop version mismatch")
+        check(info["CFBundleShortVersionString"] == desktop, "Desktop version mismatch")
         check(info.get("NSLocalNetworkUsageDescription"), "Missing Local Network explanation")
         paths = [p for p in bundle.namelist() if p.lower().endswith(
             (".nro", ".nso", ".key", "pairing.bin", "receipt.bin", "directory.bin", "undone.bin"))]

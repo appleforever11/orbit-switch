@@ -1,9 +1,9 @@
 <p align="center"><img src="assets/Orbit-192.png" width="112" height="112" alt="Orbit app icon"></p>
-<h1 align="center">Orbit 2.1.0 · Eclipse</h1>
+<h1 align="center">Orbit 2.1.1 · Eclipse</h1>
 <p align="center">Stream, record and manage Switch 2 over USB-C or Wi-Fi. Explore both Switch generations in 3D.</p>
 <p align="center">
-  <a href="https://github.com/appleforever11/orbit-switch/releases/tag/v2.1.0"><strong>Download stable 2.1.0</strong></a> ·
-  <a href="docs/Orbit-2.1.0.md">Release notes</a> ·
+  <a href="https://github.com/appleforever11/orbit-switch/releases/tag/v2.1.1"><strong>Download stable 2.1.1</strong></a> ·
+  <a href="#whats-new-in-211">Release notes</a> ·
   <a href="docs/capture-studio.md">Capture Studio</a> ·
   <a href="docs/orbit-agent.md">AI setup</a> ·
   <a href="https://github.com/appleforever11/orbit-switch/issues">Report a problem</a>
@@ -25,7 +25,13 @@
 
 The gallery works offline. Gameplay requires a compatible Switch 2 running the paired service. Use **Set up Switch 2** first for a new installation. The desktop copies one NRO and pairing files. Confirm the installation in hbmenu.
 
-## What's new in 2.1.0
+## What's new in 2.1.1
+
+Orbit for macOS remembers full access for verified ChatGPT, ZCode and Claude Desktop sessions. A successful control request can arm input automatically while that session owns the controller. Existing full-access approvals carry forward. Limited profiles stay limited. [Review permissions and revocation](docs/orbit-agent.md).
+
+This is a desktop patch. The Switch helpers are unchanged from 2.1.0. If you're already paired, keep your existing setup.
+
+## Orbit 2.1 features
 
 - **Live Control** combines video, stereo audio, controller and touch forwarding. Enable **Auto switch** to prefer USB-C when a data cable is connected and return to paired Wi-Fi when unplugged.
 - **Files** offers the same two panes on both connections. Drop in folders, queue copies, verify SHA-256 readbacks and mount the card in Finder with built-in WebDAV.
@@ -34,25 +40,25 @@ The gallery works offline. Gameplay requires a compatible Switch 2 running the p
 
 ![Orbit Files with a simulated paired Wi-Fi connection and Mount in Finder](docs/screenshots/wireless-files.jpg)
 
-## Install stable 2.1.0
+## Install stable 2.1.1
 
 | Platform | Package | Installation |
 | --- | --- | --- |
-| Apple silicon, macOS 13 or later | [Orbit-2.1.0-macOS-arm64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-2.1.0-macOS-arm64.zip) | Unzip and copy Orbit to Applications. |
-| Intel Mac, macOS 15 or later | [Orbit-2.1.0-macOS-x86_64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-2.1.0-macOS-x86_64.zip) | Unzip and copy Orbit to Applications. |
-| Ubuntu 24.04, AMD64 | [orbit-switch_2.1.0_amd64.deb](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/orbit-switch_2.1.0_amd64.deb) | Install with your software center or run the command below from the download folder. |
-| Linux x86-64, AppImage | [Orbit-2.1.0-x86_64.AppImage](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-2.1.0-x86_64.AppImage) | Make executable with `chmod +x Orbit-2.1.0-x86_64.AppImage` and run it. |
-| Linux x86-64, glibc 2.39 or later | [Orbit-2.1.0-linux-x86_64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-2.1.0-linux-x86_64.zip) | Extract the entire folder and run `./orbit-switch` from inside it. |
+| Apple silicon, macOS 13 or later | [Orbit-2.1.1-macOS-arm64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/Orbit-2.1.1-macOS-arm64.zip) | Unzip and copy Orbit to Applications. |
+| Intel Mac, macOS 15 or later | [Orbit-2.1.1-macOS-x86_64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/Orbit-2.1.1-macOS-x86_64.zip) | Unzip and copy Orbit to Applications. |
+| Ubuntu 24.04, AMD64 | [orbit-switch_2.1.1_amd64.deb](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/orbit-switch_2.1.1_amd64.deb) | Install with your software center or run the command below from the download folder. |
+| Linux x86-64, AppImage | [Orbit-2.1.1-x86_64.AppImage](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/Orbit-2.1.1-x86_64.AppImage) | Make executable with `chmod +x Orbit-2.1.1-x86_64.AppImage` and run it. |
+| Linux x86-64, glibc 2.39 or later | [Orbit-2.1.1-linux-x86_64.zip](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/Orbit-2.1.1-linux-x86_64.zip) | Extract the entire folder and run `./orbit-switch` from inside it. |
 
 ```sh
-sudo apt install ./orbit-switch_2.1.0_amd64.deb
+sudo apt install ./orbit-switch_2.1.1_amd64.deb
 ```
 
-For Linux, install a working graphics driver and the X11 or Wayland libraries. FFmpeg supplies video tools, Tesseract with English language data supplies OCR, and `xdg-utils` opens local files. The AppImage and ZIP target glibc 2.39 or newer. Without FUSE, launch with `APPIMAGE_EXTRACT_AND_RUN=1 ./Orbit-2.1.0-x86_64.AppImage`. The AppImage caches a verified copy in `$XDG_CACHE_HOME/orbit-switch/appimage` (default `~/.cache/orbit-switch/appimage`) so the receiver and desktop share an executable. For either portable package on Ubuntu, install the runtime tools with `sudo apt install ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils libxkbcommon0 libxkbcommon-x11-0 libvulkan1`. Desktop mounting also uses GVfs. Keep the desktop, receiver and MCP registrations on the same installed build.
+For Linux, install a working graphics driver and the X11 or Wayland libraries. FFmpeg supplies video tools, Tesseract with English language data supplies OCR, and `xdg-utils` opens local files. The AppImage and ZIP target glibc 2.39 or newer. Without FUSE, launch with `APPIMAGE_EXTRACT_AND_RUN=1 ./Orbit-2.1.1-x86_64.AppImage`. The AppImage caches a verified copy in `$XDG_CACHE_HOME/orbit-switch/appimage` (default `~/.cache/orbit-switch/appimage`) so the receiver and desktop share an executable. For either portable package on Ubuntu, install the runtime tools with `sudo apt install ffmpeg tesseract-ocr tesseract-ocr-eng xdg-utils libxkbcommon0 libxkbcommon-x11-0 libvulkan1`. Desktop mounting also uses GVfs. Keep the desktop, receiver and MCP registrations on the same installed build.
 
 Both Mac downloads are Developer ID signed and notarized. Each architecture has its own signed Sparkle feed. Choose **Orbit → Check for Updates…** for future releases. If you installed an Intel preview or the standalone 2.0.1 Intel build, install the stable Intel ZIP once to join that feed. Automatic checks respect your preference.
 
-[Verify downloads with SHA-256](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/SHA256SUMS.txt) · [Switch 2 setup and migration](docs/Orbit-2.1.0.md) · [Privacy](docs/privacy.md)
+[Verify downloads with SHA-256](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/SHA256SUMS.txt) · [Switch 2 setup and migration](docs/Orbit-2.1.0.md) · [Privacy](docs/privacy.md)
 
 ## Getting started
 
@@ -130,8 +136,8 @@ Every desktop package includes both helpers. New Switch 2 users should start wit
 
 | Console | Optional manual download |
 | --- | --- |
-| Original Switch, Lite or OLED | [Orbit-Switch1.nro](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-Switch1.nro) |
-| Switch 2 | [Orbit-Switch2.nro](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-Switch2.nro) |
+| Original Switch, Lite or OLED | [Orbit-Switch1.nro](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/Orbit-Switch1.nro) |
+| Switch 2 | [Orbit-Switch2.nro](https://github.com/appleforever11/orbit-switch/releases/download/v2.1.1/Orbit-Switch2.nro) |
 
 See [console installation and migration](companion/README.md). Existing [Orbit Link and Combo downloads](https://github.com/appleforever11/orbit-switch/releases/tag/v1.2.0) remain available. Full Wi-Fi card access requires the matching service in the Switch 2 helper.
 
