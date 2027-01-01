@@ -474,6 +474,10 @@ impl Bridge {
                                 service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                                     #[cfg(test)]
                                     let method = req.method().clone();
+                                    #[cfg(windows)] let debug=std::env::args().nth(1).as_deref()==Some("--check-explorer");
+                                    #[cfg(windows)] let op=req.method().clone();
+                                    #[cfg(windows)]
+                                    let discovery = req.uri().path()=="/" && req.headers().get("host").is_some_and(|v| v==host.as_str()) && !req.headers().contains_key("origin") && matches!(req.method().as_str(),"OPTIONS"|"PROPFIND");
                                     let valid =
                                         req.headers()
                                             .get("host")
@@ -494,6 +498,18 @@ impl Bridge {
                                     let card = card.clone();
                                     let server = handler.clone();
                                     async move {
+                                        #[cfg(windows)]
+                                        if discovery {
+                                            if debug {eprintln!("Explorer discovery {}",op)}
+                                            // The redirector probes the server root. Never enumerate
+                                            // mounts or expose the random card prefix on this route.
+                                            let mut r=Response::builder().header("DAV","1, 2").header("MS-Author-Via","DAV").header("Allow","OPTIONS, PROPFIND, GET, HEAD");
+                                            let body=if req.method()=="PROPFIND"{
+                                                r=r.status(207).header("Content-Type","application/xml; charset=utf-8");
+                                                Body::from(r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#)
+                                            }else{Body::empty()};
+                                            return Ok::<_, Infallible>(r.body(body).unwrap());
+                                        }
                                         let deny = match &target {
                                             Some(Some(path)) if !path.is_empty() => {
                                                 lock && !matches!(card.entry(path).await, Ok(None))
@@ -522,6 +538,7 @@ impl Bridge {
                                         }
                                         #[cfg(test)]
                                         eprintln!("DAV {} {}", method, result.status());
+                                        #[cfg(windows)] if debug{eprintln!("Explorer {} valid {} HTTP {}",op,valid,result.status())}
                                         Ok::<_, Infallible>(result)
                                     }
                                 });

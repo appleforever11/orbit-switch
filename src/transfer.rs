@@ -53,6 +53,8 @@ pub(crate) async fn whole(storage: &Storage, handle: ObjectHandle) -> Result<Who
 }
 
 pub fn valid_name(name: &str) -> bool {
+    #[cfg(windows)]
+    if !crate::platform::filename(name){return false}
     !name.is_empty()
         && name != "."
         && name != ".."

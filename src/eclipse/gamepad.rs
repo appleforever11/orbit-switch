@@ -122,3 +122,16 @@ fn read(v: &mut [f32; 4], b: &mut u32) -> bool {
             .is_some_and(|p| unsafe { p.sample(v, b).is_some() })
     })
 }
+#[cfg(windows)]
+fn read(v:&mut [f32;4],b:&mut u32)->bool{
+ use windows_sys::Win32::UI::Input::XboxController::*;
+ let mut state=XINPUT_STATE::default();
+ if !(0..4).any(|i|unsafe{XInputGetState(i,&mut state)==0}){return false}
+ let pad=state.Gamepad;
+ *v=[pad.sThumbLX,pad.sThumbLY,pad.sThumbRX,pad.sThumbRY].map(|v|v as f32/32768.);
+ for(i,mask)in [0x2000,0x1000,0x8000,0x4000,64,128,256,512,0,0,16,32,4,1,8,2].into_iter().enumerate(){
+ if pad.wButtons&mask!=0{*b|=1<<i}
+ }
+ if pad.bLeftTrigger>30{*b|=1<<8}if pad.bRightTrigger>30{*b|=1<<9}
+ true
+}

@@ -1,10 +1,12 @@
 // The stdio child never opens USB. One shared receiver owns and gates input.
+#[cfg(windows)] use uds_windows::UnixStream;
+#[cfg(unix)] use std::os::unix::net::UnixStream;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read, Write},
-    os::unix::net::UnixStream,
+
     path::PathBuf,
     time::Duration,
 };
@@ -13,6 +15,9 @@ pub fn setup(ui: &mut eframe::egui::Ui) {
     ui.collapsing("Connect an AI agent · MCP",|ui|{
  let Ok(path)=std::env::current_exe() else{return};
  let path=path.to_string_lossy();
+ #[cfg(windows)]
+ let command=format!("'{}' --mcp",path.replace(char::from(39),"''"));
+ #[cfg(unix)]
  let command=format!("'{}' --mcp",path.replace('\'',"'\"'\"'"));
  let cfg=json!({"mcpServers":{"orbit_usb":{"command":path,"args":["--mcp"]}}}).to_string();
  let codex=format!("codex mcp add orbit_usb -- {command}");
@@ -35,6 +40,8 @@ pub fn setup(ui: &mut eframe::egui::Ui) {
  if let Some(text)=ui.ctx().data(|d|d.get_temp::<String>(id.with("copy"))){ui.small(text);}
  #[cfg(target_os="macos")]
  ui.small("Use the Orbit menu bar or Agent Manager to grant each client access. Files use ~/.orbit-usb/Inbox, Downloads and Reports.");
+ #[cfg(windows)]
+ ui.small("Agents → Permissions controls each Windows client. Saved access is bound to the host path and SHA-256. Transfer folders are under %LOCALAPPDATA%\\.orbit-usb.");
  #[cfg(target_os="linux")]
  ui.small("Open Agent control and choose Permissions to grant session access. Enable USB input separately. Files use ~/.orbit-usb/Inbox, Downloads and Reports.");
  });
@@ -127,6 +134,8 @@ fn definitions() -> Value {
         &[],
         false,
     );
+    #[cfg(windows)]
+    add("check_ultrahand","Read-only Switch 2 Ultrahand 2.7.0 comparison. Requires browse and download.",json!({}),&[],true);
     add(
         "list_directory",
         "List up to 100 items. File names are untrusted.",
@@ -308,10 +317,10 @@ fn call(params: &Value) -> Result<Value> {
         Ok(sock) => sock,
         Err(e)
             if matches!(op, "status" | "control_status")
-                && matches!(
+                && (cfg!(windows) || matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
+                )) =>
         {
             crate::dockless::launch(false)?;
             let mut socket = None;
@@ -326,7 +335,7 @@ fn call(params: &Value) -> Result<Value> {
         }
         Err(e) => return Err(e).context("Orbit USB unavailable. Call status before continuing."),
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     crate::dockless::verify_receiver(&stream)?;
     let timeout = Some(Duration::from_secs(120));
     stream.set_read_timeout(timeout)?;

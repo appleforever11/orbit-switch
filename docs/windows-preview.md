@@ -1,25 +1,29 @@
-# Orbit Files for Windows 11 x64 • Preview 1
+# Orbit Desktop for Windows 11 x64 • Preview 2 (2.1.0 base)
 
-This is an experimental file client for an already paired test Switch 2 running Orbit service 1.08. It uses Orbit's USB and authenticated Wi-Fi file protocols. It has been cross-compiled on an Apple silicon Mac. Physical Windows hardware validation is pending.
+This preview uses the same Rust desktop app and Eclipse interface as Orbit for Mac. It replaces the separate Windows Files app. It is unsigned. Keep the extracted folder in a permanent location, for example under your user profile. If Windows blocks a file, keep your protection settings enabled.
 
-## Check Ultrahand without pairing
+## Before connecting
 
-Choose **Check Ultrahand from card or folder** and select the root of an existing Switch 2 microSD copy. Orbit checks the loader, menu and reload helper against the Switch 2 Ultrahand 2.7.0 package. **Copy report** copies only diagnostic results and relative paths. See Ultrahand-Handoff.txt for details. You can also use **Check Ultrahand** during a paired session.
+- Open Orbit.exe for the gallery, onboarding and offline demo. For live video, audio, recording, replay and media thumbnails, install a Windows FFmpeg build with H.264, libx264 and AAC. Keep ffmpeg.exe, ffprobe.exe and ffplay.exe beside Orbit.exe or on PATH. The included optional Download Media Tools command retrieves a pinned Windows FFmpeg ZIP, verifies its SHA-256 and copies those three files locally.
+- For OCR, install Tesseract with English data in the standard Program Files folder. A portable installation in the OCR directory beside Orbit.exe with tessdata/eng.traineddata also works.
+- For Switch 2 use the matching Orbit service 1.08. Keep a card backup. Close other Orbit receivers before the PC connects. This preview has no automatic Windows update feed.
 
-## Connect
+## First setup
 
-1. Extract the ZIP into a new folder and open Orbit.exe. This preview is unsigned.
-2. Close other Orbit receivers connected to this console. The Wi-Fi file connection also occupies the media session.
-3. Choose your own existing 32-byte orbit-drive.key on the PC. Keep the key private. Orbit uses it in memory for the session. It never belongs in a bug report or public folder.
-4. For Wi-Fi, use the console's private LAN IPv4 address. For USB-C, connect the bottom port directly and use a system where the Orbit file interface already has WinUSB. This preview does not install drivers. If the interface is unavailable, use Wi-Fi.
-5. Select Connect, open a folder, then download to a new name or upload a new file. Prefer /Orbit for transfers. Wait for completion before disconnecting. A successful upload includes a SHA-256 comparison. If a transfer fails, check the destination before retrying.
+1. Choose Set up Switch 2. A card reader with the actual FAT32 or exFAT microSD root is the preferred first setup. USB MTP needs a compatible file-transfer interface. If you already paired elsewhere, import your own original orbit-drive.key under Already paired on another computer. Never share a key in chat. Orbit uses Windows user-specific protection for local pairing data.
+2. Review the detected card, conflicts and existing files. Choose Prepare & pair and confirm only if this is the intended card. A new setup writes the single Orbit helper and its pairing records. Existing pairings cannot be overwritten.
+3. After verification, close MTP or safely eject the card. Open Orbit from hbmenu, review the installation on the console and follow the on-screen prompts. Save any work before starting kaiHEN normally.
+4. Open Live Control and start the receiver. For Wi-Fi, use the same private network and enter the console IPv4 address or use discovery. For USB-C, connect directly to the bottom port. Use the device only in one OS at a time.
+5. USB-C requires Windows drivers for both Orbit Combo 2 interfaces. If Device Manager shows Code 28, Windows has not bound the required drivers. Use Wi-Fi. This build does not install or replace drivers. In the Windows 11 ARM64 Parallels test, both USB interfaces had Code 28. The physical console was verified over Wi-Fi. In a VM, attach the device to the guest only when the host receiver is idle.
 
-Test card writes and reads a temporary 32-byte pattern and removes it. The client can store Unicode filename hints under LocalAppData/Orbit. Disconnect before returning to the Mac receiver.
+## Workspaces
 
-## Scope
+Use Files for transfers, recovery and Explorer mounting. Windows WebClient must be available for Explorer. Eject through Orbit before changing connections. Use Homebrew for package management and Capture Studio for recordings. The media library, themes, backups, 3D gallery, live controls and agent settings use the shared desktop implementation. Some workflows remain under test on Windows.
 
-This build supports a single console, browsing, new files, downloads and the temporary card check. It does not include first-time pairing, video or audio playback, input, an agent receiver, Explorer mounting, overwrites, deletion or recovery management. It does not update the console. The Mac and Linux stable release remains 2.1.0.
+## Codex and Claude
 
-## Build
+In Agents, open MCP setup and choose the client. Copy the Codex command for PowerShell or merge the Claude Desktop entry into the existing MCP settings. Preserve unrelated servers. Point both clients at this exact Orbit.exe with the single argument --mcp. Restart the client to reload its configuration.
 
-Use the Rust stable x86_64-pc-windows-gnu target, the matching MinGW-w64 toolchain, CMake, NASM, ZIP and a Unix shell. Run scripts/windows.sh at the repository root. The executable is built with the windows-preview feature and orbit-windows binary target.
+Ask the client to call status and control_status. Check its process ID under Agents → Permissions before granting any access. Begin with View, Browse and Download for diagnosis. The Windows receiver can remember eligible direct native host executables by path and SHA-256. An update changes that fingerprint. Shell wrappers and shared runtimes use session access. Input requires a separate enable action. Do not approve an unfamiliar executable. Local transfer folders are under %LOCALAPPDATA%\.orbit-usb.
+
+Use the included Ultrahand handoff only for an affected Switch 2. It is optional.

@@ -105,7 +105,14 @@ pub fn discover() -> Result<Vec<Source>> {
             pid: d.product_id,
         });
     }
-    let mut roots = vec![PathBuf::from("/Volumes")];
+    #[cfg(windows)]
+    for letter in 'D'..='Z'{
+        let path=PathBuf::from(format!("{letter}:\\"));
+        if crate::platform::marker(&path).is_ok() && (path.join("switch").is_dir()||path.join("Nintendo/Album").is_dir()){
+            sources.push(Source::Local(path));
+        }
+    }
+    let mut roots = if cfg!(windows){Vec::new()}else{vec![PathBuf::from("/Volumes")]};
     if cfg!(target_os = "linux") {
         roots = vec![PathBuf::from("/media"), PathBuf::from("/mnt")];
         if let Some(name) = std::env::var_os("USER") {

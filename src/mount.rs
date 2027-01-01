@@ -9,7 +9,11 @@ mod native;
 #[cfg(target_os = "macos")]
 pub(crate) mod sidebar;
 mod webdav;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+pub const MANAGER: &str = "Explorer";
+#[cfg(windows)]
+pub const EXPLANATION: &str = "Explorer uses the Windows WebClient service over local WebDAV. Disconnect before switching sources.";
+#[cfg(any(windows, target_os = "linux"))]
 use webdav::Bridge;
 #[cfg(target_os = "macos")]
 enum Bridge {
@@ -68,7 +72,7 @@ impl Mount {
                 &progress,
             )?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         let bridge = start(drive.clone())?;
         #[cfg(target_os = "macos")]
         let (bridge, path) = {
@@ -155,6 +159,30 @@ impl Mount {
             );
             PathBuf::from(uri)
         };
+        #[cfg(windows)]
+        let path = {
+            let url = bridge.url.trim_start_matches("http://127.0.0.1:");
+            let (port, share) = url.split_once('/').context("Invalid mount URL")?;
+            let unc = format!(
+                r"\\127.0.0.1@{}\DavWWWRoot\{}",
+                port,
+                share.trim_end_matches('/')
+            );
+            let output = Command::new("net.exe")
+                .args(["use", "*", &unc, "/persistent:no"])
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Explorer mount unavailable. Check Windows WebClient. {}",
+                String::from_utf8_lossy(&output.stderr).replace(&unc, "[local drive]")
+            );
+            let letter = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .find(|s| s.len() == 2 && s.ends_with(':') && s.as_bytes()[0].is_ascii_alphabetic())
+                .map(str::to_owned)
+                .context("No drive letter returned")?;
+            PathBuf::from(format!("{letter}\\"))
+        };
         Ok(Self {
             #[cfg(target_os = "macos")]
             sidebar: if matches!(bridge, Bridge::Native { .. }) && !cfg!(test) {
@@ -174,6 +202,11 @@ impl Mount {
         let status = Command::new("/usr/bin/open").arg(&self.path).status()?;
         #[cfg(target_os = "linux")]
         let status = Command::new("gio").arg("open").arg(&self.path).status()?;
+        #[cfg(windows)]
+        {
+            Command::new("explorer.exe").arg(&self.path).spawn()?;
+        }
+        #[cfg(unix)]
         ensure!(status.success(), "Could not open {MANAGER}");
         Ok(())
     }
@@ -222,6 +255,20 @@ impl Mount {
                 "Files could not eject the card."
             );
         }
+        #[cfg(windows)]
+        ensure!(
+            Command::new("net.exe")
+                .args([
+                    "use",
+                    self.path.to_string_lossy().trim_end_matches('\\'),
+                    "/delete",
+                    "/y"
+                ])
+                .output()?
+                .status
+                .success(),
+            "Close Explorer files and retry ejecting"
+        );
         self.active = false;
         self.lease.take();
         Ok(())
@@ -455,4 +502,33 @@ pub(crate) fn check_dav_backend(
     ensure!(std::fs::read(root.join(file))? == b"from card");
     ensure!(std::fs::read(root.join(name))? == bytes);
     Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_explorer() -> Result<()> {
+    let card = tempfile::tempdir()?;
+    let drive = Drive {
+        source: library::Source::Local(card.path().to_owned()),
+        id: 0,
+        title: "microSD".into(),
+        capacity: fs2::total_space(card.path())?,
+        free: fs2::available_space(card.path())?,
+        writable: true,
+    };
+    std::fs::write(card.path().join("read.txt"), b"from card")?;
+    let mut volume = Mount::with_lease(drive, None)?;
+    ensure!(
+        std::fs::read(volume.path.join("read.txt"))? == b"from card",
+        "Explorer read mismatch"
+    );
+    std::fs::write(volume.path.join("upload.txt"), b"from Windows")?;
+    for _ in 0..80 {
+        if std::fs::read(card.path().join("upload.txt")).is_ok_and(|b| b == b"from Windows") {
+            volume.unmount()?;
+            println!("Explorer read, upload and eject OK");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    anyhow::bail!("Explorer upload was not committed")
 }

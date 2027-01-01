@@ -124,7 +124,7 @@ pub(in crate::dockless) fn open_captures() -> Result<()> {
     #[cfg(target_os = "macos")]
     let opener = "/usr/bin/open";
     #[cfg(not(target_os = "macos"))]
-    let opener = "xdg-open";
+    let opener = if cfg!(windows){"explorer.exe"}else{"xdg-open"};
     let mut child = std::process::Command::new(opener).arg(dir).spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();

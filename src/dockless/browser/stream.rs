@@ -3,7 +3,8 @@
 // host path. Both processes check the peer and a separate per-transfer challenge.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{io, os::unix::fs::PermissionsExt, path::Path};
+use std::{io,path::Path};
+#[cfg(unix)] use std::os::unix::fs::PermissionsExt;
 
 const ID_LEN: usize = 20;
 const WAIT: Duration = Duration::from_secs(60);
@@ -12,6 +13,9 @@ fn private_dir() -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").context("Missing home")?);
     let root = home.join(".orbit-usb");
     let meta = root.symlink_metadata()?;
+    #[cfg(windows)]
+    ensure!(meta.is_dir() && crate::platform::ordinary(&meta),"Private Orbit directory required");
+    #[cfg(unix)]
     ensure!(
         meta.is_dir() && meta.uid() == home.metadata()?.uid() && meta.mode() & 0o077 == 0,
         "Private Orbit folder required"
@@ -102,6 +106,9 @@ fn transfer(
     mut args: Value,
     body: impl FnOnce(&mut Channel, u64) -> Result<()>,
 ) -> Result<Value> {
+    #[cfg(windows)]
+    let dir=tempfile::Builder::new().prefix("files-").rand_bytes(ID_LEN).tempdir_in(private_dir()?)?;
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("files-")
         .rand_bytes(ID_LEN)

@@ -1,7 +1,7 @@
 use super::*;
 use aws_lc_rs::hmac;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::os::fd::AsRawFd;
+#[cfg(unix)] use std::os::fd::AsRawFd;
 
 #[derive(Default)]
 pub(super) struct Link {
@@ -272,6 +272,9 @@ fn cable_probe_is_idle_only_and_rearms_after_removal() {
     assert!(!c.observe(Absent, true));
     assert!(c.observe(Combo, true));
 }
+#[cfg(windows)]
+pub(super) fn roundtrip(_sock:&std::net::TcpStream)->Option<f64>{None}
+#[cfg(unix)]
 pub(super) fn roundtrip(sock: &std::net::TcpStream) -> Option<f64> {
     #[cfg(target_os = "macos")]
     let (mut info, option): (libc::tcp_connection_info, _) =
@@ -362,6 +365,7 @@ fn paired_discovery_binds_the_challenge() {
 }
 
 pub(super) fn signal() -> Option<i32> {
+    #[cfg(windows)] return None;
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {

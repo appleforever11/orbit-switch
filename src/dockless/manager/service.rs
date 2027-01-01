@@ -1,12 +1,13 @@
 // Menu bar receiver. MCP clients cannot change these settings.
 use super::*;
 mod profiles;
+#[cfg(unix)] use std::os::unix::process::CommandExt;
 use profiles::Rule;
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::{
     fs,
-    os::unix::process::CommandExt,
+
     process::{Command, Stdio},
 };
 #[cfg(target_os = "macos")]
@@ -38,7 +39,7 @@ fn login() -> PathBuf {
 fn login_enabled() -> bool {
     login().exists()
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn login_enabled() -> bool {
     false
 }
@@ -78,9 +79,10 @@ pub(crate) fn launch(manual: bool) -> Result<()> {
         !paused().try_exists()?,
         "Auto-start paused. Start the receiver from Orbit."
     );
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--background-agent")
-        .process_group(0)
+    let mut launch=Command::new(std::env::current_exe()?);
+    #[cfg(unix)]
+    launch.process_group(0);
+    let mut child = launch.arg("--background-agent")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -167,17 +169,17 @@ fn host_identity(parent: u32) -> Option<String> {
         },
     )
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn current_identity(_: u32) -> Option<String> {
     None
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn load_rules() -> Result<Rules> {
     Ok(Rules::new())
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn save(_: &Rules) -> Result<()> {
-    bail!("Linux permissions are session only.")
+    bail!("Use the native permissions panel.")
 }
 type Rules = BTreeMap<String, Rule>;
 fn rules_path() -> PathBuf {
@@ -270,7 +272,7 @@ pub(in crate::dockless) fn apply(st: &mut State, id: u32) {
     if !st.background || !st.connected || st.manager.blocked {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     if let Some(host) = st.manager.native.get(&id).filter(|h| h.valid(id))
         && let Some(&(mask, control)) = st.manager.saved.as_ref().and_then(|s| s.get(&host.key))
         && let Some(c) = st.manager.clients.get_mut(&id)
@@ -307,7 +309,7 @@ pub(super) fn emergency(st: &mut State) -> Result<()> {
         st.manager.blocked = true;
         #[cfg(target_os = "macos")]
         forget(rules_path())?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         if let Some(saved) = st.manager.saved.as_mut() {
             saved.clear();
             linux::persist(saved)?;
@@ -589,7 +591,7 @@ pub(crate) fn background() {
     let Some(session) = panel.session.clone() else {
         return;
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     {
         session.data.lock().unwrap().manager.saved = linux::load().ok();
     }
@@ -601,7 +603,7 @@ pub(crate) fn background() {
                 if let Some((i, ref nonce, end)) = st.manager.trial
                     && (Instant::now() >= end
                         || !st.manager.clients.get(&i).is_some_and(|v| {
-                            &v.nonce == nonce && unsafe { kill(i as i32, 0) } == 0
+                            &v.nonce == nonce && alive(i)
                         }))
                 {
                     st.reset_agents();
@@ -620,6 +622,10 @@ pub(crate) fn background() {
             error: String::new(),
         };
         unsafe { orbit_bar((&mut bar as *mut Bar).cast()) }
+    }
+    #[cfg(windows)]
+    while !session.done.load(Ordering::Acquire) && !_maintenance.is_finished(){
+        thread::sleep(Duration::from_millis(100));
     }
     #[cfg(target_os = "linux")]
     {
@@ -951,11 +957,11 @@ fn review_is_explicit_read_only_and_revocable() {
     assert!(action(&mut st, &key).is_err());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(in crate::dockless) fn droplet(_: &UnixStream, _: &Shared, _: bool) -> Result<Value> {
     bail!("Use Agent control in Orbit.")
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(in crate::dockless) fn change_from_droppy(
     _: &UnixStream,
     _: &Shared,
@@ -1034,7 +1040,7 @@ pub(in crate::dockless) fn desktop_dashboard(st: &State) -> Value {
         "revision":desktop_revision(st),"history":audit::display(),
         "scopes":LABELS,"inputSupported":st.capable
     });
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     if let Some(saved) = &st.manager.saved {
         projection["nativeSaved"] = json!(saved);
         if !saved.is_empty() {
@@ -1047,6 +1053,13 @@ pub(in crate::dockless) fn desktop_dashboard(st: &State) -> Value {
                 .get(&(a["id"].as_u64().unwrap_or_default() as Id))
             {
                 a["native"] = json!(host.key);
+                #[cfg(windows)]
+                if let Some(name)=host.key.split_once('|').and_then(|(path,_)|std::path::Path::new(path).file_stem()).and_then(|s|s.to_str()){
+                    a["name"]=json!(match name.to_ascii_lowercase().as_str(){
+                        "claude"|"claude desktop"=>"Claude","codex"|"codex-app"=>"Codex",_=>"ZCode"
+                    });
+                    a["trusted"]=json!(true);
+                }
             }
         }
     }
@@ -1058,7 +1071,7 @@ pub(in crate::dockless) fn desktop_dashboard(st: &State) -> Value {
 fn desktop_revision(st: &State) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     {
         hash.update(st.desktop_token.as_bytes());
         hash.update(serde_json::to_vec(&st.manager.saved).unwrap_or_default());
@@ -1084,7 +1097,7 @@ pub(in crate::dockless) fn desktop_action(st: &mut State, cmd: &Value) -> Result
     st.sweep();
     match cmd["action"].as_str() {
         Some("stop_agents") => emergency(st),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         Some("session_access" | "session_input") => linux_access(st, cmd),
         Some("give_control") => {
             ensure!(
@@ -1112,7 +1125,7 @@ pub(in crate::dockless) fn desktop_action(st: &mut State, cmd: &Value) -> Result
 // The bridge's name is a display hint. Bind approval to this exact roster,
 // USB attachment, owner generation and agent instance. Saving requires an
 // explicit desktop choice and a second check of the originating executable.
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn linux_access(st: &mut State, cmd: &Value) -> Result<()> {
     ensure!(
         st.background
@@ -1190,7 +1203,7 @@ fn linux_access(st: &mut State, cmd: &Value) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn change_native(st: &mut State, key: &str, value: Option<(u32, bool)>) -> Result<()> {
     let mut saved = st
         .manager
@@ -1218,7 +1231,7 @@ fn change_native(st: &mut State, key: &str, value: Option<(u32, bool)>) -> Resul
     st.sweep();
     Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(in crate::dockless) fn forget_native(st: &mut State, cmd: &Value) -> Result<()> {
     ensure!(
         st.background
@@ -1230,7 +1243,7 @@ pub(in crate::dockless) fn forget_native(st: &mut State, cmd: &Value) -> Result<
     );
     change_native(st, cmd["native"].as_str().context("Missing profile")?, None)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(in crate::dockless) fn pause(s: &Shared, st: &mut State, cmd: &Value) -> Result<()> {
     ensure!(
         st.background

@@ -141,6 +141,19 @@ impl State {
     }
     fn avatar(&self, ui: &Ui, r: Rect, name: &str) {
         let name = name.to_ascii_lowercase();
+        if name == "claude" {
+            let size = r.width().min(r.height());
+            let painter = ui.painter();
+            painter.rect_filled(r, (size * 0.23) as u8, Color32::from_rgb(188, 78, 42));
+            for i in 0..12 {
+                let ray = Vec2::angled(i as f32 * std::f32::consts::TAU / 12.0);
+                painter.line_segment(
+                    [r.center() + ray * size * 0.12, r.center() + ray * size * 0.36],
+                    Stroke::new(size * 0.056, Color32::WHITE),
+                );
+            }
+            return;
+        }
         let t = if name.contains("chatgpt") || name.contains("codex") {
             &self.chat
         } else if name.contains("glm") || name.contains("zode") || name.contains("zcode") {
@@ -586,19 +599,19 @@ impl App {
                             JADE,
                             false,
                         );
-                        let shift=if cfg!(target_os="macos"){if self.browser.mount.is_some(){492.}else{448.}}else{273.};
+                        let shift=if cfg!(any(windows,target_os="macos")){if self.browser.mount.is_some(){492.}else{448.}}else{273.};
                         if button(ui,bx(body.right()-shift,body.top(),119.,34.),"recovery","archive-restore","Recovery",Paint::Soft,!self.bench.transferring())
                             && let Some(token)=self.bench.homebrew_token(){self.eclipse.recovery.begin(ui.ctx(),token);}
-                        #[cfg(target_os="macos")]
+                        #[cfg(any(windows,target_os="macos"))]
                         {
                             let ready=!self.browser.mounting && !self.bench.transferring() && !self.browser.busy;
                             let x=body.right()-140.;
                             if let Some(volume)=&self.browser.mount{
-                                if button(ui,bx(x-220.,body.top(),122.,34.),"finder-open","folder-open","Finder",Paint::Soft,ready)
+                                if button(ui,bx(x-220.,body.top(),122.,34.),"finder-open","folder-open",crate::mount::MANAGER,Paint::Soft,ready)
                                     && let Err(e)=volume.show(){self.eclipse.say(&e.to_string());}
                                 if button(ui,bx(x-91.,body.top(),91.,34.),"finder-eject","arrow-up-from-line","Eject",Paint::Soft,ready){self.eject_mount();}
                             }else if button(ui,bx(x-175.,body.top(),175.,34.),"finder-mount","folder-open",
-                                if self.browser.mounting{"Working…"}else{"Mount in Finder"},Paint::Soft,ready){
+                                if self.browser.mounting{"Working…"}else if cfg!(windows){"Mount in Explorer"}else{"Mount in Finder"},Paint::Soft,ready){
                                 self.mount_paired();
                             }
                         }

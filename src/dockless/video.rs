@@ -42,6 +42,9 @@ impl Drop for Decoder {
         let _ = self.child.wait();
     }
 }
+#[cfg(windows)]
+pub(super) fn ffmpeg()->Result<&'static str>{Ok("ffmpeg.exe")}
+#[cfg(unix)]
 pub(super) fn ffmpeg() -> Result<&'static str> {
     use std::os::unix::fs::PermissionsExt;
     [

@@ -670,7 +670,7 @@ impl App {
             }
         }
         Sheet::Stop=>{
-            #[cfg(target_os="linux")]
+            #[cfg(any(windows,target_os="linux"))]
             ui.label("This releases controller input, clears the queue and revokes session and saved permissions.");
             #[cfg(target_os="macos")]
             ui.label("This releases controller input, clears the queue and forgets saved access for all AI apps. You’ll need to approve them again.");
@@ -680,11 +680,11 @@ impl App {
             });
         }
         Sheet::Access=>{
-            #[cfg(target_os="linux")]
+            #[cfg(any(windows,target_os="linux"))]
             ui.label("Connect the USB receiver and start an MCP client. Check the client ID in Agents before approving access. Eligible native apps can be remembered by executable fingerprint.");
             #[cfg(target_os="macos")]
             ui.label("Use the Orbit menu bar item to manage each verified app’s saved access. Full access includes screen, audio, recordings and extended microSD writes.");
-            #[cfg(target_os="linux")]
+            #[cfg(any(windows,target_os="linux"))]
             ui.label("Only one owner can send input. USB input must be enabled separately.");
             #[cfg(target_os="macos")]
             ui.label("Only one owner can send input. On a handoff the next owner must request control before automatic input starts.");

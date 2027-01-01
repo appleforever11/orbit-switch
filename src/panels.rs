@@ -280,7 +280,7 @@ impl App {
                     if cfg!(target_os = "macos") {
                         "macOS"
                     } else {
-                        "Linux"
+                        if cfg!(windows){"Windows 11 • Desktop preview"}else{"Linux"}
                     }
                 ),
             );
@@ -603,9 +603,9 @@ impl App {
             });
             return;
         }
-        #[cfg(target_os="macos")]
+        #[cfg(any(windows,target_os="macos"))]
         if !self.browser.mounting && self.browser.mount.is_none() && self.bench.homebrew_token().is_some(){
-            if ui.add_enabled(!self.bench.transferring()&&!self.browser.busy,egui::Button::new("Mount paired microSD in Finder")).on_hover_text(mount::EXPLANATION).clicked(){self.mount_paired();}
+            if ui.add_enabled(!self.bench.transferring()&&!self.browser.busy,egui::Button::new(format!("Mount paired microSD in {}",mount::MANAGER))).on_hover_text(mount::EXPLANATION).clicked(){self.mount_paired();}
             if !self.browser.mount_error.is_empty(){note(ui,self.browser.mount_error.clone());}
             return;
         }
@@ -661,7 +661,7 @@ impl App {
             {
                 note(
                     ui,
-                    "Finder mount failed. Retry mounting or continue managing apps over USB.",
+                    "Mount failed. Retry mounting or continue managing apps over USB.",
                 );
                 return;
             }

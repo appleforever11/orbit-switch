@@ -76,7 +76,7 @@ fn known_location(path: &std::path::Path, apps: &std::path::Path) -> bool {
     };
     semver::Version::parse(version).is_ok()
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(super) fn interactive_host(_: u32, _: bool) -> Option<String> {
     None
 }

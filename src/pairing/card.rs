@@ -5,10 +5,11 @@ use mtp_rs::{NewObjectInfo, ObjectHandle, ObjectInfo, Storage};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 pub enum Card<'a> {
     Usb(&'a Storage),
     Reader(&'a Path),
@@ -44,6 +45,12 @@ impl Card<'_> {
             ensure!(part != "." && part != "..", "Invalid folder name");
             p.push(part);
             match fs::symlink_metadata(&p) {
+                #[cfg(windows)]
+                Ok(m) => ensure!(
+                    crate::platform::ordinary(&m),
+                    "Linked folders are not supported"
+                ),
+                #[cfg(unix)]
                 Ok(m) => ensure!(
                     !m.is_symlink()
                         && m.dev() == meta.dev()
@@ -177,6 +184,12 @@ impl Card<'_> {
             }
             Self::Reader(_) => {
                 if let Some(data) = data {
+                    #[cfg(windows)]
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(self.local(path)?)?;
+                    #[cfg(unix)]
                     let mut f = fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)

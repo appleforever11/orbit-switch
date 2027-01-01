@@ -167,7 +167,7 @@ impl App {
             ui,
             frame.right_top()
                 + vec2(
-                    if cfg!(target_os = "linux") && dash.is_object() {
+                    if cfg!(any(windows,target_os = "linux")) && dash.is_object() {
                         -159.
                     } else {
                         0.
@@ -255,7 +255,7 @@ impl App {
                         let sub = format!(
                             "{} · {}",
                             if verified {
-                                "Verified"
+                                if cfg!(windows){"Native host"}else{"Verified"}
                             } else if agent["native"].is_string() {
                                 "Native CLI"
                             } else {
@@ -406,7 +406,7 @@ impl App {
             DIM,
             false,
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         self.linux_permissions(ui, frame, l, base, status, &agents);
         #[cfg(target_os = "macos")]
         if button(
@@ -425,7 +425,7 @@ impl App {
         } else {
             "Receiver tools"
         };
-        let button_w = if cfg!(target_os = "linux") && connected {
+        let button_w = if cfg!(any(windows,target_os = "linux")) && connected {
             104.
         } else if connected {
             123.
@@ -450,7 +450,7 @@ impl App {
 
 // Keep edits in memory only. A permission draft never follows a replacement
 // process, attachment, reconnected receiver or different control owner.
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 #[derive(Clone, Default)]
 struct SessionEditor {
     id: u64,
@@ -459,7 +459,7 @@ struct SessionEditor {
     revision: String,
     remember: bool,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 impl SessionEditor {
     fn from_agent(agent: &Value, dash: &Value) -> Self {
         Self {
@@ -471,7 +471,7 @@ impl SessionEditor {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 impl App {
     fn linux_permissions(
         &mut self,

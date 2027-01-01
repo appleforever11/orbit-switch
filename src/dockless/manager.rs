@@ -2,11 +2,17 @@ use super::*;
 use agent::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    os::fd::AsRawFd,
+
 };
+#[cfg(unix)] use std::os::fd::AsRawFd;
 mod audit;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
+#[cfg_attr(windows,path="manager/windows.rs")]
 pub(crate) mod linux;
+#[cfg(unix)]
+fn alive(id:Id)->bool{unsafe{kill(id as i32,0)==0}}
+#[cfg(windows)]
+fn alive(id:Id)->bool{linux::alive(id)}
 pub(crate) mod service;
 const LEASE: u64 = 90;
 type Id = u32;
@@ -23,9 +29,9 @@ pub(super) struct Manager {
     local: Option<(u64, Instant)>,
     pub(super) copy_bytes: Option<(u64, u64)>,
     clients: BTreeMap<Id, Client>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     native: BTreeMap<Id, linux::Host>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     saved: Option<linux::Saved>,
     owner: Option<Id>,
     // Only a receiver-verified profile may populate this set. Session grants
@@ -45,12 +51,13 @@ pub(super) struct Manager {
     until: Option<Instant>,
     generation: u64,
 }
+#[cfg(unix)]
 unsafe extern "C" {
     #[cfg(target_os = "macos")]
     fn getsockopt(fd: i32, level: i32, opt: i32, value: *mut i32, len: *mut u32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 use linux::bridge as pid;
 #[cfg(target_os = "macos")]
 fn pid(peer: &UnixStream) -> Result<Id> {
@@ -242,7 +249,7 @@ impl State {
     }
     pub(super) fn sweep(&mut self) {
         self.expire_local();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         {
             let invalid = self
                 .manager
@@ -268,13 +275,13 @@ impl State {
         let active = m.busy.as_ref().map(|p| p.0);
         m.clients.retain(|&i, c| {
             let keep = Some(i) == active
-                || (c.seen.elapsed().as_secs() < 600 && unsafe { kill(i as i32, 0) } == 0);
+                || (c.seen.elapsed().as_secs() < 600 && alive(i));
             if !keep {
                 self.access.remove_baseline(i);
             }
             keep
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         m.native.retain(|id, _| m.clients.contains_key(id));
         m.auto_input_sessions
             .retain(|id| m.clients.contains_key(id));
@@ -334,6 +341,8 @@ fn kind(op: &str, v: &Value) -> Result<(u32, bool, bool)> {
             false,
         ),
         "capture_profile" => (VIEW | CONFIG, true, false),
+        #[cfg(windows)]
+        "check_ultrahand" => (LIST|GET,false,true),
         "list_directory" => (LIST, false, true),
         "download_file" => (GET, false, true),
         "upload_file" | "create_directory" => (PUT, true, true),
@@ -390,7 +399,7 @@ fn dispatch_inner(id: Id, s: &Shared, mut v: Value) -> Result<Vec<u8>> {
     let op = text(&v, "op")?;
     let token = text(&v, "instance").context("Restart your MCP client with Orbit 1.2.1")?;
     let name = text(&v, "client")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     let native = if !s.data.lock().unwrap().manager.clients.contains_key(&id) {
         linux::Host::identify(id)
     } else {
@@ -414,7 +423,7 @@ fn dispatch_inner(id: Id, s: &Shared, mut v: Value) -> Result<Vec<u8>> {
     ensure!(c.nonce == token, "Client session changed");
     c.seen = Instant::now();
     if new_client {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         if let Some(host) = native.filter(|host| host.valid(id)) {
             st.manager.native.insert(id, host);
         }
@@ -426,7 +435,7 @@ fn dispatch_inner(id: Id, s: &Shared, mut v: Value) -> Result<Vec<u8>> {
     match op {
         "status" => {
             return encode(
-                json!({"video_source":if st.wifi_host.is_some(){"Wi-Fi"}else{"USB-C"},"receiver":if !st.background{"panel"}else if cfg!(target_os="linux"){"background"}else{"menu bar"},"connected":st.connected,"fresh":st.fresh(),"armed":st.armed&&mine&&mask&VIEW!=0&&st.fresh(),"input_paused":st.armed&&mine&&mask&VIEW!=0&&!st.fresh(),"controller_build":st.capable,"version":env!("CARGO_PKG_VERSION"),"permissions":LABELS.iter().filter(|(b,_)|mask&b!=0).map(|(_,l)|l).collect::<Vec<_>>(),"control":st.manager.summary(id)}),
+                json!({"video_source":if st.wifi_host.is_some(){"Wi-Fi"}else{"USB-C"},"receiver":if !st.background{"panel"}else if cfg!(any(windows,target_os="linux")){"background"}else{"menu bar"},"connected":st.connected,"fresh":st.fresh(),"armed":st.armed&&mine&&mask&VIEW!=0&&st.fresh(),"input_paused":st.armed&&mine&&mask&VIEW!=0&&!st.fresh(),"controller_build":st.capable,"version":env!("CARGO_PKG_VERSION"),"permissions":LABELS.iter().filter(|(b,_)|mask&b!=0).map(|(_,l)|l).collect::<Vec<_>>(),"control":st.manager.summary(id)}),
             );
         }
         "control_status" | "list_agents" => return encode(st.manager.summary(id)),

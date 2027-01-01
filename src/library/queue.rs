@@ -333,3 +333,14 @@ mod tests {
         Ok(())
     }
 }
+#[cfg(windows)]
+fn fat32(path:&Path)->bool{
+ use std::os::windows::ffi::OsStrExt;
+ use windows_sys::Win32::Storage::FileSystem::*;
+ let path:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+ let mut root=[0;512];let mut name=[0;32];
+ unsafe{
+ if GetVolumePathNameW(path.as_ptr(),root.as_mut_ptr(),512)==0||GetVolumeInformationW(root.as_ptr(),std::ptr::null_mut(),0,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),name.as_mut_ptr(),32)==0{return true}
+ }
+ String::from_utf16_lossy(&name).starts_with("FAT")
+}

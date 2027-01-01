@@ -14,7 +14,7 @@ pub(super) fn verify(stream: &UnixStream, receiver: bool) -> Result<()> {
     );
     Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(super) fn verify(stream: &UnixStream, receiver: bool) -> Result<()> {
     use manager::linux::{Role, peer};
     peer(
@@ -71,7 +71,7 @@ fn reply(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
         if cmd["op"] == "_desktop_status" {
             return Ok(serde_json::to_vec(&snapshot(&st))?);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         if cmd["op"] == "_desktop_agents" && cmd["action"] == "forget_native" {
             let mut st = st;
             manager::service::forget_native(&mut st, cmd)?;
@@ -79,7 +79,7 @@ fn reply(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
                 &st,
             ))?);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         if cmd["op"] == "_desktop_agents" && cmd["action"] == "pause_receiver" {
             // Pausing must work while the receiver is waiting for USB as well.
             let mut st = st;
@@ -174,7 +174,7 @@ fn preview(peer: &mut UnixStream, s: &Shared, cmd: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn open(token: &str, op: &str, mut args: Value) -> Result<UnixStream> {
+pub(in crate::dockless) fn open(token: &str, op: &str, mut args: Value) -> Result<UnixStream> {
     let mut sock = UnixStream::connect(manager::service::root().join("agent.sock"))?;
     sock.set_write_timeout(Some(Duration::from_secs(2)))?;
     sock.set_read_timeout(Some(Duration::from_secs(match op {
@@ -257,7 +257,7 @@ struct LocalRequest {
 }
 fn agent_action(action: &str) -> bool {
     matches!(action, "give_control" | "stop_agents")
-        || cfg!(target_os = "linux")
+        || cfg!(any(windows,target_os = "linux"))
             && matches!(
                 action,
                 "session_access" | "session_input" | "forget_native" | "pause_receiver"
@@ -276,7 +276,7 @@ fn action_notice(action: &str) -> &'static str {
         "capture_profile" => "Video profile requested",
         "configure" => "Capture settings applied",
         "give_control" => "Control handed off",
-        "stop_agents" if cfg!(target_os = "linux") => "Agent access revoked and input disabled",
+        "stop_agents" if cfg!(any(windows,target_os = "linux")) => "Agent access revoked and input disabled",
         "stop_agents" => "Agents stopped and saved access forgotten",
         "session_access" => "Session permissions updated",
         "session_input" => "Controller input updated",
@@ -513,7 +513,7 @@ impl Client {
         }
         if action != "show_captures"
             && !matches!(action.as_str(), "video_source" | "stream_settings")
-            && !(cfg!(target_os = "linux")
+            && !(cfg!(any(windows,target_os = "linux"))
                 && matches!(action.as_str(), "pause_receiver" | "forget_native")
                 && self.status.is_object())
             && (!self.connected() || self.attachment.is_empty())
@@ -732,7 +732,7 @@ impl Client {
             }
             #[cfg(target_os = "macos")]
             ui.small("Manage permissions or stop agents in the Orbit menu or Droppy.");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows,target_os = "linux"))]
             ui.small("Use Agents in Eclipse to manage access and input.");
         });
         crate::orbit_mcp::setup(ui);

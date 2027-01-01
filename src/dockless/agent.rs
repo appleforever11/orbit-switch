@@ -92,9 +92,15 @@ fn home() -> Result<PathBuf> {
 pub(super) fn folder(name: &str) -> Result<PathBuf> {
     let p = home()?.join(name);
     if !p.try_exists()? {
+        #[cfg(windows)]
+        std::fs::create_dir(&p)?;
+        #[cfg(unix)]
         std::fs::DirBuilder::new().mode(0o700).create(&p)?;
     }
     let m = p.symlink_metadata()?;
+    #[cfg(windows)]
+    ensure!(m.is_dir()&&crate::platform::ordinary(&m),"Unexpected Orbit folder");
+    #[cfg(unix)]
     ensure!(
         m.is_dir() && m.mode() & 0o077 == 0 && m.uid() == home()?.metadata()?.uid(),
         "Private directory required"
@@ -108,6 +114,8 @@ pub(super) fn prepare() -> Result<()> {
     Ok(())
 }
 fn local(dir: &str, name: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    ensure!(crate::platform::filename(name),"Choose a regular Windows filename");
     ensure!(
         name.len() < 240
             && !name.is_empty()
@@ -167,7 +175,7 @@ fn recognize(img: &image::RgbImage) -> Result<Value> {
     unsafe { orbit_release_text(ptr) };
     Ok(result?)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn recognize(img: &image::RgbImage) -> Result<Value> {
     let (w, h) = img.dimensions();
     ensure!(
@@ -175,6 +183,16 @@ fn recognize(img: &image::RgbImage) -> Result<Value> {
         "Invalid screen dimensions"
     );
     let input = jpeg(img)?;
+    #[cfg(windows)]
+    let mut command = {
+        let dir=std::env::current_exe()?.parent().context("Missing Orbit folder")?.join("OCR");
+        let mut exe=dir.join("tesseract.exe");
+        if !exe.is_file(){exe=PathBuf::from(std::env::var_os("ProgramFiles").context("Program Files unavailable")?).join("Tesseract-OCR/tesseract.exe")}
+        let mut command=std::process::Command::new(&exe);
+        command.env("TESSDATA_PREFIX",exe.parent().unwrap().join("tessdata"));
+        command
+    };
+    #[cfg(unix)]
     let mut command = std::process::Command::new("tesseract");
     command
         .env("OMP_THREAD_LIMIT", "1")
@@ -191,7 +209,7 @@ fn recognize(img: &image::RgbImage) -> Result<Value> {
 
 // Tesseract emits individual words. Group them by page, block, paragraph and
 // line so find_text works for multiword labels just like the Vision backend.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(windows,target_os = "linux", test))]
 fn parse_tesseract(input: &str, width: u32, height: u32) -> Result<Value> {
     struct Line {
         key: [u32; 4],
@@ -422,6 +440,8 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
         .try_lock()
         .map_err(|_| anyhow::anyhow!("File operation in progress"))?;
     let bits = match op {
+        #[cfg(windows)]
+        "check_ultrahand" => LIST|GET,
         "list_directory" => LIST,
         "download_file" => GET,
         "upload_file" | "create_directory" => PUT,
@@ -438,7 +458,7 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
             st.access.mask & v["_mask"].as_u64().unwrap_or(0) as u32 & EXTENDED != 0,
         )
     };
-    let path = arg(v, "path")?;
+    let path = if op=="check_ultrahand"{"/"}else{arg(v,"path")?};
     let mut d = match (id, wireless) {
         (None, Some((ip, key))) => drive::Drive::wireless(ip, key, true)?,
         (Some(id), None) => drive::Drive::open_for(
@@ -459,6 +479,17 @@ fn file(s: &Shared, ep: u64, op: &str, v: &Value) -> Result<Value> {
     }
     d.authorize(extended, move || guard(&worker, ep, bits).is_ok());
     let result = match op {
+        #[cfg(windows)]
+        "check_ultrahand" => {
+            let report=crate::ultrahand::report(|relative,expected|{
+                let path=format!("/{relative}");
+                let size=d.file_size(&path).ok()?;
+                if size!=expected{return Some((size,String::new()))}
+                Some((size,d.checksum(&path).ok()?.iter().map(|b|format!("{b:02x}")).collect()))
+            });
+            guard(s,ep,bits)?;
+            json!({"report":report})
+        }
         "list_directory" => {
             let offset = number(v, "offset", 0, 0, 1000000)? as usize;
             let rows = d.list(path)?;

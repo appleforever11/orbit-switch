@@ -1,12 +1,10 @@
 use super::*;
 use anyhow::bail;
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-};
+use std::{fs, io::Write};
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 pub const APP: &str = "/switch/OrbitStorage";
 pub const NRO: &str = "/switch/OrbitStorage/OrbitStorage.nro";
 pub const TICKET: &str = "/switch/OrbitStorage/Pairing.bin";
@@ -34,6 +32,12 @@ fn private_dir(home: &Path) -> Result<PathBuf> {
     let dir = home.join(".orbit-usb");
     if is_present(&dir)? {
         let meta = fs::symlink_metadata(&dir)?;
+        #[cfg(windows)]
+        ensure!(
+            meta.is_dir() && crate::platform::ordinary(&meta),
+            "Unexpected Orbit data folder"
+        );
+        #[cfg(unix)]
         ensure!(
             meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
             "The Orbit folder is linked, shared for writing or owned by another account. Resolve this on this computer first."
@@ -41,6 +45,59 @@ fn private_dir(home: &Path) -> Result<PathBuf> {
     }
     Ok(dir)
 }
+#[cfg(windows)]
+pub(super) fn import_key(file: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(file)?;
+    ensure!(
+        m.is_file() && crate::platform::ordinary(&m) && m.len() == 32,
+        "Choose your existing 32-byte orbit-drive.key file"
+    );
+    let key = fs::read(file)?;
+    ensure!(
+        key.len() == 32 && key.iter().any(|&b| b != 0),
+        "Invalid pairing key"
+    );
+    let dir = private_dir(&crate::platform::home()?)?;
+    fs::create_dir_all(&dir)?;
+    let record = dir.join(HOST_ID);
+    let local = dir.join(HOST_KEY);
+    ensure!(
+        !is_present(&local)? && !is_present(&record)?,
+        "This account already has an Orbit pairing. Nothing was replaced."
+    );
+    let id = hash(&key);
+    create_private(&record, &id)?;
+    if let Err(e) = create_private(&local, &key) {
+        remove_private(&record, &id)?;
+        return Err(e);
+    }
+    ensure!(
+        saved_key()?.as_slice() == key.as_slice(),
+        "Import verification failed"
+    );
+    Ok(())
+}
+#[cfg(windows)]
+pub(super) fn saved_key() -> Result<[u8; 32]> {
+    let home = crate::platform::home()?;
+    let dir = private_dir(&home)?;
+    let id = secret_file(&dir.join(HOST_ID))?;
+    owned_key(&home, &id)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid pairing"))
+}
+#[cfg(windows)]
+fn secret_file(path: &Path) -> Result<Vec<u8>> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        crate::platform::ordinary(&m) && m.is_file() && m.len() <= 65536,
+        "Invalid local pairing file"
+    );
+    let data = crate::platform::protect(&fs::read(path)?, false)?;
+    ensure!(data.len() == 32, "Invalid local pairing length");
+    Ok(data)
+}
+#[cfg(unix)]
 fn secret_file(path: &Path) -> Result<Vec<u8>> {
     let m = fs::symlink_metadata(path)?;
     ensure!(
@@ -56,13 +113,25 @@ fn secret_file(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 fn create_private(path: &Path, data: &[u8]) -> Result<()> {
+    #[cfg(windows)]
+    let protected = crate::platform::protect(data, true)?;
+    #[cfg(windows)]
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    #[cfg(unix)]
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    let result = f.write_all(data).and_then(|_| f.sync_all());
+    #[cfg(windows)]
+    let bytes = protected.as_slice();
+    #[cfg(unix)]
+    let bytes = data;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
     if let Err(e) = result {
         let _ = fs::remove_file(path);
         return Err(e.into());
@@ -87,7 +156,7 @@ pub fn hash(data: &[u8]) -> Vec<u8> {
 fn owned_key(home: &Path, id: &[u8]) -> Result<Vec<u8>> {
     let d = private_dir(home)?;
     ensure!(
-        secret_file(&d.join(HOST_ID)).context("No matching setup record on this Mac.")? == id,
+        secret_file(&d.join(HOST_ID)).context("No matching setup record on this computer.")? == id,
         "This card belongs to another pairing. Return to its original computer."
     );
     let key = secret_file(&d.join(HOST_KEY))?;
@@ -142,11 +211,14 @@ async fn review(c: &Card<'_>, home: &Path, marker: &str) -> Result<Report> {
     );
     c.folder("/kaihen").await?;
     c.folder(PLUGINS).await?;
-    let entries=c.list(PLUGINS).await?;
-    let blocked=entries.iter().any(|e|{
-        let retired = !e.directory && matches!(e.name.to_ascii_lowercase().as_str(),
-            "orbitcombo.finished"|"orbitusb2.finished"|"sys-haze.orbit-paused");
-        !retired && (conflict(&e.name)||e.name.eq_ignore_ascii_case("OrbitDrive"))
+    let entries = c.list(PLUGINS).await?;
+    let blocked = entries.iter().any(|e| {
+        let retired = !e.directory
+            && matches!(
+                e.name.to_ascii_lowercase().as_str(),
+                "orbitcombo.finished" | "orbitusb2.finished" | "sys-haze.orbit-paused"
+            );
+        !retired && (conflict(&e.name) || e.name.eq_ignore_ascii_case("OrbitDrive"))
     });
     let mut plugins: Vec<_> = entries.into_iter().map(|e| e.name).collect();
     plugins.sort();
@@ -234,6 +306,9 @@ async fn review(c: &Card<'_>, home: &Path, marker: &str) -> Result<Report> {
 async fn prepare(c: &Card<'_>, home: &Path) -> Result<()> {
     let dir = private_dir(home)?;
     if !is_present(&dir)? {
+        #[cfg(windows)]
+        fs::create_dir(&dir)?;
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
     }
     let mut key = [0u8; 32];

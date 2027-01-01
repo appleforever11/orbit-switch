@@ -60,3 +60,25 @@ mod tests {
         assert_eq!(r.matches("Matches 2.7.0").count(), 3);
     }
 }
+#[cfg(windows)]
+pub fn local_report(root: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    report(|name, n| {
+        let mut p = root.to_path_buf();
+        for component in name.split('/') {
+            p.push(component);
+            if !crate::platform::ordinary(&p.symlink_metadata().ok()?) {
+                return None;
+            }
+        }
+        let f = std::fs::File::open(p).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len != n {
+            return Some((len, String::new()));
+        }
+        let mut h = Sha256::new();
+        std::io::copy(&mut f.take(n + 1), &mut h).ok()?;
+        Some((n, format!("{:x}", h.finalize())))
+    })
+}

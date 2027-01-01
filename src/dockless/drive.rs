@@ -12,7 +12,9 @@ const SIZE: usize = 262144;
 const DATA: usize = 2048;
 const CHUNK: usize = SIZE - DATA;
 #[cfg(windows)]
-pub fn key() -> Result<[u8; 32]> { crate::pairing_key() }
+pub fn key() -> Result<[u8; 32]> {
+    crate::pairing_key()
+}
 #[cfg(unix)]
 pub fn key() -> Result<[u8; 32]> {
     let p = PathBuf::from(std::env::var_os("HOME").context("Missing home")?)
@@ -119,7 +121,6 @@ pub struct Drive {
     seq: u32,
     key: [u8; 32],
     extended: bool,
-    #[cfg(unix)]
     pacing: Option<std::sync::Weak<super::Inner>>,
     pub progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     check: Option<Box<dyn Fn() -> bool + Send>>,
@@ -137,7 +138,6 @@ impl Drive {
             extended: false,
             verified_service: false,
             hints: super::names::location(),
-            #[cfg(unix)]
             pacing: None,
             progress: None,
             check: None,
@@ -148,7 +148,6 @@ impl Drive {
         self.extended = extended;
         self.check = Some(Box::new(check));
     }
-    #[cfg(unix)]
     pub(super) fn pace(&mut self, s: &super::Shared) {
         self.verified_service = matches!(s.data.lock().unwrap().service_revision, 6 | 0x108);
         self.pacing = Some(std::sync::Arc::downgrade(s));
@@ -219,7 +218,6 @@ impl Drive {
             extended: false,
             verified_service: false,
             hints: super::names::location(),
-            #[cfg(unix)]
             pacing: None,
             check: None,
             progress: None,
@@ -363,7 +361,6 @@ impl Drive {
         );
         // Pace only bulk data on a congested wireless session. Recheck the
         // operation's lease after waiting and before constructing the request.
-        #[cfg(unix)]
         if matches!(op, 2 | 3)
             && let Some(shared) = self.pacing.as_ref().and_then(|w| w.upgrade())
         {

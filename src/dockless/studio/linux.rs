@@ -3,7 +3,7 @@
 //! reader or wall-clock timestamps (replay exports run faster than real time).
 use super::*;
 use std::{
-    os::fd::OwnedFd,
+
     process::{Child, Command, Stdio},
     sync::{atomic::AtomicI64, mpsc::Receiver},
 };
@@ -143,7 +143,10 @@ impl Drop for Process {
 pub(super) struct Encoder {
     path: PathBuf,
     temp: NamedTempFile,
+    #[cfg(unix)]
     input: UnixStream,
+    #[cfg(windows)]
+    input: std::process::ChildStdin,
     process: Process,
     dims: (u32, u32),
     frame_us: i64,
@@ -181,7 +184,9 @@ impl Encoder {
             "Install FFmpeg with libx264 and AAC encoders to record"
         );
         let temp = NamedTempFile::new_in(path.parent().context("Invalid capture folder")?)?;
+        #[cfg(unix)]
         let (mut input, reader) = UnixStream::pair()?;
+        #[cfg(unix)]
         input.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut cmd = Command::new(exe);
         cmd.args([
@@ -234,16 +239,23 @@ impl Encoder {
         } else {
             cmd.arg("-an");
         }
-        let process = Process(
+        #[cfg(windows)]
+        cmd.stdin(Stdio::piped());
+        #[cfg(unix)]
+        cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(reader)));
+        #[allow(unused_mut)]
+        let mut process = Process(
             cmd.args(["-y", "-f", "mp4", "-movflags", "+faststart"])
                 .arg(temp.path())
-                .stdin(Stdio::from(OwnedFd::from(reader)))
+
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .context("Could not start FFmpeg")?,
         );
         drop(cmd);
+        #[cfg(windows)]
+        let mut input=process.0.stdin.take().context("Encoder pipe unavailable")?;
         let dims = (w as u32, h as u32);
         input.write_all(&tracks(dims.0, dims.1, fps as u32, audio))?;
         Ok(Self {

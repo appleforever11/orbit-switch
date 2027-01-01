@@ -2888,8 +2888,10 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "tokio",
+ "uds_windows",
  "ureq",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
  "zip",
 ]

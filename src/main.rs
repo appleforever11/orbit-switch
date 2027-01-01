@@ -1,3 +1,17 @@
+#![cfg_attr(windows,windows_subsystem="windows")]
+#[cfg(windows)]
+#[path="win/platform.rs"]
+mod platform;
+#[cfg(windows)]
+fn pairing_key()->anyhow::Result<[u8;32]>{
+    if let Some(k)=TEMPORARY_PAIRING.get(){return Ok(*k)}
+    pairing::saved_key()
+}
+#[cfg(windows)]
+static TEMPORARY_PAIRING:std::sync::OnceLock<[u8;32]>=std::sync::OnceLock::new();
+#[cfg(windows)]
+#[path="win/ultrahand.rs"]
+mod ultrahand;
 mod bench;
 mod colors;
 mod companion;
@@ -736,7 +750,7 @@ impl App {
             }));
         }
     }
-    #[cfg(target_os="macos")]
+    #[cfg(any(windows,target_os="macos"))]
     fn mount_paired(&mut self){
         if self.bench.transferring() || self.browser.busy{return;}
         if let Some(token)=self.bench.homebrew_token(){
@@ -1688,7 +1702,7 @@ impl eframe::App for App {
                     .poll_receiver(ctx, self.panel == Some(Panel::Bench));
             }
             self.sync_homebrew_usb();
-            #[cfg(target_os="macos")]
+            #[cfg(any(windows,target_os="macos"))]
             if let Some(volume)=&self.browser.mount
                 && let Source::Orbit(token)=&volume.drive.source
                 && let Some(now)=self.bench.eclipse_status()["token"].as_str()
@@ -1766,7 +1780,38 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    {
+        let home=platform::home().expect("Windows user profile");
+        // Set before any worker or graphics/runtime threads start.
+        unsafe {std::env::set_var("HOME",&home);std::env::set_var("XDG_CONFIG_HOME",&home);}
+        if std::env::args().nth(1).as_deref()==Some("--check-media"){
+            if let Err(e)=dockless::verify_media(){eprintln!("{e:#}");std::process::exit(1)}
+            return Ok(())
+        }
+        if std::env::args().nth(1).as_deref()==Some("--check-explorer"){
+            if let Err(e)=mount::verify_explorer(){eprintln!("{e:#}");std::process::exit(1)}
+            return Ok(())
+        }
+        if std::env::args().nth(1).as_deref()==Some("--check-desktop"){
+            if let Err(e)=dockless::desktop_check(){eprintln!("{e:#}");std::process::exit(1)}
+            return Ok(())
+        }
+        if std::env::args().nth(1).as_deref()==Some("--check-setup"){
+            if let Err(e)=pairing::check_fixture(){eprintln!("{e:#}");std::process::exit(1)}
+            println!("Setup and rollback OK");
+            return Ok(())
+        }
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--background-agent")) {
+        #[cfg(windows)]
+        if std::env::args().nth(2).as_deref()==Some("--pair-once"){
+            let Some(file)=std::env::args_os().nth(3)else{return Ok(())};
+            let Ok(data)=std::fs::read(file)else{return Ok(())};
+            let Ok(k)=<[u8;32]>::try_from(data)else{return Ok(())};
+            if k==[0;32]{return Ok(())}
+            let _=TEMPORARY_PAIRING.set(k);
+        }
         dockless::background();
         return Ok(());
     }
@@ -1813,7 +1858,7 @@ fn main() -> eframe::Result {
     // Background restarts must not transfer activation away from another
     // application. The Dock and Open Orbit still reveal this same window.
     // Preserve the ordinary GUI argument list for the receiver's role check.
-    let background = cfg!(target_os = "macos")
+    let background = cfg!(any(windows,target_os = "macos"))
         && std::env::var_os("ORBIT_START_HIDDEN").as_deref() == Some(std::ffi::OsStr::new("1"));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/Orbit-192.png"))
         .expect("bundled app icon");
@@ -1826,7 +1871,7 @@ fn main() -> eframe::Result {
             }) as eframe::EventLoopBuilderHook
         }),
         viewport: ViewportBuilder::default()
-            .with_active(!background)
+            .with_active(!background).with_visible(!(cfg!(windows) && background))
             .with_transparent(cfg!(target_os = "macos"))
             .with_app_id("orbit-switch")
             .with_icon(icon)

@@ -1,4 +1,4 @@
-Orbit Files for Windows 11 x64 | Ultrahand troubleshooting handoff
+Orbit Desktop for Windows 11 x64 | Ultrahand troubleshooting handoff
 Switch 2 with kaiHEN only • Reference package: Ultrahand 2.7.0 sdout-ounce
 
 I built this preview so we can check your files before changing anything.
@@ -10,18 +10,19 @@ The Switch 2 file paths and fingerprints below do not apply to those consoles.
    blocks it, send the warning text and leave security settings in place.
 2. Start Orbit.exe. Pick ONE of the following ways to check your installation.
 
-   Without pairing: Choose "Check Ultrahand from card or folder…" and select
+   Without pairing: In Set up Switch 2 choose "Check Ultrahand from a folder…" and select
    the top level of an existing microSD copy containing switch and kaihen.
    A card already mounted in a reader also works. Selecting the downloaded
    package alone checks that package, not your installed files. If Windows
    offers to format or repair the card, cancel.
 
-   Already paired with Orbit 1.08: Disconnect other Orbit receivers. Choose
-   your own existing orbit-drive.key locally. Use Wi-Fi and the console's
+   Already paired with Orbit 1.08: Disconnect other Orbit receivers. Use
+   Set up Switch 2 to import your own key once if needed. Use Wi-Fi and the console's
    private IPv4 address, or USB-C if the file interface already uses WinUSB.
-   Click Connect, then Check Ultrahand. Disconnect when finished.
+   In Live Control, connect and ask Codex or Claude to call check_ultrahand
+   after approving Browse and Download. Copy the tool results and disconnect.
 
-3. Click Copy report. Paste it into the reply template below. The check only
+3. For the offline check click Copy report. Paste it into the reply template below. The check only
    reads the three files. Skip Test card and Upload during diagnosis.
    No pairing key, screenshot of the whole card or console dump is needed.
 

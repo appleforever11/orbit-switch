@@ -1,11 +1,14 @@
 use eframe::egui;
 mod card;
 mod setup;
+#[cfg(windows)]
+pub(crate) fn saved_key()->Result<[u8;32]>{setup::saved_key()}
 use anyhow::{Context, Result, ensure};
 use card::Card;
 use mtp_rs::MtpDevice;
 use serde_json::{Value, json};
 use setup::action;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
     path::{Path, PathBuf},
@@ -13,9 +16,15 @@ use std::{
 };
 
 async fn run(verb: &str, source: &str, token: &str) -> Result<Value> {
+    #[cfg(windows)]
+    let home=crate::platform::home()?;
+    #[cfg(unix)]
     let home = std::env::home_dir().context("Missing home folder")?;
     if source != "usb" {
         let root = Path::new(source);
+        #[cfg(windows)]
+        let marker=crate::platform::marker(root)?;
+        #[cfg(unix)]
         ensure!(
             root.parent().is_some_and(|p| p == Path::new("/Volumes")
                 || p.starts_with("/media")
@@ -25,6 +34,7 @@ async fn run(verb: &str, source: &str, token: &str) -> Result<Value> {
                 && root.metadata()?.dev() != root.parent().unwrap().metadata()?.dev(),
             "Select a mounted microSD volume at its root."
         );
+        #[cfg(unix)]
         let marker = format!("card:{}:{}", root.metadata()?.dev(), root.display());
         return action(&Card::Reader(root), &home, verb, token, &marker).await;
     }
@@ -96,6 +106,8 @@ pub(crate) struct Wizard {
     error: String,
     confirm: bool,
     inspect_only: bool,
+    #[cfg(windows)]
+    windows_note:String,
     job: Option<std::sync::mpsc::Receiver<Result<Value>>>,
 }
 impl Wizard {
@@ -122,6 +134,7 @@ impl Wizard {
         });
     }
     pub fn show(&mut self, ctx: &egui::Context, live: bool, busy: bool, status: &Value) -> bool {
+        #[cfg(windows)] let _ = status;
         use eframe::egui::*;
         if let Some(rx) = &self.job {
             match rx.try_recv() {
@@ -156,15 +169,30 @@ impl Wizard {
             u.separator();
             if self.job.is_some(){u.spinner();u.label("Checking files. Keep the card connected.");return;}
             if live {
+                #[cfg(unix)]
                 crate::eclipse::connection_check(u,status);
+                #[cfg(unix)]
                 u.label("Open Stream to check card writes or adjust playback. Use Files for transfers and Homebrew for installations.");
-                if u.button("Open Live Control").clicked(){go=true;}
+                if u.button(if cfg!(windows){"Open Files"}else{"Open Live Control"}).clicked(){go=true;}
             }else if busy{u.label("Finish the other transfer before starting setup.");}
             else{
                 if !self.report.is_object(){
                     u.strong("One app on your Switch 2");
                     u.label("Orbit includes video, audio, input and file transfer. You need a compatible kaiHEN installation and a microSD card.");
                     u.label("In hbmenu start USB file transfer using the bottom USB-C port. Or power off and mount the microSD in a card reader.");
+                }
+                #[cfg(windows)]
+                if !self.report.is_object(){
+                    u.collapsing("Already paired on another computer?",|u|{
+                        u.label("Choose your own orbit-drive.key to save it encrypted for this Windows account. This leaves the card and any existing pairing unchanged.");
+                        if u.button("Import and protect key…").clicked()&&let Some(file)=rfd::FileDialog::new().add_filter("Orbit key",&["key"]).pick_file(){
+                            self.windows_note=match setup::import_key(&file){Ok(())=>"Key saved. Open Live Control and connect.".into(),Err(e)=>e.to_string()};
+                        }
+                    });
+                    if u.button("Check Ultrahand from a folder…").clicked()&&let Some(root)=rfd::FileDialog::new().pick_folder(){
+                        self.windows_note=crate::ultrahand::local_report(&root);
+                    }
+                    if !self.windows_note.is_empty(){u.label(&self.windows_note);if u.button("Copy report").clicked(){u.ctx().copy_text(self.windows_note.clone())}}
                 }
                 if u.checkbox(&mut self.inspect_only,"Inspect an existing setup or backup without pairing").changed(){self.confirm=false;self.report=Value::Null;self.error.clear();}
                 let verb=if self.inspect_only{"inventory"}else{"scan"};
@@ -188,14 +216,14 @@ impl Wizard {
                         "removed"=>{u.label("Rollback verified. Finish cleanup on the original computer.");}
                         "fresh"=>{u.label("Orbit will copy one NRO and create a private pairing on this computer and card. Use a trusted network. The service allows video, audio, input, card browsing, writes and Homebrew updates over USB-C and paired Wi-Fi.");}
                         "ready"=>{u.label("Card verified. Close USB transfer or safely eject the card. Open Orbit from hbmenu. Press A to review, release, then press A again to install. Save your game and start kaiHEN normally when ready.");}
-                        "installed"=>{u.label("Installed on the card. Close MTP, start kaiHEN normally and check the picture in Live Control.");}
+                        "installed"=>{u.label("Installed on the card. Close MTP, start kaiHEN normally and check your connection.");}
                         "clean"=>{u.label("Cleanup verified.");}
                         _=>{u.label("Incomplete setup. Review the card and use the original computer for recovery.");}
                     }
                     if matches!(state,"ready"|"installed"){
                         u.strong("Connect after startup");
-                        u.label("Exit hbmenu file transfer. Use the bottom USB-C port or choose Wi-Fi → Find Switch on the same network.");
-                        if u.button("Check in Live Control").clicked(){go=true;}
+                        u.label(if cfg!(windows){"Exit hbmenu file transfer. Connect with WinUSB or enter the console IPv4 address for Wi-Fi."}else{"Exit hbmenu file transfer. Use the bottom USB-C port or choose Wi-Fi → Find Switch on the same network."});
+                        if u.button(if cfg!(windows){"Continue to connection"}else{"Check in Live Control"}).clicked(){go=true;}
                     }
                     if !matches!(state,"clean"|"inventory"){
                         let start=state=="fresh";
@@ -210,7 +238,7 @@ impl Wizard {
                 }
                 if !self.report.is_object(){
                     u.separator();
-                    if u.button("Already paired? Open Live Control").clicked(){go=true;}
+                    if u.button(if cfg!(windows){"Already paired? Return to Files"}else{"Already paired? Open Live Control"}).clicked(){go=true;}
                 }
                 if !self.error.is_empty(){u.colored_label(Color32::LIGHT_RED,&self.error);}
             }
@@ -231,3 +259,31 @@ impl Wizard {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+
+#[cfg(windows)]
+pub fn check_fixture()->Result<()> {
+    let card_dir=tempfile::tempdir()?;
+    let user=tempfile::tempdir()?;
+    let root=card_dir.path();
+    let home=user.path();
+    let card=Card::Reader(root);
+    std::fs::create_dir_all(root.join("kaihen/plugins/nx-ovlloader"))?;
+    std::fs::create_dir(root.join("switch"))?;
+    let sentinel=root.join("kaihen/plugins/nx-ovlloader/nx-ovlloader.nso");
+    std::fs::write(&sentinel,b"unchanged")?;
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let scan=action(&card,home,"scan","","fixture").await?;
+        ensure!(scan["state"]=="fresh","Unexpected initial state");
+        let token=scan["token"].as_str().unwrap();
+        ensure!(action(&card,home,"prepare",token,"different-card").await.is_err(),"Stale approval accepted");
+        let ready=action(&card,home,"prepare",token,"fixture").await?;
+        ensure!(ready["state"]=="ready","Pairing failed");
+        let ticket=std::fs::read(root.join("switch/OrbitStorage/Pairing.bin"))?;
+        let secret=std::fs::read(home.join(".orbit-usb/orbit-drive.key"))?;
+        ensure!(ticket.len()==32 && secret!=ticket && crate::platform::protect(&secret,false)?==ticket,"Invalid DPAPI round trip");
+        ensure!(action(&card,home,"prepare",token,"fixture").await.is_err(),"Duplicate setup allowed");
+        action(&card,home,"undo",ready["token"].as_str().unwrap(),"fixture").await?;
+        ensure!(!root.join("switch/OrbitStorage").exists() && !home.join(".orbit-usb/orbit-drive.key").exists() && std::fs::read(sentinel)?==b"unchanged","Failed cleanup");
+        Ok(())
+    })
+}

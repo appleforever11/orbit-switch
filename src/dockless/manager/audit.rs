@@ -1,5 +1,7 @@
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use super::*;
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, sync::Mutex};
+use std::{fs, io::Write, sync::Mutex};
 static LOCK: Mutex<()> = Mutex::new(());
 // Keep a small, display-only receiver history. Desktop polling never
 // opens the log, waits for the writer or receives paths and arguments.
@@ -74,6 +76,13 @@ fn save(row: Value) -> Result<()> {
     if fs::symlink_metadata(&p).is_ok_and(|m| m.len() > 2_097_152) {
         fs::rename(&p, p.with_extension("previous.jsonl"))?;
     }
+    #[cfg(windows)]
+    let mut f={
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().create(true).append(true).custom_flags(0x00200000).open(p)?
+    };
+
+    #[cfg(unix)]
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)

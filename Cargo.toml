@@ -74,13 +74,6 @@ objc2-quartz-core = {version="0.3.2",default-features=false,features=["CAGradien
 cc = "1"
 
 [target.'cfg(windows)'.dependencies]
+uds_windows = "1.2.1"
+windows-sys = { version="=0.61.2", features=["Win32_Foundation","Win32_Storage_FileSystem","Win32_Security_Cryptography","Win32_System_Pipes","Win32_System_IO","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_System_Memory","Win32_Security","Win32_Networking_WinSock","Win32_UI_Input_XboxController"] }
 wgpu = { version="27", default-features=false, features=["dx12","vulkan"] }
-
-[[bin]]
-name = "orbit-windows"
-path = "src/windows.rs"
-test = false
-required-features = ["windows-preview"]
-
-[features]
-windows-preview = []

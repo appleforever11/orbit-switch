@@ -390,10 +390,10 @@ impl Input {
 #[derive(Default)]
 pub(super) struct Monitor {
     buffering: u32,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     linux: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     running: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     retry: Option<Instant>,
 }
 #[cfg(target_os = "macos")]
@@ -409,7 +409,7 @@ impl Monitor {
             self.stop();
             self.buffering = desired;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         if !cfg!(test) {
             if !listen {
                 self.stop();
@@ -424,7 +424,14 @@ impl Monitor {
                 self.linux = Some(tx);
                 thread::spawn(move || {
                     use std::process::{Command, Stdio};
-                    if let Ok(mut p) = Command::new("aplay")
+                    #[cfg(windows)]
+                    let mut player=Command::new("ffplay.exe");
+                    #[cfg(windows)]
+                    player.args(["-nodisp","-autoexit","-loglevel","error","-f","s16le","-ar","48000","-ch_layout","stereo","-i","pipe:0"]);
+                    #[cfg(unix)]
+                    let mut player=Command::new("aplay");
+                    #[cfg(unix)]
+                    player
                         .args([
                             "-q",
                             "-t",
@@ -437,8 +444,8 @@ impl Monitor {
                             "2",
                             "--buffer-time",
                             &(desired * 1000).to_string(),
-                        ])
-                        .stdin(Stdio::piped())
+                        ]);
+                    if let Ok(mut p)=player.stdin(Stdio::piped())
                         .spawn()
                     {
                         if let Some(mut writer) = p.stdin.take() {
@@ -484,7 +491,7 @@ impl Monitor {
         if self.running {
             let _ = audio_worker().try_send((Instant::now(), 0, Vec::new()));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows,target_os = "linux"))]
         {
             self.linux = None;
         }

@@ -1,12 +1,13 @@
 //! Read-only local library. Scan only Orbit's private capture folder, never the
 //! user's movie library. Decode at most one poster at a time, for visible rows.
+#[cfg(unix)] use std::os::unix::fs::MetadataExt;
 use crate::ui::{INK, MUTED, hit, icon, txt};
 use eframe::egui::*;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
     fs, io,
-    os::unix::fs::MetadataExt,
+
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant, SystemTime},
@@ -56,7 +57,10 @@ impl Item {
             modified: meta.modified().ok()?,
             path,
             size: meta.len(),
+            #[cfg(unix)]
             inode: meta.ino(),
+            #[cfg(windows)]
+            inode:meta.created().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos() as u64,
         })
     }
     fn still(&self) -> bool {
@@ -101,14 +105,18 @@ fn private_folder() -> io::Result<Option<PathBuf>> {
         .map(PathBuf::from)
         .ok_or(io::ErrorKind::NotFound)?;
     let mut path = home.clone();
-    let uid = home.metadata()?.uid();
+    #[cfg(unix)] let uid = home.metadata()?.uid();
     for name in [".orbit-usb", "Captures"] {
         path.push(name);
         let meta = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        #[cfg(unix)]
+        let invalid=!meta.is_dir() || meta.uid()!=uid || meta.mode()&0o077!=0;
+        #[cfg(windows)]
+        let invalid=!meta.is_dir()||!crate::platform::ordinary(&meta);
+        if invalid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Orbit needs a private captures folder.",
@@ -177,7 +185,7 @@ fn movie_frame(path: &Path) -> Option<Preview> {
         duration: Some(ms as u64),
     })
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 fn movie_frame(path: &Path) -> Option<Preview> {
     use crate::dockless::media_tools::run;
     use std::process::Command;
@@ -393,7 +401,7 @@ impl Library {
             #[cfg(target_os = "macos")]
             let mut cmd = std::process::Command::new("/usr/bin/open");
             #[cfg(not(target_os = "macos"))]
-            let mut cmd = std::process::Command::new("xdg-open");
+            let mut cmd = std::process::Command::new(if cfg!(windows){"explorer.exe"}else{"xdg-open"});
             let mut child = cmd.arg(if folder { &dir } else { &item.path }).spawn()?;
             std::thread::spawn(move || {
                 let _ = child.wait();

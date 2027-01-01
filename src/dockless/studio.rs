@@ -1,6 +1,6 @@
 use super::*;
 use agent::{AUDIO, CONFIG, RECORD, VIEW};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(windows,target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "macos")]
 use std::{
@@ -127,7 +127,7 @@ fn launch(
     let end = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let duration = end.clone();
     let (w, h) = (img.width() as i32, img.height() as i32);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows,target_os = "linux"))]
     {
         thread::spawn(move || {
             let encoder = match linux::Encoder::open(file, w, h, fps, rate, audio) {
@@ -930,4 +930,26 @@ fn wireless_replay_exports_video_and_audio() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_media()->Result<()>{
+ use std::sync::atomic::AtomicI64;
+ let dir=tempfile::tempdir()?;
+ let dest=dir.path().join("orbit-test.mp4");
+ let encoder=linux::Encoder::open(dest.clone(),320,180,30,2_000_000,true)?;
+ let(tx,rx)=std::sync::mpsc::channel();
+ let img=Arc::new(image::RgbImage::from_pixel(320,180,image::Rgb([160,50,190])));
+ for i in 0..15{
+ tx.send(Sample::Video(i*100_000/3,img.clone()))?;
+ tx.send(Sample::Sound((i+1)*100_000/3,vec![0;6400]))?;
+ }
+ drop(tx);
+ let report=encoder.run(rx,Arc::new(AtomicI64::new(500_000)))?;
+ ensure!(report["frames"]==15&&report["audio_samples"]==24000,"Media count mismatch");
+ let info=std::process::Command::new("ffprobe.exe").args(["-v","error","-show_streams","-of","json"]).arg(&dest).output()?;
+ let v:Value=serde_json::from_slice(&info.stdout)?;
+ ensure!(v["streams"][0]["codec_name"]=="h264"&&v["streams"][1]["codec_name"]=="aac","Movie tracks missing");
+ println!("H.264 + AAC MP4 verified with 15 frames and 24000 audio samples");
+ Ok(())
 }

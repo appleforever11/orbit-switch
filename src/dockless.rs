@@ -8,6 +8,9 @@ use nusb::{
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(windows)]
+use uds_windows::{UnixListener,UnixStream};
+#[cfg(unix)]
 use std::os::unix::{
     fs::{DirBuilderExt, MetadataExt},
     net::{UnixListener, UnixStream},
@@ -15,7 +18,7 @@ use std::os::unix::{
 use std::sync::{Mutex, atomic::Ordering};
 mod agent;
 mod browser;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(windows,target_os = "linux", test))]
 pub(crate) mod media_tools;
 pub(crate) use browser::homebrew::Homebrew;
 mod desktop;
@@ -25,7 +28,7 @@ mod names;
 pub(crate) use names::nfc;
 mod manager;
 pub(crate) mod recovery;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows,target_os = "linux"))]
 pub(crate) use manager::linux::verify_receiver;
 pub(crate) use manager::service::{background, launch};
 mod studio;
@@ -452,12 +455,18 @@ fn socket() -> Result<(UnixListener, PathBuf, std::fs::File)> {
     let home = PathBuf::from(std::env::var_os("HOME").context("No home")?);
     let dir = home.join(".orbit-usb");
     if !dir.try_exists()? {
+        #[cfg(windows)]
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
     }
     let meta = dir.symlink_metadata()?;
+    #[cfg(windows)]
+    ensure!(meta.is_dir()&&crate::platform::ordinary(&meta),"Private Orbit directory required");
+    #[cfg(unix)]
     ensure!(
         meta.is_dir() && meta.uid() == home.metadata()?.uid() && meta.mode() & 0o077 == 0,
         "Private socket directory required"
@@ -471,12 +480,19 @@ fn socket() -> Result<(UnixListener, PathBuf, std::fs::File)> {
         .context("Orbit USB is already in use. Waiting for the shared receiver.")?;
     let path = dir.join("agent.sock");
     if path.try_exists()? {
+        #[cfg(windows)]
+        ensure!(UnixStream::connect(&path).is_err(),"Receiver already active");
+        #[cfg(unix)]
         ensure!(
             UnixStream::connect(&path)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
             "USB agent is already active"
         );
+        #[cfg(windows)]
+        ensure!(crate::platform::socket_file(&path),"Unexpected socket path");
+        #[cfg(unix)]
         use std::os::unix::fs::FileTypeExt;
+        #[cfg(unix)]
         ensure!(
             path.symlink_metadata()?.file_type().is_socket(),
             "Unexpected socket path"
@@ -572,6 +588,11 @@ impl PanelState {
             if background {
                 st.network = network::Link::load();
                 st.wifi_host = wifi::preference();
+                #[cfg(windows)]
+                if crate::TEMPORARY_PAIRING.get().is_some(){
+                    st.network.auto=false;
+                    st.wifi_host=std::env::args().nth(4).and_then(|s|wifi::parse_host(&s).ok().flatten());
+                }
             }
         }
         self.session = Some(s.clone());
@@ -1143,3 +1164,25 @@ pub(crate) fn select_desktop_source(wireless: bool, automatic: bool) -> Result<(
     desktop::call(token, "_desktop_source", json!({"address":address}))?;
     Ok(())
 }
+
+#[cfg(windows)]
+pub(crate) fn desktop_check()->Result<()>{
+ let status:Value=serde_json::from_slice(&desktop::call("","_desktop_status",json!({}))?)?;
+ println!("Connected {} fresh {} service {} audio {}",status["connected"],status["fresh"],status["revision"],status["studio"]["game_audio"]["receiving"]);
+ ensure!(status["connected"]==true,"Waiting for console");
+ let token=status["token"].as_str().context("No attachment")?;
+ let rows:Vec<drive::Entry>=serde_json::from_slice(&desktop::call(token,"_desktop_files",json!({"action":"list","path":"/","exchange":false}))?)?;
+ println!("microSD root read OK ({} entries)",rows.len());
+ let mut preview=desktop::open(token,"_desktop_preview",json!({}))?;
+ let mut hello=[0;5];preview.read_exact(&mut hello)?;ensure!(&hello==b"READY","No desktop preview");
+ preview.write_all(&[1])?;
+ let mut dimensions=[0;8];preview.read_exact(&mut dimensions)?;
+ let w=u32::from_le_bytes(dimensions[..4].try_into()?);
+ let h=u32::from_le_bytes(dimensions[4..].try_into()?);
+ ensure!((1..=1920).contains(&w)&&(1..=1080).contains(&h),"No live frame");
+ let n=u64::from(w)*u64::from(h)*3;
+ ensure!(std::io::copy(&mut preview.take(n),&mut std::io::sink())?==n,"Truncated live frame");
+ println!("Desktop frame received {w} x {h}");Ok(())
+}
+#[cfg(windows)]
+pub(crate) use studio::verify_media;
