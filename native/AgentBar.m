@@ -113,6 +113,7 @@ int orbit_parent(int pid,char *path,unsigned char *hash) {
         NSMenu *sub=[[NSMenu alloc]initWithTitle:@"Access"];
         row.submenu=sub;
         [self add:sub title:c[@"host"] cmd:nil checked:NO];
+        [self add:sub title:@"This connection only" cmd:nil checked:NO];
         for(NSArray *p in c[@"choices"]){
             [self add:sub title:p[0] cmd:[s[@"connected"] boolValue]?[key stringByAppendingString:p[1]]:nil checked:[p[2] boolValue]];
         }
@@ -255,6 +256,37 @@ bool orbit_signed_droppy(int pid) {
     }
 }
 
+// Updates may switch certificate classes within a single Apple team.
+// Require independently valid, Apple-anchored Orbit code on both sides,
+// plus exact running-to-disk identity for the older, signed rollback bundle.
+// The Rust caller also pins its location, process, host and saved approval.
+static bool orbit_team_transition(SecCodeRef own,SecCodeRef peer,int pid,SecRequirementRef orbit) {
+    CFDictionaryRef selfInfo=NULL,peerInfo=NULL,diskInfo=NULL;
+    SecStaticCodeRef disk=NULL;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    bool match=false;
+    if(proc_pidpath(pid,path,sizeof(path))<=0)return false;
+    NSString *file=[NSString stringWithUTF8String:path];
+    if(!file || ![file hasSuffix:@".bundle/Contents/MacOS/Orbit"] ||
+       ![file isEqualToString:file.stringByResolvingSymlinksInPath])return false;
+    if(SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:file],kSecCSDefaultFlags,&disk)==errSecSuccess &&
+       SecStaticCodeCheckValidity(disk,kSecCSStrictValidate,orbit)==errSecSuccess &&
+       SecCodeCopySigningInformation(own,kSecCSSigningInformation,&selfInfo)==errSecSuccess &&
+       SecCodeCopySigningInformation(peer,kSecCSSigningInformation,&peerInfo)==errSecSuccess &&
+       SecCodeCopySigningInformation(disk,kSecCSSigningInformation,&diskInfo)==errSecSuccess) {
+        NSString *team=((__bridge NSDictionary *)selfInfo)[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
+        NSString *previous=((__bridge NSDictionary *)peerInfo)[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
+        NSData *running=((__bridge NSDictionary *)peerInfo)[(__bridge NSString *)kSecCodeInfoUnique];
+        NSData *stored=((__bridge NSDictionary *)diskInfo)[(__bridge NSString *)kSecCodeInfoUnique];
+        match=team.length>0 && [team isEqualToString:previous] && running.length==20 && [running isEqualToData:stored];
+    }
+    if(selfInfo)CFRelease(selfInfo);
+    if(peerInfo)CFRelease(peerInfo);
+    if(diskInfo)CFRelease(diskInfo);
+    if(disk)CFRelease(disk);
+    return match;
+}
+
 // Validate an already-running bridge after an Orbit upgrade. The receiver
 // requires an explicit full profile for automatic cross-version restoration.
 bool orbit_previous_bridge(int pid) {
@@ -275,12 +307,71 @@ bool orbit_previous_bridge(int pid) {
             SecCodeCheckValidity(own,kSecCSDefaultFlags,anchor) == errSecSuccess &&
             SecCodeCopyGuestWithAttributes(NULL,(__bridge CFDictionaryRef)attributes,kSecCSDefaultFlags,&peer) == errSecSuccess &&
             SecCodeCheckValidity(peer,kSecCSDefaultFlags,anchor) == errSecSuccess &&
-            SecCodeCheckValidity(peer,kSecCSDefaultFlags,ownRequirement) == errSecSuccess;
+            (SecCodeCheckValidity(peer,kSecCSDefaultFlags,ownRequirement) == errSecSuccess ||
+             orbit_team_transition(own,peer,pid,anchor));
         if (anchor) CFRelease(anchor);
         if (ownRequirement) CFRelease(ownRequirement);
         if (peer) CFRelease(peer);
         if (executable) CFRelease(executable);
         if (own) CFRelease(own);
+        return valid;
+    }
+}
+
+// Persist only identities that pass the Security framework's Apple-anchor
+// requirement. kSecCodeInfoStatus is a flags word, not an OSStatus result.
+static SecRequirementRef orbit_apple_anchor(void) {
+    SecRequirementRef requirement = NULL;
+    if (SecRequirementCreateWithString(CFSTR("anchor apple generic"), kSecCSDefaultFlags, &requirement) != errSecSuccess) return NULL;
+    return requirement;
+}
+static bool orbit_copy_team(CFDictionaryRef info, char *team, int size) {
+    NSString *identifier = ((__bridge NSDictionary *)info)[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
+    if (![identifier isKindOfClass:NSString.class] || !identifier.length || size <= 1) return false;
+    return [identifier getCString:team maxLength:(NSUInteger)size encoding:NSASCIIStringEncoding];
+}
+
+// The Apple signing team of a running host process. False unless its code
+// validates and carries a team, so remembered access follows a signed update.
+int orbit_team(int pid, char *team, int size) {
+    @autoreleasepool {
+        if (size < 1) return 0;
+        NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid: @(pid)};
+        SecCodeRef guest = NULL;
+        CFDictionaryRef info = NULL;
+        if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &guest) != errSecSuccess) return 0;
+        int valid = 0;
+        SecRequirementRef requirement = orbit_apple_anchor();
+        if (requirement && SecCodeCheckValidity(guest, kSecCSDefaultFlags, requirement) == errSecSuccess &&
+            SecCodeCopySigningInformation(guest, kSecCSSigningInformation, &info) == errSecSuccess) {
+            valid = orbit_copy_team(info, team, size);
+            CFRelease(info);
+        }
+        if (requirement) CFRelease(requirement);
+        CFRelease(guest);
+        return valid;
+    }
+}
+
+// Whether the validly signed binary on disk carries this exact code directory
+// hash under an Apple signing team, which is written to team.
+int orbit_disk_identity(const char *path, const unsigned char *hash, char *team, int size) {
+    @autoreleasepool {
+        if (size < 1 || !path || !hash) return 0;
+        SecStaticCodeRef code = NULL;
+        CFDictionaryRef info = NULL;
+        if (SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]], kSecCSDefaultFlags, &code) != errSecSuccess) return 0;
+        int valid = 0;
+        SecRequirementRef requirement = orbit_apple_anchor();
+        if (requirement && SecStaticCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess &&
+            SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess) {
+            NSData *unique = ((__bridge NSDictionary *)info)[(__bridge NSString *)kSecCodeInfoUnique];
+            if (unique.length == 20 && memcmp(unique.bytes, hash, 20) == 0)
+                valid = orbit_copy_team(info, team, size);
+            CFRelease(info);
+        }
+        if (requirement) CFRelease(requirement);
+        CFRelease(code);
         return valid;
     }
 }

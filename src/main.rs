@@ -458,7 +458,7 @@ impl App {
             }
             "storage" => app.open(Panel::Storage),
             #[cfg(target_os="macos")]
-            "files-mounted" | "live-wifi" | "live-usb" if app.shot.is_none() && !welcome => {
+            "files-mounted" | "live-wifi" | "live-usb" | "live-auto" if app.shot.is_none() && !welcome => {
                 // A hidden window may not repaint. Run the normal authenticated
                 // desktop request on the background worker, even before frame 1.
                 if view=="files-mounted" {
@@ -472,8 +472,9 @@ impl App {
                 } else {
                     app.open(Panel::Live);
                     let wireless=view=="live-wifi";
+                    let automatic=view=="live-auto";
                     thread::spawn(move||{
-                        if let Err(e)=dockless::select_desktop_source(wireless){eprintln!("Source selection: {e}");}
+                        if let Err(e)=dockless::select_desktop_source(wireless,automatic){eprintln!("Source selection: {e}");}
                     });
                 }
             }

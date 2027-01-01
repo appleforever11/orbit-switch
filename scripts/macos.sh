@@ -13,12 +13,12 @@ case "$arch" in
     export PATH="$(dirname "$(rustup which --toolchain stable rustc)"):$PATH"
     target=(--target x86_64-apple-darwin)
     binary=target/x86_64-apple-darwin/release/orbit-switch
-    # This standalone package must never overwrite the arm64 Sparkle feed.
-    export ORBIT_LOCAL_ONLY=1
+    feed_name=appcast-intel.xml
     ;;
   arm64)
     [[ $(uname -m) == arm64 ]] || { echo 'Build the arm64 package on Apple silicon.' >&2; exit 1; }
     export MACOSX_DEPLOYMENT_TARGET=13.0
+    feed_name=appcast.xml
     target=()
     binary=target/release/orbit-switch
     ;;
@@ -63,10 +63,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key><string>Orbit</string>
     <key>CFBundleIconFile</key><string>Orbit.icns</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version.1</string>
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-    <key>SUFeedURL</key><string>https://raw.githubusercontent.com/appleforever11/orbit-switch/main/docs/appcast.xml</string>
+    <key>SUFeedURL</key><string>https://raw.githubusercontent.com/appleforever11/orbit-switch/main/docs/$feed_name</string>
     <key>SUPublicEDKey</key><string>$public_key</string>
     <key>SUVerifyUpdateBeforeExtraction</key><true/>
     <key>SURequireSignedFeed</key><true/>
@@ -83,7 +83,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-if [[ $arch == x86_64 ]]; then
+if [[ $mode == development ]]; then
   plutil -replace SUEnableAutomaticChecks -bool NO "$app/Contents/Info.plist"
 fi
 embed_sparkle
@@ -115,6 +115,6 @@ fi
 mv "$stage/final.zip" "$zip"
 if [[ $mode == release && ${ORBIT_LOCAL_ONLY:-0} != 1 ]]; then
   make_feed
-  scripts/clean-macos-packages.sh "$zip"
+  if [[ $arch == arm64 ]]; then scripts/clean-macos-packages.sh "$zip"; fi
 fi
 echo "Created $zip"

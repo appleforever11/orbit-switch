@@ -6,6 +6,11 @@ use std::os::fd::AsRawFd;
 #[derive(Default)]
 pub(super) struct Link {
     pub auto: bool,
+    pub cable: Cable,
+    pub standby: bool,
+    pub probe_requested: bool,
+    pub manual_fallback: Option<Ipv4Addr>,
+    pub usb_failed: bool,
     pub adaptive: bool,
     pub sync: bool,
     pub effective: Option<u8>,
@@ -42,6 +47,7 @@ impl Link {
         self.pacing = 0;
         self.sync_delay = 0;
         self.sync_samples = 0;
+        self.standby = false;
         self.v3 = false;
         self.rtt = None;
         self.signal = None;
@@ -114,7 +120,7 @@ impl Link {
         None
     }
     pub fn stats(&self) -> Value {
-        json!({"adaptive":self.adaptive,"sync":self.sync,"sync_delay":self.sync_delay,"effective":self.effective,"history":self.history,"pace":self.pacing,"auto":self.auto,"saved":self.host,"v3":self.v3,"rtt":self.rtt,"signal":self.signal,"decode":self.decode,"frames":self.frames,"skips":self.skipped,"stalls":self.stalls,"preset":self.preset,"buffer":self.buffer_ms,"delay":self.delay_ms,"audio_drops":self.audio_drops})
+        json!({"usb_standby":self.standby,"adaptive":self.adaptive,"sync":self.sync,"sync_delay":self.sync_delay,"effective":self.effective,"history":self.history,"pace":self.pacing,"auto":self.auto,"saved":self.host,"v3":self.v3,"rtt":self.rtt,"signal":self.signal,"decode":self.decode,"frames":self.frames,"skips":self.skipped,"stalls":self.stalls,"preset":self.preset,"buffer":self.buffer_ms,"delay":self.delay_ms,"audio_drops":self.audio_drops})
     }
     pub fn load() -> Self {
         let v: Value = std::fs::read(manager::service::root().join("stream.json"))
@@ -178,16 +184,93 @@ pub(crate) fn discover() -> Result<String> {
     }
     anyhow::bail!("No discovery reply. Use the paired IP or start the new helper’s OrbitDrive.")
 }
+// The console can expose Nintendo HID while its video service owns Wi-Fi.
+// HID is only a hot-plug signal. Never claim it or send any command to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CableState {
+    Absent,
+    Standby,
+    Combo,
+    Ambiguous,
+    Unknown,
+}
+#[derive(Default)]
+pub(super) struct Cable {
+    attempted: bool,
+    absent: u8,
+}
+impl Cable {
+    pub(super) fn observe(&mut self, state: CableState, idle: bool) -> bool {
+        match state {
+            CableState::Unknown | CableState::Ambiguous => return false,
+            CableState::Absent => {
+                self.absent = self.absent.saturating_add(1);
+                if self.absent >= 2 {
+                    self.attempted = false;
+                }
+                return false;
+            }
+            _ => self.absent = 0,
+        }
+        if !idle || self.attempted {
+            return false;
+        }
+        self.attempted = true;
+        true
+    }
+}
+pub(super) fn cable() -> CableState {
+    let Ok(list) = nusb::list_devices().wait() else {
+        return CableState::Unknown;
+    };
+    let mut hit = CableState::Absent;
+    for d in list {
+        let next = match (d.vendor_id(), d.product_id(), d.product_string()) {
+            (0x1209, 0xbeeb, Some("Orbit Combo 2")) => CableState::Combo,
+            (0x057e, 0x2060, Some("Nintendo Switch 2"))
+                if d.interfaces().any(|i| i.class() == 3) =>
+            {
+                CableState::Standby
+            }
+            (0x1209, 0xbeeb, _) => CableState::Ambiguous,
+            _ => continue,
+        };
+        if hit != CableState::Absent {
+            return CableState::Ambiguous;
+        }
+        hit = next;
+    }
+    hit
+}
 pub fn usb_present() -> bool {
-    nusb::list_devices().wait().is_ok_and(|ds| {
-        ds.filter(|d| {
-            d.vendor_id() == 0x1209
-                && d.product_id() == 0xbeeb
-                && d.product_string() == Some("Orbit Combo 2")
-        })
-        .count()
-            == 1
-    })
+    cable() == CableState::Combo
+}
+pub(super) fn await_combo(s: &Shared) -> bool {
+    for _ in 0..32 {
+        if s.done.load(Ordering::Acquire) || s.data.lock().unwrap().source_changed {
+            return false;
+        }
+        if usb_present() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+#[test]
+fn cable_probe_is_idle_only_and_rearms_after_removal() {
+    use CableState::*;
+    let mut c = Cable::default();
+    assert!(!c.observe(Ambiguous, true));
+    assert!(!c.observe(Standby, false));
+    assert!(c.observe(Standby, true));
+    assert!(!c.observe(Standby, true));
+    assert!(!c.observe(Unknown, true));
+    assert!(!c.observe(Absent, true));
+    assert!(!c.observe(Standby, true));
+    assert!(!c.observe(Absent, true));
+    assert!(!c.observe(Absent, true));
+    assert!(c.observe(Combo, true));
 }
 pub(super) fn roundtrip(sock: &std::net::TcpStream) -> Option<f64> {
     #[cfg(target_os = "macos")]
@@ -231,6 +314,10 @@ impl State {
         }
         let preset = cmd["preset"].as_u64().filter(|&v| v <= 2).map(|v| v as u8);
         if let Some(val) = cmd["auto"].as_bool() {
+            if val != self.network.auto {
+                self.network.cable = Cable::default();
+                self.network.usb_failed = false;
+            }
             self.network.auto = val;
         }
         if let Some(val) = cmd["buffer"].as_u64() {

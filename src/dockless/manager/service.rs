@@ -13,6 +13,13 @@ use std::{
 unsafe extern "C" {
     fn orbit_bar(ctx: *mut c_void);
     fn orbit_parent(id: i32, path: *mut c_char, hash: *mut u8) -> i32;
+    fn orbit_team(id: i32, team: *mut c_char, size: i32) -> i32;
+    fn orbit_disk_identity(
+        path: *const c_char,
+        hash: *const u8,
+        team: *mut c_char,
+        size: i32,
+    ) -> i32;
 }
 fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").expect("HOME"))
@@ -127,13 +134,38 @@ pub(super) fn saved_input(id: Id) -> bool {
         .and_then(|k| r.get(&k).copied())
         .is_some_and(Rule::full)
 }
+#[cfg(any(test, target_os = "macos"))]
+fn host_name(host: &str) -> Option<&'static str> {
+    if host
+        .split('/')
+        .skip(1)
+        .any(|c| matches!(c, "" | "." | ".."))
+        || host.contains('|')
+    {
+        return None;
+    }
+    ["ChatGPT", "Codex", "ZCode", "Zode"]
+        .into_iter()
+        .find(|name| host.starts_with(&format!("/Applications/{name}.app/Contents/")))
+}
+// Remembered access follows the signing team at an exact path, so a signed app
+// update keeps its rule. A host outside Apple's signing system keeps the
+// exact code directory hash.
 #[cfg(target_os = "macos")]
 fn host_identity(parent: u32) -> Option<String> {
     let (_, host, code) = process(parent)?;
-    let name = ["ChatGPT", "Codex", "ZCode", "Zode"]
-        .into_iter()
-        .find(|name| host.starts_with(&format!("/Applications/{name}.app/Contents/")))?;
-    Some(format!("{name}|{host}|{code:x?}"))
+    let name = host_name(&host)?;
+    let mut team = [0i8; 32];
+    Some(
+        if unsafe { orbit_team(parent as i32, team.as_mut_ptr(), team.len() as i32) } == 1 {
+            format!(
+                "{name}|{host}|{}",
+                unsafe { CStr::from_ptr(team.as_ptr()) }.to_str().ok()?
+            )
+        } else {
+            format!("{name}|{host}|{code:x?}")
+        },
+    )
 }
 #[cfg(target_os = "linux")]
 fn current_identity(_: u32) -> Option<String> {
@@ -151,13 +183,77 @@ type Rules = BTreeMap<String, Rule>;
 fn rules_path() -> PathBuf {
     root().join("trusted-apps.json")
 }
+// Earlier builds keyed rules on the exact code hash: "Name|/path|[cd, hash]".
+#[cfg(any(test, target_os = "macos"))]
+fn legacy_key(key: &str) -> Option<(&str, &str, [u8; 20])> {
+    let mut parts = key.splitn(3, '|');
+    let name = parts.next()?;
+    let path = parts.next()?;
+    host_name(path).filter(|known| *known == name)?;
+    let bytes = parts
+        .next()?
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .split(", ")
+        .map(|b| u8::from_str_radix(b, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some((name, path, <[u8; 20]>::try_from(bytes).ok()?))
+}
+// Each legacy rule moves to its signing team once, and only while its recorded
+// hash is still the validly signed binary at that exact path.
+#[cfg(target_os = "macos")]
+fn carry_legacy(r: &mut Rules) -> bool {
+    let legacy = r
+        .iter()
+        .filter_map(|(k, v)| {
+            legacy_key(k).map(|(n, p, h)| (k.clone(), n.to_owned(), p.to_owned(), h, *v))
+        })
+        .collect::<Vec<_>>();
+    let mut moved = false;
+    for (k, name, path, hash, rule) in legacy {
+        let Ok(path) = CString::new(path) else {
+            continue;
+        };
+        let mut team = [0i8; 32];
+        let signed = unsafe {
+            orbit_disk_identity(
+                path.as_ptr(),
+                hash.as_ptr(),
+                team.as_mut_ptr(),
+                team.len() as i32,
+            ) == 1
+        };
+        if signed
+            && let (Ok(team), Ok(path)) = (
+                unsafe { CStr::from_ptr(team.as_ptr()) }.to_str(),
+                path.to_str(),
+            )
+        {
+            r.remove(&k);
+            r.entry(format!("{name}|{path}|{team}")).or_insert(rule);
+            moved = true;
+        }
+    }
+    moved
+}
 #[cfg(target_os = "macos")]
 fn load_rules() -> Result<Rules> {
-    match fs::read(rules_path()) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Rules::new()),
-        Err(e) => Err(e.into()),
+    let mut rules = match fs::read(rules_path()) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Rules::new(),
+        Err(e) => return Err(e.into()),
+    };
+    // Persist once after a successful write. A failed write must not
+    // silently disable migration for the rest of this receiver lifetime.
+    static CARRIED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut carried = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*carried {
+        if carry_legacy(&mut rules) {
+            save(&rules)?;
+        }
+        *carried = true;
     }
+    Ok(rules)
 }
 fn rules() -> Rules {
     load_rules().unwrap_or_default()
@@ -166,6 +262,7 @@ fn rules() -> Rules {
 fn save(r: &Rules) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(root())?;
     serde_json::to_writer(&mut f, r)?;
+    f.as_file().sync_all()?;
     f.persist(rules_path())?;
     Ok(())
 }
@@ -589,6 +686,67 @@ mod tests {
         action(&mut st, "stop").unwrap();
         assert!(input(&st).starts_with("Last sent"));
         assert!(!st.armed && st.manager.owner.is_none() && st.allowed(id) == 0);
+    }
+    #[test]
+    fn legacy_rules_parse_and_stay_bound_to_their_recorded_hash() {
+        let hash = [
+            0x45, 0xba, 0xc2, 0x8c, 0xc9, 0x51, 0x41, 0x4c, 0xba, 0x21, 0x3a, 0x1f, 0x9a, 0xd7,
+            0x1a, 0xca, 0x3, 0x3f, 0x81, 0x76,
+        ];
+        let host = "/Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper";
+        // The exact Debug form earlier builds wrote for a code directory hash.
+        assert_eq!(
+            legacy_key(&format!("ZCode|{host}|{hash:x?}")),
+            Some(("ZCode", host, hash))
+        );
+        // A team key is not legacy. Neither is another app at this path.
+        assert!(legacy_key(&format!("ZCode|{host}|ABCDEF1234")).is_none());
+        assert!(legacy_key(&format!("Zode|{host}|{hash:x?}")).is_none());
+        assert!(
+            legacy_key(&format!(
+                "ZCode|/Applications/Other.app/Contents/MacOS/Other|{hash:x?}"
+            ))
+            .is_none()
+        );
+    }
+    #[test]
+    fn rejects_ambiguous_host_paths() {
+        assert_eq!(
+            host_name("/Applications/ChatGPT.app/Contents/Resources/codex"),
+            Some("ChatGPT")
+        );
+        for p in [
+            "/Applications/ZCode.app/Contents/../../Other",
+            "/Applications/ChatGPT.app/Contents/|name",
+            "/Applications/Codex.app/Contents//other",
+        ] {
+            assert!(host_name(p).is_none());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "Explicit read-only verification of a running host"]
+    fn verified_running_host_matches_disk() {
+        let pid = std::env::var("ORBIT_TEST_HOST_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (_, path, hash) = process(pid).unwrap();
+        let host = host_identity(pid).unwrap();
+        let mut team = [0i8; 32];
+        let p = CString::new(path).unwrap();
+        assert_eq!(
+            unsafe { orbit_disk_identity(p.as_ptr(), hash.as_ptr(), team.as_mut_ptr(), 32) },
+            1
+        );
+        let name = unsafe { CStr::from_ptr(team.as_ptr()) }.to_str().unwrap();
+        assert!(host.ends_with(&format!("|{name}")));
+        let mut bad = hash;
+        bad[0] ^= 1;
+        assert_eq!(
+            unsafe { orbit_disk_identity(p.as_ptr(), bad.as_ptr(), team.as_mut_ptr(), 32) },
+            0
+        );
     }
     #[test]
     fn disconnect_preserves_service_and_clears_grants() {

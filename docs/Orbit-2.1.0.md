@@ -1,4 +1,4 @@
-# Orbit 2.1 candidate · Switch 2 quick start
+# Orbit 2.1.0 · Switch 2 quick start
 
 Use one desktop app and one Switch 2 tile. The desktop app carries the NRO. There is no separate Combo installer to download. A compatible, working kaiHEN environment on your Switch 2 is required. Orbit does not install a loader. Back up the card and finish any active transfers before setup.
 
@@ -27,7 +27,7 @@ Use one desktop app and one Switch 2 tile. The desktop app carries the NRO. Ther
 
 Choose **Files → Recovery** to inspect, verify, export and restore managed backups into unused paths. On USB revision 1.08 or Wi-Fi protocol 6 the default is to remove temporary card rollback copies after a verified replacement or completed Homebrew install. A failed check, lost connection or deliberate move to Recovery keeps the payload. You can keep successful rollback copies by disabling automatic cleanup. Older services keep their backups until updated. The Recovery screen requires confirmation for permanent removal. Independent Mac exports and service rollback files are separate.
 
-This is a prerelease. Back up the microSD first. Controller and transfer testing on hardware used the earlier protocol 5 build. The new cleanup protocol has been tested with local fixtures. Orbit now rechecks known non-ASCII filenames omitted by the card and verifies staged reads. Files created outside Orbit can still be absent from the listing. Verify important copies independently.
+Back up your microSD before updating. I tested two-file Homebrew installs, updates and rollback after an induced verification failure over both USB-C and Wi-Fi on a test Switch 2. Orbit checks known Unicode names against the connected card. For externally created files missing from the listing, see the lookup instructions below. Verify important copies independently.
 
 ## Copying and recovery
 
@@ -44,7 +44,7 @@ The queue copies visible descendants and refuses source links, unsafe names and 
 3. Browse, copy out, create folders or copy in files with new names. For replacement, deletion, renaming, verified batches or updates, use the appropriate Orbit tools. Avoid editing a file in place. Keep enough free space on your Mac for temporary copies.
 4. Wait for copies to finish. Choose **Eject** in Orbit or Finder before switching sources or closing Orbit. After a disconnect, reconnect the same card and mount again. Check any interrupted copy before retrying.
 
-Orbit starts a temporary WebDAV service on this Mac's loopback interface. Entering a URL or opening a network port is unnecessary. The console connection stays with Orbit. These development archives do not require OrbitFS. An enabled native OrbitFS extension can still serve MTP on supported Macs. Hidden entries, pairing credentials and files ending in .keys are excluded from WebDAV. The mount cannot make an exchange-only wireless service into a full-card service.
+Orbit starts a temporary WebDAV service on this Mac's loopback interface. Entering a URL or opening a network port is unnecessary. The console connection stays with Orbit. WebDAV does not require OrbitFS. An enabled native OrbitFS extension can still serve MTP on supported Macs. Hidden entries, pairing credentials and files ending in .keys are excluded from WebDAV. The mount cannot make an exchange-only wireless service into a full-card service.
 
 ## Already paired or interrupted?
 
@@ -55,3 +55,11 @@ In setup, select **Inspect an existing setup or backup without pairing** to inve
 If a new installation is interrupted, check the same card from the same computer. For a matching new installation, use **X** in Orbit to review rollback and confirm, then rescan in desktop setup to finish cleanup. This removes that pairing. Use the separate restore option for a recognized older service. If a file transfer stops, refresh and check the destination before retrying. A completed write can outlive the connection.
 
 Use only a trusted private network. Do not forward ports. Discovery uses UDP 9093, live media and input use TCP 9091, and file operations use TCP 9094 during the paired stream. Guest networks may isolate devices. For troubleshooting, disable automatic source selection and test each connection separately.
+
+## Switching connections, filenames and permissions
+
+In Live Control, select USB-C for a wired session or Wi-Fi to connect wirelessly. These manual choices disable Auto switch. Enable **Stream → Auto switch** to prefer a connected USB cable. A wireless session may expose a Nintendo controller instead of Orbit’s file interface. Orbit briefly releases Wi-Fi and waits for a single compatible Combo interface before starting USB. The controller itself is never opened as a file device. If enumeration fails, Orbit returns to paired Wi-Fi. A failed cable attempt is suppressed until the cable is removed or Auto switch is reset. Finish transfers, eject mounted volumes and release control before switching.
+
+The console may omit a name from directory listings even when the exact file can be opened. Orbit uses successful local transfer history and private filename hints to check for missing entries in the folder you open. Names are shown only when verified on that connected card. For a file created outside Orbit, use **Files → Advanced → Browse microSD → Find a missing Unicode name** inside its parent folder. Enter the name, including its extension. Orbit checks composed and decomposed spellings and does not rename the file.
+
+In the Orbit menu bar, individual choices are for this connection. Explicit saved profiles remain separate and are tied to the verified app executable path and signing team. Temporary switches do not save permanent access. An update that changes the path or signing team may require a new approval. Emergency Stop revokes saved access.

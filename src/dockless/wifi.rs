@@ -34,7 +34,7 @@ fn receive(
 ) -> Result<()> {
     let mut msg = [0u8; 69];
     stream.read_exact(&mut msg[..37])?;
-    let v6=&msg[..5]==b"OWF6C";
+    let v6 = &msg[..5] == b"OWF6C";
     let v5 = v6 || &msg[..5] == b"OWF5C";
     let v4 = v5 || &msg[..5] == b"OWF4C";
     let v3 = v4 || &msg[..5] == b"OWF3C";
@@ -86,7 +86,9 @@ fn receive(
                 getrandom::u64().map_err(|_| anyhow::anyhow!("No session ID"))?
             );
             st.connected = true;
-            st.service_revision = if v6 {6} else if v5 {
+            st.service_revision = if v6 {
+                6
+            } else if v5 {
                 5
             } else if v4 {
                 4
@@ -165,11 +167,19 @@ fn receive(
             if due {
                 st.keep_pad();
             }
-            due && st.network.auto && st.network.v3 && available(&st).is_ok()
+            due && st.network.v3
         };
-        if check && network::usb_present() {
+        if check {
+            let cable = network::cable();
             let mut st = s.data.lock().unwrap();
-            if st.network.auto && available(&st).is_ok() {
+            st.network.standby = matches!(
+                cable,
+                network::CableState::Standby | network::CableState::Combo
+            );
+            let idle = st.network.auto && available(&st).is_ok() && st.fresh();
+            if st.network.cable.observe(cable, idle) {
+                st.network.probe_requested = true;
+                st.network.manual_fallback = st.wifi_host;
                 st.source_changed = true;
                 return Ok(());
             }
@@ -304,6 +314,9 @@ pub(super) fn select(st: &mut State, ip: Option<Ipv4Addr>) -> Result<()> {
     if ip.is_some() {
         ensure!(drive::key()? != [0; 32], "Pair Orbit over USB first");
     }
+    let previous = st
+        .wifi_host
+        .filter(|_| ip.is_none() && st.connected && st.fresh());
     let path = manager::service::root().join("video-source");
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     if let Some(ip) = ip {
@@ -315,6 +328,10 @@ pub(super) fn select(st: &mut State, ip: Option<Ipv4Addr>) -> Result<()> {
     }
     st.network.auto = false;
     st.network.save()?;
+    st.network.cable = Default::default();
+    st.network.usb_failed = false;
+    st.network.manual_fallback = previous;
+    st.network.probe_requested = previous.is_some();
     st.wifi_host = ip;
     st.source_changed = true;
     st.status = "Switching video sources…".into();

@@ -61,9 +61,9 @@ notarize() {
   grep -q '^Timestamp=' "$stage/identity.txt"
   ditto -c -k --norsrc --keepParent "$app" "$stage/submission.zip"
   xcrun notarytool submit "$stage/submission.zip" "${auth[@]}" --wait \
-    --output-format json >"dist/notary-$version.json"
-  plutil -p "dist/notary-$version.json"
-  test "$(plutil -extract status raw "dist/notary-$version.json")" = Accepted
+    --output-format json >"dist/notary-$version-$arch.json"
+  plutil -p "dist/notary-$version-$arch.json"
+  test "$(plutil -extract status raw "dist/notary-$version-$arch.json")" = Accepted
   xcrun stapler staple "$app"
   xcrun stapler validate "$app"
   spctl --assess -vv --type execute "$app"
@@ -81,7 +81,7 @@ make_feed() {
   test "$(xmllint --xpath 'string(//*[local-name()="bundleIdentifier"])' "$feed/appcast.xml")" = "$bundle_id"
   "$sparkle/bin/sign_update" --account "$bundle_id" --verify "$zip" "$signature"
   "$sparkle/bin/sign_update" --account "$bundle_id" --verify "$feed/appcast.xml"
-  cp "$feed/appcast.xml" dist/appcast.xml
+  cp "$feed/appcast.xml" "dist/$feed_name"
   shasum -a 256 "$zip"
-  echo "Verify the published archive before advancing docs/appcast.xml from dist/appcast.xml."
+  echo "Verify the published archive before advancing docs/$feed_name from dist/$feed_name."
 }

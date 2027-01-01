@@ -396,7 +396,11 @@ impl Drive {
                 super::names::remember(self.hints.as_ref(), path, false)
             }
             5 | 6 => super::names::remember(self.hints.as_ref(), path, op == 6),
-            7 | 8 if !other.is_ascii() => {
+            7 | 8 => {
+                super::names::moved(self.hints.as_ref(), path, other);
+                if other.is_ascii() {
+                    return Ok((num(&r, 24), r[DATA..DATA + n].to_vec()));
+                }
                 let is_dir = op == 7 && self.file_size(other).is_err();
                 super::names::remember(self.hints.as_ref(), other, is_dir);
             }
@@ -467,20 +471,64 @@ impl Drive {
             );
         }
         for (candidate, dir) in super::names::missing(self.hints.as_ref(), path, &rows) {
-            let name = candidate.rsplit('/').next().unwrap().to_string();
-            let result = if dir {
-                self.call(1, &candidate, "", 0, 0, &[]).map(|_| 0)
-            } else {
-                self.file_size(&candidate)
-            };
-            match result {
-                Ok(size) => rows.push(Entry { name, dir, size }),
-                Err(e) if e.to_string().starts_with("Card refused request") => continue,
-                Err(e) => return Err(e),
+            let name = candidate.rsplit('/').next().unwrap();
+            let key = super::names::nfc(name);
+            if rows
+                .iter()
+                .any(|e| super::names::nfc(&e.name).eq_ignore_ascii_case(&key))
+            {
+                continue;
+            }
+            let exact = join(path, name)?;
+            let alternate = join(path, &super::names::split_variant(name)).ok();
+            for raw in std::iter::once(exact.clone()).chain(alternate.filter(|s| s != &exact)) {
+                let result = if dir {
+                    self.call(1, &raw, "", 0, 0, &[]).map(|_| 0)
+                } else {
+                    self.file_size(&raw)
+                };
+                match result {
+                    Ok(size) => {
+                        if dir {
+                            super::names::remember(self.hints.as_ref(), &raw, true);
+                        }
+                        rows.push(Entry {
+                            name: raw.rsplit('/').next().unwrap().into(),
+                            dir,
+                            size,
+                        });
+                        break;
+                    }
+                    Err(e) if e.to_string().starts_with("Card refused request") => continue,
+                    Err(e) => return Err(e),
+                }
             }
         }
         rows.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
         Ok(rows)
+    }
+    // Read-only direct lookup for paths created outside Orbit that are
+    // omitted from a normal Switch directory listing.
+    pub(super) fn locate(&mut self, parent: &str, name: &str) -> Result<()> {
+        ensure!(
+            !self.exchange && !name.is_ascii() && crate::library::allowed_name(name),
+            "Enter one missing Unicode name"
+        );
+        let first = join(parent, name)?;
+        let alternate = join(parent, &super::names::split_variant(name)).ok();
+        for path in std::iter::once(first.clone()).chain(alternate.filter(|s| s != &first)) {
+            for op in [5, 1] {
+                match self.call(op, &path, "", 0, 0, &[]) {
+                    Ok(_) => {
+                        super::names::remember(self.hints.as_ref(), &path, op == 1);
+                        return Ok(());
+                    }
+                    Err(e) if e.to_string().starts_with("Card refused request") => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        bail!("File or folder not found. Check spelling and the current folder.")
     }
     pub fn mkdir(&mut self, path: &str) -> Result<()> {
         self.call(6, path, "", 0, 0, &[])?;
@@ -680,6 +728,20 @@ fn paired_files_full_card() -> Result<()> {
     }
     assert_eq!(d.list("/switch")?.len(), 351);
     d.hints = Some(host.path().join("names.json"));
+    std::fs::write(root.path().join("Café 7"), b"external")?;
+    assert!(!d.list("/")?.iter().any(|e| e.name == "Café 7"));
+    d.locate("/", "Cafe\u{301} 7")?;
+    assert!(d.list("/")?.iter().any(|e| e.name == "Café 7"));
+    assert!(d.locate("/", "../Café 7").is_err());
+    std::fs::write(root.path().join("Ancien été.txt"), b"legacy")?;
+    std::fs::write(host.path().join("activity.jsonl"),serde_json::json!({"operation":"upload_file","result":"Completed","detail":"path=\"/Ancien été.txt\""}).to_string())?;
+    assert!(
+        d.list("/")?
+            .iter()
+            .any(|r| r.name == "Ancien été.txt" && r.size == 6)
+    );
+    std::fs::remove_file(root.path().join("Ancien été.txt"))?;
+    assert!(!d.list("/")?.iter().any(|r| r.name == "Ancien été.txt"));
     d.upload_from("/Résumé 01.txt", 3, &mut &b"abc"[..])?;
     assert!(
         d.list("/")?

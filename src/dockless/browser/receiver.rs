@@ -35,15 +35,22 @@ fn check(action: &str, path: &str, exchange: bool, to: Option<&str>) -> Result<(
 
 pub(in crate::dockless) fn serve(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
     let action = cmd["action"].as_str().context("Missing action")?;
+    if action == "locate" {
+        let parent = cmd["parent"].as_str().context("Missing folder")?;
+        let name = cmd["candidate"].as_str().context("Missing name")?;
+        ensure!(drive::valid(parent), "Invalid folder");
+        open(s, cmd, false)?.locate(parent, name)?;
+        return Ok(b"null".to_vec());
+    }
     if action.starts_with("recovery_") {
-        let mut d=open(s,cmd,false)?;
-        return recovery::handle(&mut d,cmd);
+        let mut d = open(s, cmd, false)?;
+        return recovery::handle(&mut d, cmd);
     }
     if action == "probe" {
         {
             let st = s.data.lock().unwrap();
             ensure!(
-                st.wifi_full || matches!(st.service_revision,0x0107|0x0108),
+                st.wifi_full || matches!(st.service_revision, 0x0107 | 0x0108),
                 "Update the service before using the temporary file test"
             );
         }

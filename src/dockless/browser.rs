@@ -18,6 +18,7 @@ enum Backend {
 }
 
 enum Job {
+    Locate(String),
     List,
     Get(String, PathBuf),
     Put(PathBuf, String),
@@ -74,6 +75,19 @@ fn run(source: Backend, path: String, exchange: bool, job: Job, counter: Counter
     };
     let message = match job {
         Job::List => String::new(),
+        Job::Locate(name) => {
+            match &mut files {
+                Files::Direct(d) => d.locate(&path, &name)?,
+                Files::Desktop(token) => {
+                    desktop::call(
+                        token,
+                        OP,
+                        json!({"action":"locate","parent":path,"candidate":name}),
+                    )?;
+                }
+            }
+            format!("Found {name}")
+        }
         Job::Get(from, to) => {
             match &mut files {
                 Files::Direct(d) => d.get(&from, &to)?,
@@ -135,6 +149,7 @@ pub(super) struct Browser {
     rows: Vec<Entry>,
     status: String,
     folder: String,
+    missing_name: String,
     moving: Option<(String, String)>,
     task: Option<thread::JoinHandle<Update>>,
     progress: Counter,
@@ -317,6 +332,15 @@ impl Browser {
                     }
                     ui.strong(format!("sdmc:{path}"));
                 });
+                if !self.exchange && !legacy {
+                    ui.collapsing("Find a missing Unicode name",|ui|{
+                        ui.label("Enter the filename or folder name in this directory. Orbit checks both Unicode forms without writing to the card.");
+                        ui.horizontal(|ui|{
+                            ui.text_edit_singleline(&mut self.missing_name);
+                            if ui.button("Check name").clicked(){job=Some((path.clone(),Job::Locate(self.missing_name.clone())));}
+                        });
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Upload file…").clicked()
                         && let Some(src) = rfd::FileDialog::new().pick_file()

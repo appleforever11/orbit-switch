@@ -23,8 +23,8 @@ pub(crate) use desktop::local_pad;
 mod drive;
 mod names;
 pub(crate) use names::nfc;
-pub(crate) mod recovery;
 mod manager;
+pub(crate) mod recovery;
 #[cfg(target_os = "linux")]
 pub(crate) use manager::linux::verify_receiver;
 pub(crate) use manager::service::{background, launch};
@@ -321,6 +321,7 @@ fn capture(s: &Shared) -> Result<()> {
         send(&mut out, b"STRT\x03\0\0\0", state.auth)?;
         state.out = Some(out);
         state.connected = true;
+        state.network.usb_failed = false;
         state.capable = capable;
         // 0x0104 and earlier accept only the pad. Never probe an old helper with input.
         state.native_touch = device.product_string() == Some("Orbit Combo 2")
@@ -342,7 +343,11 @@ fn capture(s: &Shared) -> Result<()> {
     for _ in 0..4 {
         input.submit(input.allocate(262144));
     }
+    let initial = Instant::now();
     while !s.done.load(Ordering::Acquire) && !s.data.lock().unwrap().source_changed {
+        if initial.elapsed() > Duration::from_secs(7) && s.data.lock().unwrap().frame.is_none() {
+            bail!("No initial USB video");
+        }
         if let Some(packet) = input.wait_next_complete(Duration::from_millis(150)) {
             packet.status?;
             video.push(&packet.buffer[..packet.actual_len], s)?;
@@ -593,22 +598,51 @@ impl PanelState {
         thread::spawn(move || {
             if background {
                 while !s.done.load(Ordering::Acquire) {
-                    let ip = {
+                    let (ip, auto, probe, fallback, failed) = {
                         let mut st = s.data.lock().unwrap();
                         st.source_changed = false;
-                        st.wifi_host
+                        let probe = std::mem::take(&mut st.network.probe_requested);
+                        if probe {
+                            st.status = "Waiting for Orbit USB-C…".into();
+                        }
+                        (
+                            st.wifi_host,
+                            st.network.auto,
+                            probe,
+                            st.network.manual_fallback.take(),
+                            st.network.usb_failed,
+                        )
                     };
-                    let auto = s.data.lock().unwrap().network.auto;
-                    let ip = if auto {
-                        let wired = network::usb_present();
+                    let wired = if probe {
+                        network::await_combo(&s)
+                    } else {
+                        auto && !failed && network::usb_present()
+                    };
+                    let ip = {
                         let mut st = s.data.lock().unwrap();
                         if st.source_changed {
                             continue;
                         }
-                        st.wifi_host = if wired { None } else { st.network.host.or(ip) };
+                        if probe && !wired {
+                            st.network.usb_failed = true;
+                            if !auto {
+                                if let Some(addr) = fallback {
+                                    let _ = wifi::select(&mut st, Some(addr));
+                                    st.source_changed = false;
+                                }
+                            }
+                            st.status = "USB-C unavailable. Returning to paired Wi-Fi.".into();
+                        }
+                        st.wifi_host = if wired {
+                            None
+                        } else if probe {
+                            fallback.or(ip)
+                        } else if auto {
+                            st.network.host.or(ip)
+                        } else {
+                            ip
+                        };
                         st.wifi_host
-                    } else {
-                        ip
                     };
                     let result = if let Some(ip) = ip {
                         wifi::connect(&s, &ip.to_string())
@@ -618,7 +652,26 @@ impl PanelState {
                     if s.done.load(Ordering::Acquire) {
                         break;
                     }
+                    let streamed = s.data.lock().unwrap().frame.is_some();
                     s.disconnect();
+                    {
+                        let mut st = s.data.lock().unwrap();
+                        if st.source_changed {
+                            continue;
+                        }
+                        if wired && !streamed {
+                            st.network.usb_failed = true;
+                            if let Some(addr) = fallback.or(st.network.host) {
+                                if !auto {
+                                    let _ = wifi::select(&mut st, Some(addr));
+                                }
+                                st.wifi_host = Some(addr);
+                            }
+                        } else if wired {
+                            st.network.cable = Default::default();
+                            st.network.usb_failed = false;
+                        }
+                    }
                     if let Err(e) = result {
                         s.data.lock().unwrap().status = e.to_string();
                     }
@@ -1039,26 +1092,54 @@ fn theater(ui: &mut Ui, expanded: &mut bool, texture: Option<&TextureHandle>) {
 }
 pub(crate) use browser::finder_task;
 
-#[cfg(target_os="macos")]
+#[cfg(target_os = "macos")]
 fn desktop_snapshot() -> Result<Value> {
-    Ok(serde_json::from_slice(&desktop::call("", "_desktop_status", json!({}))?)?)
+    Ok(serde_json::from_slice(&desktop::call(
+        "",
+        "_desktop_status",
+        json!({}),
+    )?)?)
 }
 
-#[cfg(target_os="macos")]
+#[cfg(target_os = "macos")]
 pub(crate) fn paired_card() -> Result<crate::library::Drive> {
-    let s=desktop_snapshot()?;
-    let token=s["token"].as_str().filter(|s|!s.is_empty()).context("No desktop attachment")?;
-    ensure!(s["connected"]==true && (s["wifi_full"]==true ||
-        (s["combo"]==true && s["legacy"]==false)), "Connect a paired full-card service");
-    Ok(crate::library::Drive{source:crate::library::Source::Orbit(token.into()),id:0,title:"microSD".into(),capacity:0,free:0,writable:true})
+    let s = desktop_snapshot()?;
+    let token = s["token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("No desktop attachment")?;
+    ensure!(
+        s["connected"] == true
+            && (s["wifi_full"] == true || (s["combo"] == true && s["legacy"] == false)),
+        "Connect a paired full-card service"
+    );
+    Ok(crate::library::Drive {
+        source: crate::library::Source::Orbit(token.into()),
+        id: 0,
+        title: "microSD".into(),
+        capacity: 0,
+        free: 0,
+        writable: true,
+    })
 }
 
-#[cfg(target_os="macos")]
-pub(crate) fn select_desktop_source(wireless:bool) -> Result<()> {
-    let status=desktop_snapshot()?;
-    ensure!(status["connected"]==true && status["fresh"]==true && status["transfer"].is_null(),"Wait for a connected idle session");
-    let token=status["token"].as_str().context("No desktop attachment")?;
-    let address=if wireless{network::discover()?}else{String::new()};
-    desktop::call(token,"_desktop_source",json!({"address":address}))?;
+#[cfg(target_os = "macos")]
+pub(crate) fn select_desktop_source(wireless: bool, automatic: bool) -> Result<()> {
+    let status = desktop_snapshot()?;
+    ensure!(
+        status["connected"] == true && status["fresh"] == true && status["transfer"].is_null(),
+        "Wait for a connected idle session"
+    );
+    let token = status["token"].as_str().context("No desktop attachment")?;
+    if automatic {
+        desktop::call(token, "_desktop_stream", json!({"auto":true}))?;
+        return Ok(());
+    }
+    let address = if wireless {
+        network::discover()?
+    } else {
+        String::new()
+    };
+    desktop::call(token, "_desktop_source", json!({"address":address}))?;
     Ok(())
 }

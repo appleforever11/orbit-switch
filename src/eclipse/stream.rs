@@ -82,8 +82,9 @@ impl App {
             u.colored_label(if rtt.is_some_and(|v|v<45.){JADE}else{GOLD},format!("Link quality by RTT   ·   {label}    /    {} audio queue drops",net["audio_drops"].as_u64().unwrap_or(0)));
         }
         u.separator();
+        if wireless && net["usb_standby"]==true{u.colored_label(JADE,"USB cable detected · Choose USB-C or enable Auto switch.");}
         u.checkbox(&mut c.auto,"Auto switch   ·   Prefer USB-C when connected");
-        u.small("Uses your last paired Wi-Fi address when unplugged. Changing sources releases control. Manual selection turns Auto off.");
+        u.small("Waits for an idle connection before switching. Returns to paired Wi-Fi if USB is unavailable. Manual selection turns Auto off.");
         u.label(RichText::new("Wireless quality").color(GOLD).strong());
         u.horizontal(|u|{
             for(i,label) in ["Performance","Balanced","Quality"].iter().enumerate(){

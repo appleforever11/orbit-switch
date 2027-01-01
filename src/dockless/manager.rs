@@ -1016,8 +1016,11 @@ mod tests {
 // occupy the controller lease or temporarily grant any MCP permissions.
 pub(super) fn desktop_file(s: &Shared, cmd: &Value) -> Result<Vec<u8>> {
     let op = match cmd["action"].as_str() {
+        Some("locate") => "locate_name",
         Some("probe") => "test_card",
-        Some("recovery_list"|"recovery_verify"|"recovery_restore"|"recovery_delete")=>"recovery",
+        Some("recovery_list" | "recovery_verify" | "recovery_restore" | "recovery_delete") => {
+            "recovery"
+        }
         Some("list") => "list_directory",
         Some("get") => "download_file",
         Some("put") => "upload_file",
