@@ -158,7 +158,7 @@ impl Catalog {
     pub(super) fn view(&self, rules: &Rules) -> Value {
         let mut rows=self.by_key.iter().filter_map(|(key,host)|{
             let name=host.split('|').next()?;
-            if !matches!(name,"Codex"|"ChatGPT"|"ZCode"|"Zode"){return None}
+            if !matches!(name,"Codex"|"ChatGPT"|"ZCode"|"Zode"|"Claude"){return None}
             let (mask,control)=rules.get(host).copied().map(Rule::rights).unwrap_or_default();
             Some(json!({"host":name,"key":key,"mask":mask,"control":control,"fullAccess":rules.get(host).is_some_and(|p|p.full()),"active":self.active.contains_key(host)}))
         }).collect::<Vec<_>>();
@@ -220,6 +220,17 @@ impl Catalog {
                 self.active.contains_key(key) || rules.contains_key(key),
                 "Unknown app"
             );
+        }
+        // Older Droppy versions cannot represent automatic input. An unchanged
+        // save must not silently turn a full grant into a manual-only profile.
+        // A reduction or Forget is always honored.
+        for key in &hosts {
+            if let Some(rule) = rules.get(key)
+                && rule.full()
+                && rule.rights() == (mask, control)
+            {
+                bail!("Full access already saved. Forget it before selecting manual input.");
+            }
         }
         Ok((hosts, Rule::Profile { mask, control }))
     }
@@ -338,6 +349,46 @@ mod tests {
         )
     }
     #[test]
+    fn claude_profile_survives_source_changes_only_for_its_verified_host() {
+        let mut st = sample();
+        let id = std::process::id();
+        let host = "Claude|/Applications/Claude.app/Contents/MacOS/Claude|Q6L2SF6YDW".to_owned();
+        let rules = Rules::new();
+        let cat = Catalog::from_hosts(&st, &rules, |_| Some(host.clone()));
+        assert_eq!(cat.view(&rules)[0]["host"], "Claude");
+        assert_eq!(cat.view(&rules)[0]["mask"], 0);
+        let mut bytes = vec![];
+        cat.change(
+            &mut st,
+            rules,
+            cat.handle(&host).unwrap(),
+            "profile:7:1",
+            |r| {
+                bytes = serde_json::to_vec(r)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let restored: Rules = serde_json::from_slice(&bytes).unwrap();
+        for _ in 0..2 {
+            st.reset_agents();
+            for other in [
+                "Claude",
+                "Claude|other|Q6L2SF6YDW",
+                "ChatGPT|A|1",
+                "Zode|B|1",
+            ] {
+                apply_saved(&mut st, id, other, &restored);
+                assert_eq!(st.allowed(id), 0);
+                assert!(!st.manager.eligible(id));
+            }
+            apply_saved(&mut st, id, &host, &restored);
+            assert_eq!(st.allowed(id), VIEW | LIST | GET);
+            assert!(st.manager.eligible(id));
+            assert!(!st.armed && st.manager.owner.is_none());
+        }
+    }
+    #[test]
     fn one_click_pair_and_later_verified_sessions() {
         let mut st = sample();
         let rules = Rules::from([("Zode|B|1".to_owned(), Rule::Legacy(2))]);
@@ -417,6 +468,32 @@ mod tests {
         );
     }
     #[test]
+    fn full_profiles_survive_updates_and_legacy_editors_but_respect_revocation() {
+        for app in ["ChatGPT", "Claude", "ZCode"] {
+            let host = format!("{app}|fixture|signed");
+            let mut st = sample();
+            let id = std::process::id();
+            let rules = Rules::from([(host.clone(), Rule::Full { full_access: true })]);
+            let bytes = serde_json::to_vec(&rules).unwrap();
+            let saved: Rules = serde_json::from_slice(&bytes).unwrap();
+            let cat = Catalog::from_hosts(&st, &saved, |_| Some(host.clone()));
+            let handle = cat.handle(&host).unwrap();
+            assert_eq!(cat.view(&saved)[0]["fullAccess"], true);
+            assert!(cat.targets(handle, "profile:511:1", &saved).is_err());
+            assert!(cat.targets(handle, "profile:7:1", &saved).is_ok());
+            apply_saved(&mut st, id, &host, &saved);
+            assert_eq!(st.allowed(id), 511);
+            assert!(st.manager.auto_input_sessions.contains(&id));
+            cat.change(&mut st, saved, handle, "profile:0:0", |r| {
+                assert!(r.is_empty());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(st.allowed(id), 0);
+            assert!(!st.manager.auto_input_sessions.contains(&id));
+        }
+    }
+    #[test]
     fn legacy_does_not_expand_permissions() {
         let r: Rules = serde_json::from_str(r#"{"a":1,"b":2,"c":255}"#).unwrap();
         assert_eq!(r["a"].rights(), (1, false));
@@ -472,6 +549,59 @@ mod full_tests {
             "Orbit.app/Contents/MacOS/Other",
         ] {
             assert!(!known_location(&apps.join(path), apps));
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires verified running MCP processes with saved full profiles"]
+fn verify_local_session_persistence() {
+    // Exercise real process identities and disk rules in fresh, isolated receiver
+    // states. No socket, hardware, settings writes or live lease operations.
+    let receiver: u32 = std::env::var("ORBIT_TEST_RECEIVER")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, path, code) = process(receiver).unwrap();
+    for entry in std::env::var("ORBIT_TEST_CLIENTS").unwrap().split(',') {
+        let (app, pid) = entry.split_once('=').unwrap();
+        let id: u32 = pid.parse().unwrap();
+        let (parent, exe, hash) = process(id).unwrap();
+        assert_eq!(exe, path);
+        assert_eq!(hash, code);
+        for round in 1..=2 {
+            let key = host_identity(parent).expect("verified app");
+            assert_eq!(key.split('|').next(), Some(app));
+            let read =
+                || serde_json::from_slice::<Rules>(&fs::read(rules_path()).unwrap()).unwrap();
+            let rules = read();
+            let rule = rules.get(&key).expect("saved profile");
+            println!("{app} bridge {id} round {round}: {:?}", rule.rights());
+            assert!(rule.full());
+            let mut st = State {
+                background: true,
+                connected: true,
+                capable: true,
+                frame: Some((Instant::now(), Arc::new(image::RgbImage::new(1, 1)))),
+                ..Default::default()
+            };
+            fixture(&mut st);
+            let mut client = st.manager.clients.remove(&std::process::id()).unwrap();
+            client.nonce = format!("fresh-{round}");
+            st.manager.clients.insert(id, client);
+            apply_saved(&mut st, id, &key, &rules);
+            assert_eq!(st.allowed(id), 511);
+            assert!(st.manager.eligible(id));
+            assert!(!st.armed);
+            st.manager.assign(Some(id));
+            st.arm_requested_input(id, |_| {
+                host_identity(parent).is_some_and(|k| k == key && read()[&k].full())
+            });
+            assert!(st.armed && st.auto_input_valid());
+            st.manager.assign(None);
+            st.expire_input();
+            assert!(!st.armed);
         }
     }
 }

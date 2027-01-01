@@ -333,7 +333,7 @@ static bool orbit_copy_team(CFDictionaryRef info, char *team, int size) {
 
 // The Apple signing team of a running host process. False unless its code
 // validates and carries a team, so remembered access follows a signed update.
-int orbit_team(int pid, char *team, int size) {
+int orbit_team(int pid, char *team, int size, char *identifier, int capacity) {
     @autoreleasepool {
         if (size < 1) return 0;
         NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid: @(pid)};
@@ -345,6 +345,10 @@ int orbit_team(int pid, char *team, int size) {
         if (requirement && SecCodeCheckValidity(guest, kSecCSDefaultFlags, requirement) == errSecSuccess &&
             SecCodeCopySigningInformation(guest, kSecCSSigningInformation, &info) == errSecSuccess) {
             valid = orbit_copy_team(info, team, size);
+            NSString *codeID = ((__bridge NSDictionary *)info)[(__bridge NSString *)kSecCodeInfoIdentifier];
+            if (valid && [codeID isKindOfClass:NSString.class] && capacity > 1 &&
+                ![codeID getCString:identifier maxLength:(NSUInteger)capacity encoding:NSUTF8StringEncoding])
+                identifier[0] = 0;
             CFRelease(info);
         }
         if (requirement) CFRelease(requirement);
@@ -372,6 +376,27 @@ int orbit_disk_identity(const char *path, const unsigned char *hash, char *team,
         }
         if (requirement) CFRelease(requirement);
         CFRelease(code);
+        return valid;
+    }
+}
+
+// Validate the live process, including the launcher used by Claude Desktop.
+int orbit_claude_signed(int pid, int launcher) {
+    @autoreleasepool {
+        struct proc_bsdinfo info = {0};
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
+            info.pbi_uid != geteuid()) return 0;
+        NSString *identifier = launcher ? @"disclaimer" : @"com.anthropic.claudefordesktop";
+        NSString *rule = [NSString stringWithFormat:
+            @"anchor apple generic and certificate leaf[subject.OU] = \"Q6L2SF6YDW\" and identifier \"%@\"", identifier];
+        NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid: @(pid)};
+        SecCodeRef guest = NULL;
+        SecRequirementRef requirement = NULL;
+        int valid = SecRequirementCreateWithString((__bridge CFStringRef)rule, kSecCSDefaultFlags, &requirement) == errSecSuccess &&
+            SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &guest) == errSecSuccess &&
+            SecCodeCheckValidity(guest, kSecCSDefaultFlags, requirement) == errSecSuccess;
+        if (guest) CFRelease(guest);
+        if (requirement) CFRelease(requirement);
         return valid;
     }
 }

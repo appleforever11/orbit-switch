@@ -141,6 +141,19 @@ impl State {
     }
     fn avatar(&self, ui: &Ui, r: Rect, name: &str) {
         let name = name.to_ascii_lowercase();
+        if name == "claude" {
+            let size = r.width().min(r.height());
+            let painter = ui.painter();
+            painter.rect_filled(r, (size * 0.23) as u8, Color32::from_rgb(188, 78, 42));
+            for i in 0..12 {
+                let ray = Vec2::angled(i as f32 * std::f32::consts::TAU / 12.0);
+                painter.line_segment(
+                    [r.center() + ray * size * 0.12, r.center() + ray * size * 0.36],
+                    Stroke::new(size * 0.056, Color32::WHITE),
+                );
+            }
+            return;
+        }
         let t = if name.contains("chatgpt") || name.contains("codex") {
             &self.chat
         } else if name.contains("glm") || name.contains("zode") || name.contains("zcode") {

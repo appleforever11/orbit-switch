@@ -13,7 +13,14 @@ use std::{
 unsafe extern "C" {
     fn orbit_bar(ctx: *mut c_void);
     fn orbit_parent(id: i32, path: *mut c_char, hash: *mut u8) -> i32;
-    fn orbit_team(id: i32, team: *mut c_char, size: i32) -> i32;
+    fn orbit_claude_signed(pid: i32, launcher: i32) -> i32;
+    fn orbit_team(
+        id: i32,
+        team: *mut c_char,
+        size: i32,
+        identifier: *mut c_char,
+        capacity: i32,
+    ) -> i32;
     fn orbit_disk_identity(
         path: *const c_char,
         hash: *const u8,
@@ -148,24 +155,133 @@ fn host_name(host: &str) -> Option<&'static str> {
         .into_iter()
         .find(|name| host.starts_with(&format!("/Applications/{name}.app/Contents/")))
 }
-// Remembered access follows the signing team at an exact path, so a signed app
-// update keeps its rule. A host outside Apple's signing system keeps the
-// exact code directory hash.
+#[cfg(target_os = "macos")]
+const CLAUDE_MAIN: &str = "/Applications/Claude.app/Contents/MacOS/Claude";
+#[cfg(target_os = "macos")]
+const CLAUDE_LAUNCHER: &str = "/Applications/Claude.app/Contents/Helpers/disclaimer";
+
+#[cfg(target_os = "macos")]
+fn claude_host(pid: u32) -> Option<String> {
+    let first = process(pid)?;
+    let launcher = first.1 == CLAUDE_LAUNCHER;
+    let main = if launcher { first.0 } else { pid };
+    let app = process(main)?;
+    if app.1 != CLAUDE_MAIN
+        || (launcher && unsafe { orbit_claude_signed(pid as i32, 1) } != 1)
+        || unsafe { orbit_claude_signed(main as i32, 0) } != 1
+        || process(main)? != app
+        || process(pid)? != first
+    {
+        return None;
+    }
+    Some(format!("Claude|{CLAUDE_MAIN}|Q6L2SF6YDW"))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a running Claude Desktop launcher"]
+fn live_claude_parent() {
+    let parent = std::env::var("ORBIT_TEST_CLAUDE_LAUNCHER_PID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(process(parent).unwrap().1, CLAUDE_LAUNCHER);
+    let expected = format!("Claude|{CLAUDE_MAIN}|Q6L2SF6YDW");
+    assert_eq!(host_identity(parent), Some(expected.clone()));
+    assert_eq!(host_identity(process(parent).unwrap().0), Some(expected));
+    assert_eq!(unsafe { orbit_claude_signed(parent as i32, 0) }, 0);
+    assert!(claude_host(std::process::id()).is_none());
+}
+
+// Keep 2.1 profile keys readable by older receivers. A signed helper can move
+// within its own app during an update. Never match by team or MCP label alone.
+#[cfg(any(test, target_os = "macos"))]
+fn signed_profile(path: &str, team: &str, identifier: &str) -> Option<String> {
+    let name = host_name(path)?;
+    let expected = match name {
+        "ChatGPT" => Some((
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "2DC432GLL2",
+            "codex",
+            "/codex",
+        )),
+        "ZCode" => Some((
+            "/Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper",
+            "8A5X4JJ39T",
+            "dev.zcode.app.helper",
+            "/ZCode Helper",
+        )),
+        _ => None,
+    };
+    let canonical = match expected {
+        Some((key, signer, id, suffix))
+            if team == signer && identifier == id && path.ends_with(suffix) =>
+        {
+            key
+        }
+        // Never let a different helper inherit an approval by occupying the old path.
+        Some((key, _, _, _)) if path == key => return None,
+        _ => path,
+    };
+    Some(format!("{name}|{canonical}|{team}"))
+}
+
 #[cfg(target_os = "macos")]
 fn host_identity(parent: u32) -> Option<String> {
-    let (_, host, code) = process(parent)?;
-    let name = host_name(&host)?;
+    let first = process(parent)?;
+    let (_, host, code) = &first;
+    if matches!(host.as_str(), CLAUDE_MAIN | CLAUDE_LAUNCHER) {
+        return claude_host(parent);
+    }
+    let name = host_name(host)?;
     let mut team = [0i8; 32];
-    Some(
-        if unsafe { orbit_team(parent as i32, team.as_mut_ptr(), team.len() as i32) } == 1 {
-            format!(
-                "{name}|{host}|{}",
-                unsafe { CStr::from_ptr(team.as_ptr()) }.to_str().ok()?
-            )
-        } else {
-            format!("{name}|{host}|{code:x?}")
-        },
-    )
+    let mut identifier = [0i8; 256];
+    let signed = unsafe {
+        orbit_team(
+            parent as i32,
+            team.as_mut_ptr(),
+            team.len() as i32,
+            identifier.as_mut_ptr(),
+            identifier.len() as i32,
+        )
+    };
+    if process(parent)? != first {
+        return None;
+    }
+    if signed != 1 {
+        return Some(format!("{name}|{host}|{code:x?}"));
+    }
+    let team = unsafe { CStr::from_ptr(team.as_ptr()) }.to_str().ok()?;
+    let identifier = unsafe { CStr::from_ptr(identifier.as_ptr()) }
+        .to_str()
+        .ok()?;
+    signed_profile(host, team, identifier)
+}
+
+#[test]
+fn signed_updates_preserve_only_the_expected_helper() {
+    for (old, new, team, id) in [
+        (
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/2027/codex",
+            "2DC432GLL2",
+            "codex",
+        ),
+        (
+            "/Applications/ZCode.app/Contents/Frameworks/ZCode Helper.app/Contents/MacOS/ZCode Helper",
+            "/Applications/ZCode.app/Contents/Frameworks/Versions/2/ZCode Helper",
+            "8A5X4JJ39T",
+            "dev.zcode.app.helper",
+        ),
+    ] {
+        let expected = signed_profile(old, team, id).unwrap();
+        assert_eq!(signed_profile(new, team, id).unwrap(), expected);
+        assert!(signed_profile(old, team, "other").is_none());
+        assert!(signed_profile(old, "other", id).is_none());
+        assert_ne!(signed_profile(new, team, "other").unwrap(), expected);
+        assert_ne!(signed_profile(new, "other", id).unwrap(), expected);
+        assert!(signed_profile(&new.replace("/Applications/", "/tmp/"), team, id).is_none());
+    }
 }
 #[cfg(target_os = "linux")]
 fn current_identity(_: u32) -> Option<String> {
@@ -826,10 +942,14 @@ fn droplet_state(st: &State) -> Value {
     let m = &st.manager;
     let owner = m.owner.and_then(|id| {
         m.clients.get(&id).map(|c| {
-            let name = match c.label.as_str() {
-                "codex-mcp-client" => "ChatGPT",
-                s => s,
-            };
+            let host = profiles::interactive_host(id, false);
+            let name = host
+                .as_deref()
+                .and_then(|key| key.split('|').next())
+                .unwrap_or(match c.label.as_str() {
+                    "codex-mcp-client" => "ChatGPT",
+                    s => s,
+                });
             format!("{name} #{id}")
         })
     });
@@ -991,6 +1111,7 @@ fn access_view(st: &State) -> Value {
     let saved = rules();
     let catalog = profiles::Catalog::collect(st, &saved, false);
     v["profiles"] = catalog.view(&saved);
+    v["autoInputPaused"] = json!(m.auto_input_paused);
     let clients=m.clients.iter().map(|(&id,c)|{
         let host=catalog.by_id.get(&id).cloned();
         let name=host.as_deref().and_then(|k|k.split('|').next()).unwrap_or(match c.label.as_str(){"codex-mcp-client"=>"ChatGPT",s=>s});

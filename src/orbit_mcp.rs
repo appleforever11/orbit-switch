@@ -19,8 +19,11 @@ pub fn setup(ui: &mut eframe::egui::Ui) {
  let claude=format!("claude mcp add --scope user --transport stdio orbit_usb -- {command}");
  let tunnel=format!("tunnel-client init --sample sample_mcp_stdio_local --profile orbit-usb --tunnel-id \"$ORBIT_TUNNEL_ID\" --mcp-command '{}'\ntunnel-client doctor --profile orbit-usb --explain\ntunnel-client run --profile orbit-usb",command.replace('\'',"'\"'\"'"));
  let id=ui.id().with("client");let mut which=ui.ctx().data(|d|d.get_temp::<usize>(id)).unwrap_or(0);
- ui.horizontal_wrapped(|ui|{for(i,name) in ["Codex","ChatGPT","Claude","GLM · ZCode"].iter().enumerate(){ui.selectable_value(&mut which,i,*name);}});
+ ui.horizontal_wrapped(|ui|{for(i,name) in ["Codex","ChatGPT","Claude Desktop","GLM · ZCode"].iter().enumerate(){ui.selectable_value(&mut which,i,*name);}});
  ui.ctx().data_mut(|d|d.insert_temp(id,which));
+ if which == 2 && cfg!(target_os = "macos") {
+     ui.label("For saved permissions, use Claude Desktop in Applications. In Orbit’s menu bar, review Claude’s profile. Saved permissions apply across Claude Desktop chats. Claude Code uses session permissions.");
+ }
  let (how,label,config)=match which{
  0=>(format!("Check codex mcp get orbit_usb first. If missing, run {codex}. If an old Orbit entry exists, show me the difference before changing just that entry."),"Copy Codex command",codex),
  1=>{ui.hyperlink_to("OpenAI Secure MCP Tunnel instructions","https://developers.openai.com/api/docs/guides/secure-mcp-tunnels");
@@ -34,7 +37,7 @@ pub fn setup(ui: &mut eframe::egui::Ui) {
  ui.horizontal_wrapped(|ui|{for (title,value) in [("Copy setup prompt",prompt),(label,config)]{if ui.button(title).clicked(){ui.ctx().copy_text(value);ui.ctx().data_mut(|d|d.insert_temp(id.with("copy"),format!("Copied {}",title.trim_start_matches("Copy "))));}}});
  if let Some(text)=ui.ctx().data(|d|d.get_temp::<String>(id.with("copy"))){ui.small(text);}
  #[cfg(target_os="macos")]
- ui.small("Use the Orbit menu bar or Agent Manager to grant each client access. Files use ~/.orbit-usb/Inbox, Downloads and Reports.");
+ ui.small("For automatic input across sessions, select a verified app in the Orbit menu bar and choose Remember full access including files and controller. Input arms when the app requests and receives control.");
  #[cfg(target_os="linux")]
  ui.small("Open Agent control and choose Permissions to grant session access. Enable USB input separately. Files use ~/.orbit-usb/Inbox, Downloads and Reports.");
  });
