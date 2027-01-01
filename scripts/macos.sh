@@ -6,6 +6,7 @@ mode="${1:-development}"
 arch="${2:-$(uname -m)}"
 [[ "$mode" == development || "$mode" == release ]] || { echo "Usage: $0 [development|release] [arm64|x86_64]" >&2; exit 1; }
 version="$(awk -F'"' '/^version =/{print $2;exit}' Cargo.toml)"
+if [[ "$mode" == release ]]; then bash scripts/test-macos-profiles.sh; fi
 case "$arch" in
   x86_64)
     export MACOSX_DEPLOYMENT_TARGET=15.0
