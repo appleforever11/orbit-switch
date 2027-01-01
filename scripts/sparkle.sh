@@ -76,12 +76,12 @@ make_feed() {
   cp "$zip" "$feed/"
   "$sparkle/bin/generate_appcast" --account "$bundle_id" --download-url-prefix "$url" "$feed"
   local signature
-  signature="$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed/appcast.xml")"
-  test "$(xmllint --xpath 'string(//enclosure/@url)' "$feed/appcast.xml")" = "$url$(basename "$zip")"
-  test "$(xmllint --xpath 'string(//*[local-name()="bundleIdentifier"])' "$feed/appcast.xml")" = "$bundle_id"
+  signature="$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed/$feed_name")"
+  test "$(xmllint --xpath 'string(//enclosure/@url)' "$feed/$feed_name")" = "$url$(basename "$zip")"
+  test "$(xmllint --xpath 'string(//*[local-name()="bundleIdentifier"])' "$feed/$feed_name")" = "$bundle_id"
   "$sparkle/bin/sign_update" --account "$bundle_id" --verify "$zip" "$signature"
-  "$sparkle/bin/sign_update" --account "$bundle_id" --verify "$feed/appcast.xml"
-  cp "$feed/appcast.xml" "dist/$feed_name"
+  "$sparkle/bin/sign_update" --account "$bundle_id" --verify "$feed/$feed_name"
+  cp "$feed/$feed_name" "dist/$feed_name"
   shasum -a 256 "$zip"
   echo "Verify the published archive before advancing docs/$feed_name from dist/$feed_name."
 }

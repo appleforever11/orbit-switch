@@ -5,8 +5,11 @@ mod decals;
 #[path = "../src/icons.rs"]
 mod icons;
 #[allow(dead_code)]
-#[path = "../src/model.rs"]
-mod model;
+#[path = "../src"]
+mod shared {
+    pub mod model;
+}
+use shared::model;
 #[allow(dead_code)]
 #[path = "../src/render.rs"]
 mod render;
