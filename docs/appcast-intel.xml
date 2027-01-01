@@ -1,0 +1,19 @@
+<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Orbit</title>
+        <sparkle:bundleIdentifier>io.github.appleforever11.orbit-switch</sparkle:bundleIdentifier>
+        <item>
+            <title>2.1.0</title>
+            <pubDate>Thu, 31 Dec 2026 21:11:19 -0500</pubDate>
+            <sparkle:version>2.1.0.1</sparkle:version>
+            <sparkle:shortVersionString>2.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-2.1.0-macOS-x86_64.zip" length="25468971" type="application/octet-stream" sparkle:edSignature="uX1/58LRfxFeRrXc6lcKragYpBopo4T6uilubkIS9UpUM4plF1HeSXG4tKjg76MKra/tb+Vi9TFN9mjHUKcECw=="></enclosure>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: Jkyo+mzPwjZlLUvithW2u08HvEAsDl1OKrr6BDMq8XHKBiytg2fBS3kohguBdWrgdxJXtaWtiZQB27w88LQvDA==
+length: 1164
+-->

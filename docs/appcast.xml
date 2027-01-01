@@ -5,16 +5,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <title>Orbit</title>
         <sparkle:bundleIdentifier>io.github.appleforever11.orbit-switch</sparkle:bundleIdentifier>
         <item>
-            <title>2.0.1</title>
-            <pubDate>Tue, 29 Dec 2026 20:55:19 -0500</pubDate>
-            <sparkle:version>2.0.1</sparkle:version>
-            <sparkle:shortVersionString>2.0.1</sparkle:shortVersionString>
+            <title>2.1.0</title>
+            <pubDate>Thu, 31 Dec 2026 21:10:43 -0500</pubDate>
+            <sparkle:version>2.1.0.1</sparkle:version>
+            <sparkle:shortVersionString>2.1.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/appleforever11/orbit-switch/releases/download/v2.0.1/Orbit-2.0.1-macOS-arm64.zip" length="19966209" type="application/octet-stream" sparkle:edSignature="z7YzAdYXItvFIH4pdFdQRU2kJ0URvsNiTqfPLScsIz08R1zQXyL46jdSu1FFSnwbPT+qG0qN9XnUoLKMd3wjDQ=="></enclosure>
+            <enclosure url="https://github.com/appleforever11/orbit-switch/releases/download/v2.1.0/Orbit-2.1.0-macOS-arm64.zip" length="24549534" type="application/octet-stream" sparkle:edSignature="vZ/ei8mckdZpCkHvr+sR2YWX3S32HDA3CtuZnjeNY4aB2EentIESxg8h5310W9jAEOX3z/Zj4sV/FoiqWiMICA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 5pu1rMukpjJc5UOdrq0gKCAKuhWatckuqUhyPnUdl+e+kMgNbc9JlwblllY6+nF7RjRpNIdVZuCR72p0Lu/WAQ==
-length: 1240
+edSignature: mx3KAOxT6ziAoBlsp3y+klLPYhkSpUgLTsj/cPv5TBNbKDHGznrXCLWDQGd6MWHtvbmtycVJAKmm/N+vfFGeDQ==
+length: 1242
 -->
