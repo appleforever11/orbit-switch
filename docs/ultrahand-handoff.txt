@@ -1,0 +1,58 @@
+Orbit Files for Windows 11 x64 | Ultrahand troubleshooting handoff
+Switch 2 with kaiHEN only • Reference package: Ultrahand 2.7.0 sdout-ounce
+
+I built this preview so we can check your files before changing anything.
+The first thing I need is your exact symptom and the three results from Orbit.
+If you have an original Switch, Lite or OLED, stop here and tell me the model.
+The Switch 2 file paths and fingerprints below do not apply to those consoles.
+
+1. Extract the entire ZIP to a new folder. The preview is unsigned. If Windows
+   blocks it, send the warning text and leave security settings in place.
+2. Start Orbit.exe. Pick ONE of the following ways to check your installation.
+
+   Without pairing: Choose "Check Ultrahand from card or folder…" and select
+   the top level of an existing microSD copy containing switch and kaihen.
+   A card already mounted in a reader also works. Selecting the downloaded
+   package alone checks that package, not your installed files. If Windows
+   offers to format or repair the card, cancel.
+
+   Already paired with Orbit 1.08: Disconnect other Orbit receivers. Choose
+   your own existing orbit-drive.key locally. Use Wi-Fi and the console's
+   private IPv4 address, or USB-C if the file interface already uses WinUSB.
+   Click Connect, then Check Ultrahand. Disconnect when finished.
+
+3. Click Copy report. Paste it into the reply template below. The check only
+   reads the three files. Skip Test card and Upload during diagnosis.
+   No pairing key, screenshot of the whole card or console dump is needed.
+
+What the results mean
+
+- Three matches confirm those files match the 2.7.0 reference. They cannot
+  prove the loader started or a hotkey works.
+- Missing or unreadable on all three: check the selected folder level. A
+  nested sdout-ounce folder can put the files one level too deep. For an
+  online error, retry with a current local copy before assuming data is gone.
+- Only the loader differs: record whether nx-ovlloader appears in the
+  plugin list and its displayed state, if visible. Leave it unchanged.
+- Only the menu differs: check the leading dot in switch/.overlays and
+  whether the file is named ovlmenu.ovl. Record the installed release.
+- Only the reload helper differs: report whether the menu itself works.
+  A missing helper by itself does not establish the cause of a menu failure.
+- Different size or SHA-256 can reflect a different version. Do not mix
+  releases, overwrite files, reset settings or remove plugins for this test.
+
+Reply to me with
+
+Console model and system version:
+kaiHEN and Ultrahand versions, if known:
+Windows version and connection method (folder / USB-C / Wi-Fi):
+Does Orbit open? Does Connect work if used?
+What did you expect, and what happened instead?
+Where did it fail (HOME / hbmenu / specific game / reload helper)?
+Exact button combination tried and how long held:
+What changed since it last worked?
+Exact error text or cropped screenshot with personal details hidden:
+Copied Orbit report:
+
+If the console freezes or crashes, stop there and describe the last action.
+Keep pairing keys, account information, serial numbers and network details private.

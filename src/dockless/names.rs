@@ -21,7 +21,15 @@ pub(super) fn location() -> Option<PathBuf> {
     {
         let key = drive::key().ok()?;
         let tag = Sha256::digest([b"Orbit filename hints".as_slice(), &key].concat());
-        Some(manager::service::root().join(format!("names-{tag:x}.json")))
+        #[cfg(unix)]
+        let root = manager::service::root();
+        #[cfg(windows)]
+        let root = {
+            let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Orbit");
+            std::fs::create_dir_all(&dir).ok()?;
+            dir
+        };
+        Some(root.join(format!("names-{tag:x}.json")))
     }
 }
 fn load(p: &std::path::Path) -> Hints {

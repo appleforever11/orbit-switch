@@ -72,3 +72,15 @@ objc2-quartz-core = {version="0.3.2",default-features=false,features=["CAGradien
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version="27", default-features=false, features=["dx12","vulkan"] }
+
+[[bin]]
+name = "orbit-windows"
+path = "src/windows.rs"
+test = false
+required-features = ["windows-preview"]
+
+[features]
+windows-preview = []
